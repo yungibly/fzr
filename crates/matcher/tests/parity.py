@@ -32,6 +32,11 @@ MARKS = """e\u0301 o\u0308 n\u0303 a\u0328\u0301 a\u0301\u0328 \u0301 क्ष�
 SPACES = [" ", "  ", "\t", "\u00A0", "\u3000", "\u2003", "\u0085", "\x0b", "\x0c", "\r", "\u1680", "   \t "]
 JUNK = [b"\xff", b"\xe2\x82", b"\xc0\xaf", b"\xed\xa0\x80", b"\xf0\x9f\x98", b"\x80", b"\xc3", b"\xf4\x90\x80\x80"]
 
+# What random cases hardly ever get to: characters that are highlighted
+# together with their neighbours, or just not. Each query has a line to match.
+CLUSTERS = """กำน้ำ ຄຳ x\u200D👩 日\u200D本 👩\u200D👩👩 👍🏽\u200D👩 ❤\uFE0F\u200D🔥 🇫🇷🇩🇪🇯 \u0600١٢ e\u0301\u0302x
+\u1112\u1161\u11AB\u1112 가\u11A8가 नि\u200Dन a\u200Bb\u0301""".split()
+
 
 def shape(r, word):
     f = r.choice([str, str, str, str.upper, str.title, lambda s: unicodedata.normalize("NFD", s),
@@ -173,23 +178,35 @@ def run(command, text, **extra):
 def record(args, r):
     os.makedirs(args.record, exist_ok=True)
     cases = []
-    for name, lines in corpora(r, args.paths, .06).items():
+
+    def write(name, lines):
         text = b"".join(l + b"\n" for l in lines)
         with open(os.path.join(args.record, name + ".txt"), "wb") as f:
             f.write(text)
+        return text
+
+    def add(name, o, text):
+        code, out, _ = run([args.fzf, *o, "--accept-nth={n}"], text)
+        # Mostly cases with an answer.
+        if code > 1 or code == 1 and r.random() < .9:
+            return False
+        lit = run([args.positions, *o], text, FZF_POSITIONS="1")[1].decode()
+        lit = ";".join(l.replace(" ", ":") for l in lit.splitlines()[:5])
+        cases.append("\t".join([name, *o, out.decode().replace("\n", " ").strip(), lit]))
+        return True
+
+    text = write("clusters", [c.encode() for c in CLUSTERS])
+    for q in sorted({c for s in CLUSTERS for c in s} | {c[-2:] for c in CLUSTERS}):
+        for o in [], ["--exact", "--no-extended"]:
+            add("clusters", o + ["--filter=" + q], text)
+    for name, lines in corpora(r, args.paths, .06).items():
+        text = write(name, lines)
         n = 0
         while n < args.cases:
             o = [x for x in options(r, name) if not x.startswith(("--with-nth", "--accept-nth"))] + ["--filter=" + query(r, lines)]
             if any(c in x for x in o for c in "\t\n\r\0") or not all(x.isprintable() or "\u00a0" <= x for x in o):
                 continue
-            code, out, _ = run([args.fzf, *o, "--accept-nth={n}"], text)
-            # Mostly cases with an answer.
-            if code > 1 or code == 1 and r.random() < .9:
-                continue
-            lit = run([args.positions, *o], text, FZF_POSITIONS="1")[1].decode()
-            lit = ";".join(l.replace(" ", ":") for l in lit.splitlines()[:5])
-            cases.append("\t".join([name, *o, out.decode().replace("\n", " ").strip(), lit]))
-            n += 1
+            n += add(name, o, text)
     with open(os.path.join(args.record, "cases.tsv"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(cases) + "\n")
     print(f"recorded {len(cases)} cases")

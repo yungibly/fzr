@@ -1,132 +1,122 @@
 //! Patterns of one character: bit sets over the text of a whole chunk.
-use crate::plan::{Plan, Splat};
-use crate::simd::{Simd, Words};
-use fzr_core::{ItemSpan, PAD};
+use crate::layout::{Items, Layout};
+use crate::plan::Plan;
+use crate::simd::Simd;
+use fzr_core::kernel::*;
 
-/// Marks where the next occurrence is none.
-const NEVER: u32 = u32::MAX;
-
-/// For each block of 64 positions, the occurrences in it, and the first one
-/// in any later block.
+/// Bits for one item after the other.
 #[derive(Default)]
-struct Finder {
-    blocks: Vec<(u64, u32)>,
+struct Queue {
+    words: Vec<u64>,
+    last: u64,
 }
 
-impl Finder {
-    /// The first position at or after `p`.
+impl Queue {
+    /// Puts `n` bits, up to 64, behind the first `at` ones.
     #[inline(always)]
-    fn from(&self, p: u32) -> u32 {
-        // SAFETY: `run` makes a block for every position of the text.
-        let (set, later) = unsafe { *self.blocks.get_unchecked(p as usize / 64) };
-        let set = set >> (p % 64);
-        if set != 0 { p + set.trailing_zeros() } else { later }
+    fn push(&mut self, at: usize, bits: u64, n: usize) {
+        self.last |= bits << (at % 64);
+        if at % 64 + n >= 64 {
+            self.words.push(self.last);
+            self.last = bits >> 1 >> (63 - at % 64);
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Buffers {
-    starts: Vec<u64>,
-    all: Finder,
-    /// Those with a bonus of 7.
-    camel: Finder,
-    /// Those with a higher one.
-    strong: Finder,
+    /// For each item, whether it has an occurrence at all, one with a bonus of
+    /// 7 or more, one of 8 or more, and whether the first of those has 9 or
+    /// more, and 10. fzf stops looking at the first with 8 or more.
+    queues: [Queue; 5],
 }
 
-/// Which characters before an occurrence make its bonus 8 or more, or 7.
-enum Kind {
-    /// Letters: 8 or more after anything but letters and digits; if upper
-    /// case, 7 after lower case.
-    Letter,
-    /// Digits: the same, with 7 after letters.
-    Digit,
-    /// Always 8 or more.
-    Other,
+/// Lowest bit of `set` from each bit of `from` on, where `borrow` carries on
+/// from one word to the next. There must be one before the next bit of `from`.
+#[inline(always)]
+fn first_after(set: u64, from: u64, borrow: &mut bool) -> u64 {
+    let (d, b1) = set.overflowing_sub(from);
+    let (d, b2) = d.overflowing_sub(*borrow as u64);
+    *borrow = b1 | b2;
+    set & !d
 }
 
-/// Scores all items into `scores`, 0 for no match.
+/// Scores all items in the layout into `scores`, and marks matches in
+/// `found`; there must be 64 scores for every element of it.
 ///
 /// # Safety
-/// The CPU must support `S`. The items must lie in `text` in ascending order,
-/// with `PAD` bytes after the last, and `scores` must have an entry for each.
+/// The CPU must support `S`, `items` must be as described there, and `layout`
+/// made of them.
 #[inline(always)]
-pub unsafe fn run<S: Simd>(plan: &Plan, text: &[u8], items: &[ItemSpan], buf: &mut Buffers, scores: &mut [u16]) {
-    let len = text.len() - PAD;
-    let blocks = len.div_ceil(64);
-    let char = plan.pattern.bytes[0];
-    let kind = match char {
-        b'a'..=b'z' | b'A'..=b'Z' => Kind::Letter,
-        b'0'..=b'9' => Kind::Digit,
-        _ => Kind::Other,
-    };
-    buf.starts.clear();
-    buf.starts.resize(blocks + 1, 0);
-    for s in items {
-        // SAFETY: items lie in the text.
-        unsafe { *buf.starts.get_unchecked_mut(s.off as usize / 64) |= 1 << (s.off % 64) };
+pub unsafe fn run<S: Simd>(
+    plan: &Plan, items: Items, layout: &Layout, buf: &mut Buffers, scores: &mut [u16], found: &mut [u64],
+) {
+    for q in &mut buf.queues {
+        q.words.clear();
+        q.last = 0;
     }
-    for f in [&mut buf.all, &mut buf.camel, &mut buf.strong] {
-        f.blocks.clear();
-        f.blocks.resize(blocks + 1, (0, NEVER));
-    }
-    let upper = [Splat([char.to_ascii_uppercase(); 64])];
-    let mut last = Words::default();
-    for b in 0..blocks {
-        // SAFETY: the text has `PAD` more bytes than `len`, and the vectors
-        // `blocks + 1` elements.
+    let class = plan.pattern.tables.class[plan.pattern.bytes[0] as usize];
+    let initial = plan.pair[(plan.initial8 + class) as usize];
+    let [any, camel, strong, nine, ten] = &mut buf.queues;
+    let (mut n0, mut n1, mut n2) = (0, 0, 0);
+    let (mut b0, mut b1, mut b2) = (false, false, false);
+    for (b, (&start, &end)) in layout.starts.iter().zip(&layout.ends).enumerate().take(items.blocks()) {
+        // SAFETY: the text has `PAD` bytes behind the last block's start, and
+        // the first block has nothing before it.
         unsafe {
-            let p = text.as_ptr().add(b * 64);
+            let p = items.text.as_ptr().add(b * 64);
             S::prefetch(p.wrapping_add(1024));
             let mut all = 0;
             S::find(p, &plan.chars, plan.letters, &mut all, 1);
-            buf.all.blocks.get_unchecked_mut(b).0 = all;
-            if matches!(kind, Kind::Other) {
-                continue;
-            }
-            let start = *buf.starts.get_unchecked(b);
-            let words = S::words(p);
-            let after = |now: u64, last: u64| (now << 1 | last >> 63) & !start;
-            let alnum = after(words.alnum, last.alnum);
-            let camel = match kind {
-                Kind::Digit => all & alnum & !after(words.digit, last.digit),
-                _ => {
-                    let mut up = 0;
-                    S::find(p, &upper, 0, &mut up, 1);
-                    all & up & after(words.lower, last.lower)
-                }
-            };
-            buf.camel.blocks.get_unchecked_mut(b).0 = camel;
-            buf.strong.blocks.get_unchecked_mut(b).0 = all & !alnum;
-            last = words;
+            let l = S::levels(p, plan, b == 0).at_least;
+            // To the start of an item, the byte before it means nothing.
+            let least = |k: usize| all & (l[k] & !start | if initial as usize >= 7 + k { start } else { 0 });
+            let (l7, l8, l9, l10) = (least(0), least(1), least(2), least(3));
+
+            // One bit for each item: its first occurrence, or else its end.
+            let at = first_after(all | end, start, &mut b0);
+            let n = at.count_ones() as usize;
+            any.push(n0, S::extract(all, at), n);
+            n0 += n;
+            let at = first_after(l7 | end, start, &mut b1);
+            let n = at.count_ones() as usize;
+            camel.push(n1, S::extract(l7, at), n);
+            n1 += n;
+            let at = first_after(l8 | end, start, &mut b2);
+            let n = at.count_ones() as usize;
+            strong.push(n2, S::extract(l8, at), n);
+            nine.push(n2, S::extract(l9, at), n);
+            ten.push(n2, S::extract(l10, at), n);
+            n2 += n;
         }
     }
-    let finders = match kind {
-        Kind::Other => [Some(&mut buf.all), None, None],
-        _ => [Some(&mut buf.all), Some(&mut buf.camel), Some(&mut buf.strong)],
-    };
-    for f in finders.into_iter().flatten() {
-        let mut later = NEVER;
-        for (b, (set, next)) in f.blocks.iter_mut().enumerate().rev() {
-            *next = later;
-            later = if *set != 0 { b as u32 * 64 + set.trailing_zeros() } else { later };
+    for q in &mut buf.queues {
+        q.words.push(q.last);
+        if layout.partial {
+            spread(&mut q.words, items);
+        }
+        q.words.resize(found.len(), 0);
+    }
+    // Each set is a subset of the one before.
+    const WEIGHTS: [u16; 5] = [16, 14, 2, 2, 2];
+    for (w, (found, scores)) in found.iter_mut().zip(scores.chunks_exact_mut(64)).enumerate() {
+        let sets = [0, 1, 2, 3, 4].map(|k: usize| buf.queues[k].words[w]);
+        *found = sets[0];
+        // SAFETY: `scores` has 64 elements.
+        unsafe { S::weigh(&sets, &WEIGHTS, scores.as_mut_ptr()) };
+    }
+}
+
+/// Makes room for the items that were left out of the layout.
+#[cold]
+fn spread(bits: &mut Vec<u64>, items: Items) {
+    let mut to = vec![0; items.spans.len().div_ceil(64) + 1];
+    let mut n = 0;
+    for (i, s) in items.spans.iter().enumerate() {
+        if (s.len.wrapping_sub(1) as usize) < V2_MAX_CELLS {
+            to[i / 64] |= (bits[n / 64] >> (n % 64) & 1) << (i % 64);
+            n += 1;
         }
     }
-    let strong = if matches!(kind, Kind::Other) { &buf.all } else { &buf.strong };
-    for (s, score) in items.iter().zip(scores) {
-        let end = s.off + s.len;
-        let first = strong.from(s.off);
-        // Wherever that is, the byte is readable and so is the one before.
-        let at = if first < end { first } else { s.off };
-        let before = if at == s.off { plan.initial8 } else { plan.class8[text[at as usize - 1] as usize] };
-        let class = plan.pattern.tables.class[text[at as usize] as usize];
-        let bonus = plan.pair[(before + class) as usize & 63] as u16;
-        let weak = match kind {
-            Kind::Other => 0,
-            _ if buf.camel.from(s.off) < end => 16 + 2 * 7,
-            _ if buf.all.from(s.off) < end => 16,
-            _ => 0,
-        };
-        *score = if first < end { 16 + 2 * bonus } else { weak };
-    }
+    *bits = to;
 }

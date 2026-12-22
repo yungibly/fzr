@@ -117,32 +117,36 @@ impl Tag {
     }
 }
 
+/// Items to score together.
+#[repr(C, align(64))]
 pub struct Batch {
     pub fill: usize,
     pub tags: [Tag; 64],
     /// The first 32 columns of all lanes, then the next 32, and so on.
-    pub rows: Vec<Row>,
+    pub rows: [Row; 64 * MAX_PARTS],
     /// The characters before those in `rows`, if the decoder wants them.
-    pub prev: Vec<[u8; ROW]>,
+    pub prev: [[u8; ROW]; 64 * MAX_PARTS],
 }
+/// `Row`s per item.
+pub const MAX_PARTS: usize = MAX_COLS / ROW;
 
 impl Batch {
     pub fn new() -> Batch {
-        let rows = 64 * MAX_COLS.div_ceil(ROW);
-        let row = Row { cur: [0; ROW], pos: [0; ROW] };
         Batch {
             fill: 0,
             tags: [Tag::default(); 64],
-            rows: vec![row; rows],
-            prev: vec![[0; ROW]; rows],
+            rows: [Row { cur: [0; ROW], pos: [0; ROW] }; 64 * MAX_PARTS],
+            prev: [[0; ROW]; 64 * MAX_PARTS],
         }
     }
     /// Appends a lane of another batch.
     #[inline(always)]
-    pub fn push_lane(&mut self, from: &Batch, lane: usize) {
+    pub fn push_lane<const PREV: bool>(&mut self, from: &Batch, lane: usize) {
         for i in 0..from.tags[lane].cols().div_ceil(ROW) {
             self.rows[64 * i + self.fill] = from.rows[64 * i + lane];
-            self.prev[64 * i + self.fill] = from.prev[64 * i + lane];
+            if PREV {
+                self.prev[64 * i + self.fill] = from.prev[64 * i + lane];
+            }
         }
         self.tags[self.fill] = from.tags[lane];
         self.fill += 1;
@@ -194,6 +198,8 @@ impl<L: Lanes> Widths<L> {
 
 /// Rows with the largest gain the scores of which always fit into a byte.
 pub const FULL_ROWS: usize = 9;
+/// Longest pattern for `score_short`.
+pub const SHORT_ROWS: usize = 8;
 /// Largest score a row can add: a match and the highest bonus.
 const GAIN: u8 = 26;
 /// Longest pattern for batches.
@@ -365,7 +371,7 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
     b: &Batch,
     out: &mut [u8; 64],
 ) {
-    const { assert!(M >= 2 && M <= 6) };
+    const { assert!(M >= 2 && M <= SHORT_ROWS) };
     unsafe {
         let w = Widths::<L>::new(b);
         let mut codes = [L::splat(0); M];
@@ -405,6 +411,12 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
                 // From the last on, as each needs what the one before it was
                 // in the previous column. Not a loop: with constant indices
                 // the arrays live in registers.
+                if M > 7 {
+                    s.row(7, &codes, &t);
+                }
+                if M > 6 {
+                    s.row(6, &codes, &t);
+                }
                 if M > 5 {
                     s.row(5, &codes, &t);
                 }

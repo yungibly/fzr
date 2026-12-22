@@ -1,8 +1,8 @@
 //! A [`FuzzyKernel`] that visits only the positions where pattern characters
 //! occur.
-mod bits;
 mod cell;
 mod lanes;
+mod layout;
 mod long;
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -17,7 +17,7 @@ mod x86;
 
 use fzr_core::Chunk;
 use fzr_core::kernel::*;
-use lanes::Lanes;
+use layout::{Items, Layout};
 use plan::Plan;
 use simd::Simd;
 
@@ -27,14 +27,14 @@ pub enum Isa {
     /// AVX-512 with VBMI and VBMI2: Intel since Ice Lake, AMD since Zen 4.
     Avx512,
     Avx2,
-    Sse2,
     Neon,
-    Portable,
+    /// What every CPU of the architecture has.
+    Baseline,
 }
 
 impl Isa {
     /// All of them, fastest first.
-    pub const ALL: [Isa; 5] = [Isa::Avx512, Isa::Avx2, Isa::Neon, Isa::Sse2, Isa::Portable];
+    pub const ALL: [Isa; 4] = [Isa::Avx512, Isa::Avx2, Isa::Neon, Isa::Baseline];
 
     pub fn available(self) -> bool {
         match self {
@@ -56,9 +56,8 @@ impl Isa {
                     && is_x86_feature_detected!("lzcnt")
                     && is_x86_feature_detected!("popcnt")
             }
-            Isa::Sse2 => cfg!(target_arch = "x86_64"),
             Isa::Neon => cfg!(target_arch = "aarch64"),
-            Isa::Portable => true,
+            Isa::Baseline => true,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -79,17 +78,20 @@ pub struct Kernel {
 
 #[derive(Default)]
 pub struct Scratch {
-    /// The candidates; those of up to 64 bytes, of up to 128, and longer ones.
-    all: Vec<u32>,
+    /// The items to look at, as bits.
+    wanted: Vec<u64>,
+    /// Those that match, among others perhaps, and all items' scores.
+    found: Vec<u64>,
+    scores: Vec<u16>,
+    layout: Layout,
+    /// Items of up to 64 bytes, of up to 128, and longer ones.
     short: Vec<u32>,
     medium: Vec<u32>,
     long: Vec<u32>,
-    /// By item, 0 for no match.
-    scores: Vec<u16>,
     single: single::Buffers,
-    lanes: lanes::Buffers,
     sparse: sparse::Buffers,
-    long_buffers: long::Buffers,
+    lanes: lanes::Buffers,
+    longs: long::Buffers,
 }
 
 impl Kernel {
@@ -97,131 +99,143 @@ impl Kernel {
     pub fn with_isa(pattern: &FuzzyPattern, isa: Isa) -> Kernel {
         assert!(isa.available());
         let plan = Plan::new(pattern);
-        let tables = if std::env::var("NOLANES").is_ok() { None } else { lanes::Tables::new(&plan) };
-        Kernel { tables, plan, isa }
+        Kernel { tables: lanes::Tables::new(&plan), plan, isa }
     }
     pub fn isa(&self) -> Isa {
         self.isa
     }
 
-    /// Lists the items that may match.
+    /// Fills in `wanted` and returns how many there are.
     #[inline(always)]
-    fn select(&self, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch) {
-        let (items, meta) = (chunk.items(), chunk.meta());
-        for l in [&mut s.all, &mut s.short, &mut s.medium, &mut s.long] {
-            l.clear();
-            // One more is written to, but not kept.
-            l.reserve(items.len() + 1);
-        }
+    unsafe fn select<S: Simd>(&self, chunk: &Chunk, candidates: Option<&[u64]>, wanted: &mut Vec<u64>) -> usize {
+        let meta = chunk.meta();
         let some_dead = chunk.dead_count() > 0;
-        let (mut n, mut n1, mut n2) = (0, 0, 0);
+        let mut count = 0;
+        wanted.clear();
         for (w, sigs) in meta.sig.chunks(64).enumerate() {
-            let mut set = 0u64;
-            for (i, &sig) in sigs.iter().enumerate() {
-                set |= ((self.plan.sig & !sig == 0) as u64) << i;
-            }
-            set &= !meta.non_ascii[w];
+            // SAFETY: the caller promises that the CPU supports `S`.
+            let mut set = unsafe { S::having(sigs, self.plan.sig) } & !meta.non_ascii[w];
             if let Some(c) = candidates {
                 set &= c[w];
             }
-            while set != 0 {
-                let i = w * 64 + set.trailing_zeros() as usize;
-                set &= set - 1;
-                if some_dead && chunk.is_dead(i) {
-                    continue;
+            if some_dead {
+                for i in ones(set) {
+                    set &= !((chunk.is_dead(w * 64 + i) as u64) << i);
                 }
-                let len = items[i].len as usize;
-                if len > sparse::MAX {
-                    s.long.push(i as u32);
-                }
-                // SAFETY: there is room for all items plus one.
-                unsafe {
-                    s.all.as_mut_ptr().add(n).write(i as u32);
-                    s.short.as_mut_ptr().add(n1).write(i as u32);
-                    s.medium.as_mut_ptr().add(n2).write(i as u32);
-                }
-                n += 1;
-                n1 += (len.wrapping_sub(1) < 64) as usize;
-                n2 += (len.wrapping_sub(65) < 64) as usize;
             }
+            count += set.count_ones() as usize;
+            wanted.push(set);
         }
-        // SAFETY: that many have been written.
-        unsafe {
-            s.all.set_len(n);
-            s.short.set_len(n1);
-            s.medium.set_len(n2);
-        }
+        count
     }
 
     /// # Safety
     /// The CPU must support `S`.
     #[inline(always)]
-    unsafe fn run_on<S: Lanes>(&self, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
-        // SAFETY: passed on.
+    unsafe fn run_on<S: Simd>(&self, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
+        let plan = &self.plan;
+        let items = Items { text: chunk.raw(), spans: chunk.items() };
+        // SAFETY: the caller promises support for `S`, and a chunk's items are
+        // laid out as `Items` says. `scores` and `found` get the sizes needed,
+        // and the lists contain valid indices.
         unsafe {
-            self.run_with::<S>(chunk, candidates, s, out, |t, s| {
-                lanes::run::<S>(t, chunk.raw(), chunk.items(), &mut s.lanes, &mut s.scores)
-            })
-        }
-    }
-
-    /// `lanes` scores all items at once, or returns false.
-    ///
-    /// # Safety
-    /// The CPU must support `S`.
-    #[inline(always)]
-    unsafe fn run_with<S: Simd>(
-        &self, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>,
-        lanes: impl FnOnce(&lanes::Tables, &mut Scratch) -> bool,
-    ) {
-        let (text, items) = (chunk.raw(), chunk.items());
-        self.select(chunk, candidates, s);
-        if s.all.is_empty() {
-            return;
-        }
-        s.scores.resize(s.scores.len().max(items.len()), 0);
-        // SAFETY: a chunk's items lie in its text in order, with `PAD` more
-        // bytes behind them. The caller promises the rest.
-        unsafe {
-            let most = s.all.len() > items.len() / 4;
-            if self.plan.rows.len() == 1 {
-                single::run::<S>(&self.plan, text, items, &mut s.single, &mut s.scores);
-                s.long.retain(|&i| items[i as usize].len as usize > V2_MAX_CELLS);
-            } else if most && self.tables.as_ref().is_some_and(|t| lanes(t, s)) {
-                s.long.retain(|&i| items[i as usize].len as usize > lanes::MAX_LEN);
+            let count = self.select::<S>(chunk, candidates, &mut s.wanted);
+            if count == 0 {
+                return;
+            }
+            let words = s.wanted.len();
+            s.scores.resize(s.scores.len().max(words * 64), 0);
+            s.found.clear();
+            s.found.resize(words, 0);
+            let (scores, found) = (&mut s.scores[..words * 64], &mut s.found[..]);
+            s.long.clear();
+            let longer_than = |max: usize, list: &mut Vec<u32>| {
+                let long = |i: &u32| items.spans[*i as usize].len as usize > max;
+                list.extend(each(&s.wanted).filter(long));
+            };
+            if plan.rows.len() == 1 {
+                s.layout.mark(items, V2_MAX_CELLS);
+                single::run::<S>(plan, items, &s.layout, &mut s.single, scores, found);
+                if s.layout.partial {
+                    longer_than(V2_MAX_CELLS, &mut s.long);
+                }
+            } else if let Some(t) = &self.tables && plan.rows.len() <= lanes::MAX_ROWS_WHOLE && count > items.spans.len() / 4 {
+                s.layout.mark(items, lanes::MAX_LEN);
+                lanes::whole::<S>(t, items, &s.layout, &mut s.lanes, scores, found);
+                if s.layout.partial {
+                    longer_than(lanes::MAX_LEN, &mut s.long);
+                }
             } else {
-                sparse::run::<S, u64>(&self.plan, text, items, &s.short, &mut s.sparse, &mut s.scores);
-                sparse::run::<S, u128>(&self.plan, text, items, &s.medium, &mut s.sparse, &mut s.scores);
-            }
-        }
-        for &i in &s.long {
-            s.scores[i as usize] = 0;
-        }
-        let start = out.len();
-        out.reserve(s.all.len() + 1);
-        let mut n = start;
-        for &i in &s.all {
-            let score = s.scores[i as usize];
-            // SAFETY: there is room for one more than all candidates.
-            unsafe { out.as_mut_ptr().add(n).write(Hit { item: i, score }) };
-            n += (score != 0) as usize;
-        }
-        // SAFETY: that many have been written.
-        unsafe { out.set_len(n) };
-        if !s.long.is_empty() {
-            for &i in &s.long {
-                let span = items[i as usize];
-                // SAFETY: as above.
-                let score = unsafe {
-                    long::score::<S>(&self.plan, &text[span.off as usize..], span.len as usize, &mut s.long_buffers)
+                // One more than there are is written to each list, but not kept.
+                for l in [&mut s.short, &mut s.medium, &mut s.long] {
+                    l.clear();
+                    l.reserve(count + 1);
+                }
+                let (mut n1, mut n2, mut n3) = (0, 0, 0);
+                for i in each(&s.wanted) {
+                    let len = items.spans.get_unchecked(i as usize).len;
+                    s.short.as_mut_ptr().add(n1).write(i);
+                    s.medium.as_mut_ptr().add(n2).write(i);
+                    s.long.as_mut_ptr().add(n3).write(i);
+                    n1 += (len.wrapping_sub(1) < 64) as usize;
+                    n2 += (len.wrapping_sub(65) < 64) as usize;
+                    n3 += (len > 128) as usize;
+                }
+                s.short.set_len(n1);
+                s.medium.set_len(n2);
+                s.long.set_len(n3);
+                let mut hit = |i: u32, band: u128| match &self.tables {
+                    Some(t) => {
+                        let off = items.spans.get_unchecked(i as usize).off as usize;
+                        lanes::add::<S>(t, i, items.text.as_ptr().add(off), band, &mut s.lanes);
+                    }
+                    None => s.long.push(i),
                 };
-                if let Some(score) = score {
-                    out.push(Hit { item: i, score });
+                sparse::run::<S, 1>(plan, items, &s.short, &mut s.sparse, &mut hit);
+                sparse::run::<S, 2>(plan, items, &s.medium, &mut s.sparse, &mut hit);
+                if let Some(t) = &self.tables {
+                    lanes::finish::<S>(t, &mut s.lanes, |i, score| match score {
+                        Some(score) => {
+                            scores[i as usize] = score;
+                            found[i as usize / 64] |= 1 << (i % 64);
+                        }
+                        None => s.long.push(i),
+                    });
                 }
             }
-            out[start..].sort_by_key(|h| h.item);
+            for &i in &s.long {
+                let span = items.spans[i as usize];
+                let text = &items.text[span.off as usize..];
+                if let Some(score) = long::score::<S>(plan, text, span.len as usize, &mut s.longs) {
+                    scores[i as usize] = score;
+                    found[i as usize / 64] |= 1 << (i % 64);
+                }
+            }
+            out.reserve(count + 64);
+            let mut n = out.len();
+            for w in 0..words {
+                let set = found[w] & s.wanted[w];
+                n += S::emit(w as u32 * 64, set, scores.as_ptr().add(w * 64), out.as_mut_ptr().add(n));
+            }
+            out.set_len(n);
         }
     }
+}
+
+/// The positions of the bits in a word.
+#[inline(always)]
+fn ones(mut set: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let i = set.trailing_zeros() as usize;
+        set &= set.wrapping_sub(1);
+        (i < 64).then_some(i)
+    })
+}
+
+/// The same for many words.
+#[inline(always)]
+fn each(sets: &[u64]) -> impl Iterator<Item = u32> {
+    sets.iter().enumerate().flat_map(|(w, &set)| ones(set).map(move |i| (w * 64 + i) as u32))
 }
 
 impl FuzzyKernel for Kernel {
@@ -237,11 +251,9 @@ impl FuzzyKernel for Kernel {
                 Isa::Avx512 => run_avx512(self, chunk, candidates, s, out),
                 #[cfg(target_arch = "x86_64")]
                 Isa::Avx2 => run_avx2(self, chunk, candidates, s, out),
-                #[cfg(target_arch = "x86_64")]
-                Isa::Sse2 => self.run_with::<x86::Sse2>(chunk, candidates, s, out, |_, _| false),
                 #[cfg(target_arch = "aarch64")]
                 Isa::Neon => self.run_on::<neon::Neon>(chunk, candidates, s, out),
-                _ => self.run_with::<simd::Portable>(chunk, candidates, s, out, |_, _| false),
+                _ => self.run_on::<simd::Baseline>(chunk, candidates, s, out),
             }
         }
     }

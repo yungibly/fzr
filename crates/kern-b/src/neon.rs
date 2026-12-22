@@ -1,6 +1,6 @@
-use crate::lanes::{Aligned, Buffers, Lanes, Tables, events_by_bit};
+use crate::lanes::{Aligned, Tables};
 use crate::plan::{Plan, Splat};
-use crate::simd::{Levels, Simd, Words};
+use crate::simd::{Classes, Levels, Simd};
 use std::arch::aarch64::*;
 
 #[derive(Clone, Copy)]
@@ -38,6 +38,8 @@ unsafe fn members(t: Block, low: &[u8; 64], high: &[u8; 64], mask: u8) -> u64 {
     }
 }
 
+// SAFETY (all blocks): every aarch64 CPU this is built for has NEON, and the
+// caller promises valid pointers for what is read and written.
 impl Simd for Neon {
     #[inline(always)]
     unsafe fn find(p: *const u8, chars: &[Splat], letters: usize, out: *mut u64, stride: usize) {
@@ -59,21 +61,12 @@ impl Simd for Neon {
             let t = block(p);
             let white = members(t, &plan.kind_low.0, &plan.kind_high.0, Plan::WHITE);
             let delim = members(t, &plan.kind_low.0, &plan.kind_high.0, !Plan::WHITE);
-            Levels::new(plan, Self::words(p), white, delim, if first { None } else { Some(*p.sub(1)) })
-        }
-    }
-    #[inline(always)]
-    unsafe fn words(p: *const u8) -> Words {
-        // SAFETY: the caller promises 64 readable bytes.
-        unsafe {
-            let t = block(p);
             let within = |t, from, n| vcltq_u8(vsubq_u8(t, vdupq_n_u8(from)), vdupq_n_u8(n));
-            let digit = t.map(|t| within(t, b'0', 10));
-            let mut alnum = t.map(|t| within(vorrq_u8(t, vdupq_n_u8(0x20)), b'a', 26));
-            for (a, d) in alnum.iter_mut().zip(digit) {
-                *a = vorrq_u8(*a, d);
-            }
-            Words { alnum: bits(alnum), lower: bits(t.map(|t| within(t, b'a', 26))), digit: bits(digit) }
+            let letter = bits(t.map(|t| within(vorrq_u8(t, vdupq_n_u8(0x20)), b'a', 26)));
+            let digit = bits(t.map(|t| within(t, b'0', 10)));
+            let lower = bits(t.map(|t| within(t, b'a', 26)));
+            let classes = Classes { alnum: letter | digit, lower, digit, white, delim };
+            classes.levels(plan, if first { None } else { Some(*p.sub(1)) })
         }
     }
     #[inline(always)]
@@ -83,11 +76,35 @@ impl Simd for Neon {
             std::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
         }
     }
-}
+    #[inline(always)]
+    unsafe fn weigh(sets: &[u64; 5], weights: &[u16; 5], out: *mut u16) {
+        static BIT: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        // SAFETY: the caller promises room.
+        unsafe {
+            let bit = vld1q_u16(BIT.as_ptr());
+            for part in 0..8 {
+                let mut sum = vdupq_n_u16(0);
+                for k in 0..5 {
+                    let is = vtstq_u16(vdupq_n_u16((sets[k] >> (part * 8)) as u16), bit);
+                    sum = vaddq_u16(sum, vandq_u16(is, vdupq_n_u16(weights[k])));
+                }
+                vst1q_u16(out.add(part * 8), sum);
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn widen(from: *const u8, out: *mut u16) -> u64 {
+        // SAFETY: the caller promises both pointers.
+        unsafe {
+            let v = block(from);
+            for (k, v) in v.into_iter().enumerate() {
+                vst1q_u16(out.add(k * 16), vmovl_u8(vget_low_u8(v)));
+                vst1q_u16(out.add(k * 16 + 8), vmovl_high_u8(v));
+            }
+            bits(v.map(|v| vtstq_u8(v, v)))
+        }
+    }
 
-// SAFETY (all of them): every aarch64 CPU this is built for has NEON, and the
-// caller promises valid pointers where there are any.
-impl Lanes for Neon {
     const N: usize = 16;
     type V = uint8x16_t;
     /// All bits of a byte are set, or none.
@@ -119,6 +136,10 @@ impl Lanes for Neon {
     #[inline(always)]
     unsafe fn and(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
         unsafe { vandq_u8(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn max(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+        unsafe { vmaxq_u8(a, b) }
     }
     #[inline(always)]
     unsafe fn high_nibble(a: uint8x16_t) -> uint8x16_t {
@@ -164,13 +185,17 @@ impl Lanes for Neon {
     unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
         // SAFETY: as above.
         unsafe {
-            let mut a: [uint8x16_t; 16] = std::array::from_fn(|l| vld1q_u8(p.add(from[l])));
+            let mut a = [vdupq_n_u8(0); 16];
+            for l in 0..16 {
+                a[l] = vld1q_u8(p.add(from[l]));
+            }
             // Interleaving the halves four times transposes 16 by 16.
             for _ in 0..4 {
-                a = std::array::from_fn(|k| match k % 2 {
-                    0 => vzip1q_u8(a[k / 2], a[k / 2 + 8]),
-                    _ => vzip2q_u8(a[k / 2], a[k / 2 + 8]),
-                });
+                let last = a;
+                for k in 0..8 {
+                    a[2 * k] = vzip1q_u8(last[k], last[k + 8]);
+                    a[2 * k + 1] = vzip2q_u8(last[k], last[k + 8]);
+                }
             }
             for (c, v) in a.into_iter().enumerate() {
                 vst1q_u8(out.0.as_mut_ptr().add(c * 16), v);
@@ -178,8 +203,7 @@ impl Lanes for Neon {
         }
     }
     #[inline(always)]
-    unsafe fn events(t: &Tables, text: &[u8], buf: &mut Buffers) -> usize {
-        // SAFETY: as above.
-        unsafe { events_by_bit::<Self>(t, text, buf, |p| members(block(p), &t.low.0, &t.high.0, !0)) }
+    unsafe fn members(t: &Tables, p: *const u8) -> u64 {
+        unsafe { members(block(p), &t.low.0, &t.high.0, !0) }
     }
 }

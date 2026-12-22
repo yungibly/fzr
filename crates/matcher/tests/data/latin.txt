@@ -1,60 +1,60 @@
-Ångström:Ↄↄ-libŁódź/core kůň:
-Ω привет 
+barKelvin VIỆT:½ ｆｕｌｌ:ǅunglaMain/
+Über/Ångström-ⅳX²:index:ᴀʙᴄ/
+Ⅳ:STRASSE 
+CAFÉ-Ω ÜBER 
+Ɓ:kůň-ŽLUTÝ-Config 
 
-ứngＦｕｌｌindex-main-TESTS ISI:
-core-Kelvin
-utils:util/ſtop:Ångström-
-net-index-Ⱥⱥ baz/Tests-
-FILE-util-Ↄↄ-Ω src-
-README.md Ɓ
-façadeＦｕｌｌ:configViệt:
-naïve FOOBAR:Kelvin ÜBER 
-Über/đường
-driverstestStrasse 
-ɓ-ωısı:
-Ångström:Việt-Kernel-baz-KŮŇ
-test FOOBARBAZ:main señor/Ə-
-Đường:Ə
-coreƏ Foobarbaz-
-coreCAFÉ-index main/
-½/žlutýCAFÉ:net tests/½-łódź-
-Coreconfig:Žluťoučký Việt:
-ứng:NAÏVE-Ɓ:kůň/X²
-kernel/
-Привет:mainTESTS ỨNG/Việt/Привет-
-VIỆT main:core:ŁÓDŹ:kernel/straße º/
-naïve
-ω
 
-Žluťoučký:
-žlutý
-Kelvin Ω 
-ǆ:
-Ə/
-Über:Žluťoučkýžlutýseñor:
-index-ÜBER-Łódź:Ứng:Ⓐⓑ/drivers-Ứng 
-Ɓᴀʙᴄ/Ⱥⱥ:
+ſtop-Ångström:STRASSE/VIỆT STRASSEkernel/kůň-
+façadeSTRASSEnaïvebar:Ə:
 
-Žluťoučký:
-Ⅳmain/README.md:ə ПРИВЕТ ısıǆ:
-ſtop ứng:ↃↄƏ-ứngƁ/
-KELVIN/Señor/Kelvin 
+façade/
+Привет-ə:LIBkernel:
 
-main-CAFÉViệtĐƯỜNGSeñor ｆｕｌｌ-ə
-drivers/ﬁle 
-ⅳÅngström-đường/LIB 
-Đường
-ｆｕｌｌ Naïve Façade
-VIỆTƁ/test ᴀʙᴄ über:
-ºÜBERＦＵＬＬ/drivers:foo/STRASSE
-tests 
+FooBarBazCAFÉ/core:index/
+Việt:ǅungla Ⱥⱥcore-ω-
+привет Ǆ baz 
+ŽLUTÝ-über/
+ＦＵＬＬtests Ω:core-
+Đường/ﬁle:über-bar-foo Ω naïve-
+Łódź/ISI/Makefile-
+ǅungla
+ᴀʙᴄ/Tests/ᴀʙᴄ-Ↄↄ:
+Ω SEÑOR
+SRC CAFÉ:
+test Señor/ǆseñor:Đường/
+util/Ἀθῆναι:Привет-index STRASSE/
+Makefile tests:
+Core/ⒶⒷ:net:Ｆｕｌｌ:net-Ə:Ǆ 
+BAR Ω/util:Ə:
 
-Ω/Übersrc/Ångström utilsÅngstrom façade/
-kernel:
-ǅ/
-kernelПриветconfig Café-src drivers VIỆT/
-ω Kůň/tests/Привет 
-ÜBER Über Ứng/STRASSE-
-net-Kůň/Ἀθῆναι/Überºnet-
-VIỆT 
-core-Ứng/kernel:naïve/
+kernel:ŽLUŤOUČKÝ/ＦＵＬＬ:LIBºcore-
+Tests-İstanbulnaïve CAFÉ łódź/Ứng-
+corebaz:x² 
+CAFÉReadme.Md Makefile:ǅ Kernel:žlutý-
+Đường-Ångstrom 
+žlutý 
+ª/
+Привет ǄUNGLA/Señor:ſtop-ısı:Ⱥⱥ 
+main/
+
+Łódź ısı ｆｕｌｌ/baz test/ĐƯỜNGПривет-
+ǅ-Café/ǅunglalib-ω:ＦＵＬＬ:
+
+façadeFoo Util-ª/ｆｕｌｌ
+Résumé-привет 
+Ǆ STRASSE-VIỆT/Café:Über-Việt 
+foo:STRASSE:core Žluťoučkýbar/İstanbul 
+ἈΘΗ͂ΝΑΙ:Über Ə/ª-
+Drivers:Привет:SeñorStrasse:ÜBER 
+testsKernel:ÜBERПривет:Ω-Ɓ-
+º-ứng/½/ＦＵＬＬÜberÜber-STRASSE 
+main Über/test ısı:ПРИВЕТ/Ǆ/
+README.md/Ɓ ПРИВЕТ:ª:Привет:
+ứng Ⅳ/
+Util-ﬁle:foo:Ångstrom-
+Ångstrom:ǅungla/ÜBER-
+ПРИВЕТ:Ångström kernel/señor 
+Ɓſtop-ȺȺ 
+ŽLUŤOUČKÝ:
+ἈΘΗ͂ΝΑΙ-ə ɓ:

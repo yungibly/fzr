@@ -10,7 +10,7 @@ macro_rules! engine {
         pub struct $name {
             codes: $codes,
             order: Order,
-            rows: usize,
+            pub rows: usize,
         }
 
         impl $name {
@@ -90,31 +90,28 @@ macro_rules! engine {
                 unsafe { $with_signature(sigs, sig) }
             }
             #[inline(always)]
-            unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> Option<u64> {
-                (self.rows > short()).then(|| unsafe { self.match_long(b, t) })
+            unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> u64 {
+                unsafe { self.match_long(b, t) }
             }
             #[inline(always)]
             unsafe fn score(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
                 unsafe {
-                    if self.rows > short() {
-                        return self.long(b, t, out);
-                    }
                     match self.rows {
                         1 => self.single(b, out),
                         2 => self.short::<2>(b, out),
                         3 => self.short::<3>(b, out),
                         4 => self.short::<4>(b, out),
                         5 => self.short::<5>(b, out),
-                        _ => self.short::<6>(b, out),
+                        6 => self.short::<6>(b, out),
+                        7 => self.short::<7>(b, out),
+                        8 => self.short::<8>(b, out),
+                        _ => self.long(b, t, out),
                     }
                 }
             }
         }
     };
 }
-pub static SHORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
-#[inline(always)]
-fn short() -> usize { SHORT.load(std::sync::atomic::Ordering::Relaxed) }
 
 #[cfg(target_arch = "x86_64")]
 engine!(

@@ -285,9 +285,10 @@ impl<L: Bytes> Front for Codes<L> {
                 let p = text.add(from + 64 * b);
                 L::prefetch(p.wrapping_add(AHEAD));
                 let hits = self.append(p, b == 0, (b % 4 * 64) as u8, !0, s, n);
-                s.blocks.as_mut_ptr().add(b + 1).write(Block { hits, rank: n as u64 });
+                s.blocks.as_mut_ptr().add(b).write(Block { hits, rank: n as u64 });
                 n += hits.count_ones() as usize;
             }
+            s.blocks.as_mut_ptr().add(count).write(Block { hits: 0, rank: n as u64 });
         }
     }
     #[inline(always)]

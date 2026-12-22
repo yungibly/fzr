@@ -1,7 +1,7 @@
 //! From chunks to batches: picks the items worth a look, reduces them to the
 //! characters that occur in the pattern, and sorts them into batches of
 //! similar width.
-use crate::lanes::{Batch, Bias, Columns, MAX_COLS, ROW, Tag};
+use crate::lanes::{Batch, Bias, Columns, MAX_COLS, MAX_PARTS, ROW, SHORT_ROWS, Tag};
 use crate::plan::Plan;
 use crate::sparse::Rows;
 use fzr_core::chunk::ItemSpan;
@@ -14,11 +14,13 @@ pub struct Stream {
     pub cur: Vec<u8>,
     pub pos: Vec<u8>,
     pub prev: Vec<u8>,
-    /// Entry 0 is an empty block before the first.
+    /// The last entry is an empty block.
     pub blocks: Vec<Block>,
+    /// For `Front::blocks`: something for each character, from entry 1 on.
+    pub entries: Vec<[u64; 8]>,
 }
-/// 64 bytes of text: which of them are in the stream, and how many come before
-/// it.
+/// 64 bytes of text: which of them are in the stream, and how much of the
+/// stream comes before.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct Block {
@@ -30,7 +32,7 @@ impl Stream {
     /// Makes room for the characters of `blocks` blocks, and all of the junk
     /// that may be written behind them or read by `Scratch::add`.
     #[inline(always)]
-    fn reserve(&mut self, blocks: usize) {
+    pub fn reserve(&mut self, blocks: usize) {
         if self.blocks.len() <= blocks {
             self.grow(blocks);
         }
@@ -41,6 +43,7 @@ impl Stream {
             v.resize(64 * blocks + 64 + MAX_COLS, 0);
         }
         self.blocks.resize(blocks + 1, Block::default());
+        self.entries.resize(blocks + 1, [0; 8]);
     }
 }
 
@@ -84,9 +87,11 @@ pub trait Engine: Front {
     /// Whether batches need `prev`.
     const PREV: bool;
     unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64;
-    /// Finds the lanes that match, if `score` does not do so itself.
-    unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> Option<u64>;
-    /// Writes the lanes' scores, or 0 for no match; see [`Bias`].
+    /// Finds the lanes that match.
+    unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> u64;
+    /// Writes the lanes' scores, or 0 for no match; see [`Bias`]. For patterns
+    /// longer than `SHORT_ROWS` all lanes must match and `matching` have been
+    /// called just before.
     unsafe fn score(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]);
 }
 
@@ -110,9 +115,12 @@ const MAX_LEN: usize = 256;
 
 pub struct Scratch {
     stream: Stream,
-    batches: [Batch; WIDTHS.len()],
+    /// One for each of `WIDTHS`.
+    batches: Vec<Batch>,
     /// The same for items that are known to match.
-    matching: [Batch; WIDTHS.len()],
+    matching: Vec<Batch>,
+    /// Batches still to be scored without looking for matches first.
+    unfiltered: u32,
     columns: Box<Columns>,
     out: Scores,
     pub rows: Rows,
@@ -126,11 +134,12 @@ struct Scores {
 }
 impl Default for Scratch {
     fn default() -> Self {
-        let batches = || WIDTHS.map(|_| Batch::new());
+        let batches = || WIDTHS.iter().map(|_| Batch::new()).collect();
         Scratch {
             stream: Stream::default(),
             batches: batches(),
             matching: batches(),
+            unfiltered: 0,
             columns: Box::default(),
             out: Scores::default(),
             rows: Rows::default(),
@@ -169,6 +178,17 @@ fn wanted(chunk: &Chunk, candidates: Option<&[u64]>, g: usize, mut bits: u64) ->
         }
     }
     bits
+}
+
+/// After a batch in which most items match, how many to score as they are.
+const UNFILTERED: u32 = 15;
+
+/// `x`, but the compiler does not know.
+#[inline(always)]
+fn opaque(mut x: u64) -> u64 {
+    // SAFETY: no instructions.
+    unsafe { std::arch::asm!("/* {0} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags)) };
+    x
 }
 
 /// Position of the last bit set.
@@ -213,6 +233,7 @@ pub unsafe fn run<E: Engine>(
     s.out.scores.clear();
     s.out.scores.resize(n, 0);
     s.out.zeros.clear();
+    s.unfiltered = 0;
     for (g, sigs) in sigs.chunks(64).enumerate() {
         // SAFETY: passed on.
         let mut bits = wanted(chunk, candidates, g, unsafe { e.with_signature(sigs, p.sig) });
@@ -262,15 +283,18 @@ impl Scratch {
     /// # Safety
     /// Those items must exist and be no longer than `MAX_LEN`.
     #[inline(always)]
-    unsafe fn group<E: Engine>(&mut self, job: &Job<E>, base: usize, bits: u64) {
+    unsafe fn group<E: Engine>(&mut self, job: &Job<E>, mut base: usize, mut bits: u64) {
         if bits == 0 {
             return;
         }
+        // Counted from the first item instead.
+        base += bits.trailing_zeros() as usize;
+        bits >>= bits.trailing_zeros();
         // SAFETY: the item exists.
         let item = |i: usize| unsafe { *job.items.get_unchecked(base + i) };
         let last = item(last_of(bits));
         let text = job.text.as_ptr();
-        let mut from = item(bits.trailing_zeros() as usize).off as usize;
+        let mut from = item(0).off as usize;
         let to = (last.off + last.len) as usize;
         // Loads of whole cache lines, unless that would be before the text.
         from -= Some((text as usize + from) % 64).filter(|&skew| skew <= from).unwrap_or(0);
@@ -280,31 +304,16 @@ impl Scratch {
             // SAFETY: each block starts before the end of an item, behind
             // which `PAD` bytes are readable.
             unsafe { job.e.blocks(text, from, blocks, &mut self.stream) };
-            let first = self.stream.blocks.as_ptr();
-            // How much of the stream comes before and at position `q - 64`.
-            // SAFETY: `q` lies in one of the blocks, or the one before.
-            let rank = |q: usize| unsafe {
-                let b = *first.add(q / 64);
-                b.rank as usize + (b.hits << (63 - q % 64)).count_ones() as usize
-            };
-            let all = rank(63 + to - from);
-            let parts = typical(all, last_of(bits) + 1, ROW).min(MAX_COLS / ROW);
-            // The end of the item before, and how much comes before that.
-            let (mut end, mut done) = (usize::MAX, 0);
+            let items = &job.items[base..][..last_of(bits) + 1];
+            // SAFETY: `from` and `to` were chosen for that.
+            let (starts, ends) = unsafe { self.ranks(items, from) };
+            let parts = typical(ends[items.len() - 1] as usize, items.len(), ROW).min(MAX_PARTS);
             for i in ones(bits) {
-                let s = item(i);
-                let (off, len) = (s.off as usize, s.len as usize);
-                let before = off - from + 63;
-                // Items mostly follow each other, with one byte in between at
-                // most. SAFETY: `end` is then the end of an item.
-                let next = off == end
-                    || off == end.wrapping_add(1)
-                        && job.p.code[unsafe { *job.text.get_unchecked(end) } as usize] == 0;
-                let a = if next { done } else { rank(before) };
-                (end, done) = (off + len, rank(before + len));
-                let at = (before as u8).wrapping_sub(63);
+                let at = (item(i).off as usize - from) as u8;
+                // SAFETY: `i < 64`.
+                let (a, b) = unsafe { (*starts.get_unchecked(i), *ends.get_unchecked(i)) };
                 // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, at, a, done - a, parts) };
+                unsafe { self.add(job, base + i, at, a as usize, (b - a) as usize, parts) };
             }
         } else {
             let count = bits.count_ones() as usize;
@@ -321,12 +330,54 @@ impl Scratch {
                 n += unsafe { job.e.item(text, from, len, blocks, &mut self.stream, n) };
                 ends[k + 1] = n;
             }
-            let parts = typical(n, count, ROW).min(MAX_COLS / ROW);
+            let parts = typical(n, count, ROW).min(MAX_PARTS);
             for (k, i) in ones(bits).enumerate() {
                 // SAFETY: that part of the stream has been written.
                 unsafe { self.add(job, base + i, 0, ends[k], ends[k + 1] - ends[k], parts) };
             }
         }
+    }
+
+    /// How much of the stream comes before each item, and before the end of
+    /// it. The stream starts with character `from` of the chunk.
+    ///
+    /// # Safety
+    /// The items must lie in the blocks of the stream.
+    #[inline(always)]
+    unsafe fn ranks(&self, items: &[ItemSpan], from: usize) -> ([u32; 64], [u32; 64]) {
+        let blocks = self.stream.blocks.as_ptr();
+        // What comes before position `q`, and whether `q` is in the stream.
+        let rank = |q: usize| {
+            // SAFETY: `q` lies in one of the blocks, or right behind the last.
+            let b = unsafe { *blocks.add(q / 64) };
+            // Keeps the compiler from vectorizing this with loads from many
+            // addresses, which are slow.
+            let hits = opaque(b.hits);
+            let before = hits & !(!0 << (q % 64));
+            (b.rank as u32 + before.count_ones(), hits >> (q % 64) & 1 == 1)
+        };
+        let (mut starts, mut ends) = ([0; 64], [0; 64]);
+        // Items mostly follow each other, or have one byte in between that is
+        // not in the pattern. An item then starts where the last one ended.
+        let mut most = 0;
+        for i in 1..items.len() {
+            most = most.max(items[i].off.wrapping_sub(items[i - 1].off + items[i - 1].len));
+        }
+        let mut between = false;
+        let mut n = rank(items[0].off as usize - from).0;
+        for (i, s) in items.iter().take(64).enumerate() {
+            starts[i] = n;
+            let hit;
+            (n, hit) = rank((s.off + s.len) as usize - from);
+            between |= hit;
+            ends[i] = n;
+        }
+        if most > 1 || most == 1 && between {
+            for (i, s) in items.iter().take(64).enumerate() {
+                starts[i] = rank(s.off as usize - from).0;
+            }
+        }
+        (starts, ends)
     }
 
     /// Puts an item with `n` characters from `start` on in the stream into a
@@ -389,41 +440,60 @@ impl Scratch {
         }
     }
 
-    /// Scores a batch and empties it, or if few of its items match, moves
-    /// those to another batch.
+    /// Empties a batch: scores all of it, or if few of its items match, moves
+    /// those to another batch first.
     #[inline(always)]
     unsafe fn finish<E: Engine>(&mut self, job: &Job<E>, w: usize) {
         let b = &mut self.batches[w];
+        let rows = job.p.pattern.len();
         if b.fill == 0 {
             return;
         }
-        // SAFETY: passed on.
-        let found = unsafe { job.e.matching(b, &mut self.columns) };
-        let Some(found) = found.filter(|f| f.count_ones() as usize != b.fill) else {
+        let mut all = rows == 1 || self.unfiltered > 0;
+        let mut found = 0;
+        if all {
+            self.unfiltered = self.unfiltered.saturating_sub(1);
+        } else {
+            // SAFETY: passed on.
+            found = unsafe { job.e.matching(b, &mut self.columns) };
+            let count = found.count_ones() as usize;
+            all = count == b.fill;
+            if rows <= SHORT_ROWS && count * 8 > b.fill * 5 {
+                all = true;
+                self.unfiltered = UNFILTERED;
+            }
+        }
+        if all {
             // SAFETY: passed on.
             unsafe { score(job, b, &mut self.columns, &mut self.out, &mut self.rows) };
-            b.fill = 0;
-            return;
-        };
-        for lane in ones(found) {
-            let b = &self.batches[w];
-            let to = &mut self.matching[w];
-            to.push_lane(b, lane);
-            if to.fill == E::N {
-                // SAFETY: passed on.
-                unsafe { self.finish_matching(job, w) };
+        } else {
+            for lane in ones(found) {
+                let b = &self.batches[w];
+                let to = &mut self.matching[w];
+                if E::PREV {
+                    to.push_lane::<true>(b, lane)
+                } else {
+                    to.push_lane::<false>(b, lane)
+                }
+                if to.fill == E::N {
+                    // SAFETY: passed on.
+                    unsafe { self.finish_matching(job, w) };
+                }
             }
         }
         self.batches[w].fill = 0;
     }
 
+    /// Scores and empties a batch of `matching`.
     #[inline(always)]
     unsafe fn finish_matching<E: Engine>(&mut self, job: &Job<E>, w: usize) {
         let b = &mut self.matching[w];
         if b.fill > 0 {
             // SAFETY: passed on.
             unsafe {
-                job.e.matching(b, &mut self.columns);
+                if job.p.pattern.len() > SHORT_ROWS {
+                    job.e.matching(b, &mut self.columns);
+                }
                 score(job, b, &mut self.columns, &mut self.out, &mut self.rows);
             }
             b.fill = 0;

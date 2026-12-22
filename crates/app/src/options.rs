@@ -1648,6 +1648,13 @@ pub mod tests {
     }
 
     #[test]
+    fn only_items_with_newlines_have_several_lines() {
+        assert!(!opts(&[]).multi_line);
+        assert!(opts(&["--read0"]).multi_line);
+        assert!(!opts(&["--read0", "--no-multi-line"]).multi_line);
+    }
+
+    #[test]
     fn min_height_grows_with_the_layout() {
         assert_eq!(opts(&["--height=50%"]).min_height, 10 + 2);
         assert_eq!(opts(&["--height=50%", "--border", "--header=a\nb"]).min_height, 10 + 2 + 2 + 2);

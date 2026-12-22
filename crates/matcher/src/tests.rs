@@ -38,7 +38,7 @@ struct Case1<'a> {
 }
 
 /// The extent and score of a match, on text as bytes and as characters.
-fn find(algo: &Algo, kind: Kind, c: &Case1) -> Option<(usize, usize, i64)> {
+fn find(algo: &Algo, kind: Kind, c: &Case1) -> Found {
     let needle = if c.case_sensitive { c.needle.into() } else { c.needle.to_lowercase() };
     let text = runes(&needle);
     let needle = Needle { kind, text: &text, case_sensitive: c.case_sensitive, normalize: c.normalize };
@@ -60,6 +60,9 @@ fn find(algo: &Algo, kind: Kind, c: &Case1) -> Option<(usize, usize, i64)> {
     wide
 }
 
+/// Beginning, end and score of a match.
+type Found = Option<(usize, usize, i64)>;
+
 const SPACE: i64 = 10;
 const DELIM: i64 = 9;
 const WORD: i64 = 8;
@@ -68,7 +71,7 @@ const NEXT: i64 = 4;
 
 #[test]
 fn fuzzy_like_fzf() {
-    let cases: &[(bool, &str, &str, Option<(usize, usize, i64)>)] = &[
+    let cases: &[(bool, &str, &str, Found)] = &[
         (false, "fooBarbaz1", "oBZ", Some((2, 9, 48 + CAMEL - 3 - 3))),
         (false, "foo bar baz", "fbb", Some((0, 9, 48 + SPACE * 4 - 6 - 4))),
         (false, "/AutomatorDocument.icns", "rdoc", Some((9, 13, 64 + CAMEL + NEXT * 2))),
@@ -121,7 +124,7 @@ fn direction_matters() {
 fn other_kinds_like_fzf() {
     use Kind::*;
     let foo = 48 + SPACE * 4;
-    let cases: &[(Kind, bool, &str, &str, Option<(usize, usize, i64)>)] = &[
+    let cases: &[(Kind, bool, &str, &str, Found)] = &[
         (Exact, true, "fooBarbaz", "oBA", None),
         (Exact, true, "fooBarbaz", "fooBarbazz", None),
         (Exact, false, "fooBarbaz", "oBA", Some((2, 5, 48 + CAMEL + NEXT))),

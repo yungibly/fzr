@@ -154,6 +154,29 @@ fn actions_in_a_row() {
 }
 
 #[test]
+fn jump_labels() {
+    let mut s = Session::start("seq 100 | $FZR --bind ctrl-a:jump-accept --no-unicode --no-info --no-scrollbar");
+    s.see("> 1");
+    s.keys(CTRL_A);
+    s.see("l 9");
+    s.see("q 10");
+    s.keys("q");
+    ends(s, 0, "10\n");
+}
+
+/// Raw mode shows what does not match, and that includes excluded items.
+#[test]
+fn raw_mode_keeps_excluded_items() {
+    let mut s = Session::start("seq 5 | $FZR --raw --bind ctrl-a:exclude --no-unicode --no-scrollbar --gutter-raw ' ' --info=inline --no-separator");
+    s.see("> 1");
+    s.keys(CTRL_A);
+    s.until("item 1 to stop matching", |s| s.shows("4/5"));
+    s.see_rows(&["  5", "  4", "  3", "  2", "> 1", ">   < 4/5"]);
+    s.keys(ESC);
+    ends(s, 130, "");
+}
+
+#[test]
 fn reload_replaces_the_items() {
     let mut s = Session::start("seq 5 | $FZR --bind 'ctrl-a:reload(sleep 0.3; seq 10 {q}2),ctrl-b:reload-sync(sleep 0.3; echo last)'");
     s.see("5/5");
@@ -162,6 +185,10 @@ fn reload_replaces_the_items() {
     s.keys(CTRL_A);
     s.see("3/3");
     s.see("> 1");
+    if is_fzf() {
+        // It can get stuck when one reload follows another at once.
+        s.pump_for(Duration::from_millis(200));
+    }
     s.keys(CTRL_B);
     s.keys(BACKSPACE);
     // Still the old items while the new ones are on their way.
@@ -204,6 +231,13 @@ fn preview_of_a_command() {
     s.see("│ b--0");
     s.keys("d");
     s.see("│ d-d-1");
+    s.keys(ESC);
+    ends(s, 130, "");
+
+    // As many lines as fit in the window are one too many: its last row is
+    // left with a line break.
+    let mut s = Session::start("echo a | $FZR --preview 'seq 3' --preview-window up,3,border-line");
+    s.see("1/3");
     s.keys(ESC);
     ends(s, 130, "");
 }
@@ -249,6 +283,24 @@ fn mouse() {
     std::thread::sleep(Duration::from_millis(600));
     s.keys("\x1b[<0;5;8M\x1b[<0;5;8m\x1b[<0;5;8M\x1b[<0;5;8m");
     ends(s, 0, "3\n");
+}
+
+#[test]
+fn ghost_text_and_tracking() {
+    let mut s = Session::start("seq 9 | $FZR --no-unicode --ghost type --info inline --bind ctrl-a:track,ctrl-b:toggle-track --no-separator");
+    s.see("> type < 9/9");
+    s.keys("5");
+    s.see("> 5  < 1/9");
+    s.keys(CTRL_A);
+    s.see("1/9 +t");
+    s.keys(CTRL_B);
+    s.keys("x");
+    s.see("> 5x  < 0/9");
+    // Without an item there is nothing to stay on.
+    s.keys(CTRL_A);
+    s.see("0/9 +T");
+    s.keys(ESC);
+    ends(s, 130, "");
 }
 
 #[test]

@@ -28,5 +28,4 @@ fn agrees_with_the_reference() {
     check::<1>(seed, rounds);
     check::<2>(seed, rounds);
     check::<3>(seed, rounds);
-    check::<4>(seed, rounds);
 }

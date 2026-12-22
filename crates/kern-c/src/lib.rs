@@ -15,7 +15,6 @@ mod sparse;
 use fzr_core::Chunk;
 use fzr_core::kernel::*;
 use plan::Plan;
-pub use engine::SHORT;
 
 /// The versions of the vector code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,13 +157,10 @@ mod tests {
     #[test]
     fn verify_all() {
         let rounds = std::env::var("R").map_or(1000, |r| r.parse().unwrap());
-        for s in [4, 1, 6] {
-            super::SHORT.store(s, std::sync::atomic::Ordering::Relaxed);
-            for c in 0..3 {
-                for seed in 1..4 {
-                    println!("{s} {c} {seed}");
-                    verify_choice(c, seed, rounds);
-                }
+        for c in 0..3 {
+            for seed in 1..4 {
+                println!("{c} {seed}");
+                verify_choice(c, seed, rounds);
             }
         }
     }

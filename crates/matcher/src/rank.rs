@@ -457,6 +457,7 @@ fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
     let tac = m.query.config.opts.tac;
     // Groups of chunks with about the same number of matches.
     let goal = (total / (pool.threads() * 4)).max(1024);
+    #[allow(clippy::single_range_in_vec_init)]
     let mut groups = vec![0..0];
     let mut size = 0;
     for (c, part) in m.parts.iter().enumerate() {
