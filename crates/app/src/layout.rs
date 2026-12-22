@@ -280,7 +280,14 @@ impl Spec<'_> {
         (margin, padding)
     }
 
-    /// Rows taken by everything but the list, for `--height=~…`.
+    /// Rows taken by the border, margin and padding.
+    pub fn frame(&self) -> i32 {
+        let (margin, padding) = self.spacing();
+        margin[0] + margin[2] + padding[0] + padding[2]
+    }
+
+    /// Rows within the frame taken by everything but the list and the preview,
+    /// for `--height=~…`.
     pub fn overhead(&self) -> i32 {
         let section = |b: Border| if b == Border::Inline { 1 } else { b.lines() };
         let mut n = self.list_border.lines();
@@ -295,8 +302,7 @@ impl Spec<'_> {
         if self.footer > 0 {
             n += section(self.footer_border) + self.footer;
         }
-        let (margin, padding) = self.spacing();
-        n + margin[0] + margin[2] + padding[0] + padding[2]
+        n
     }
 
     /// The preview's size along its axis, before the list's needs are known.

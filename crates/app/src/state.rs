@@ -847,7 +847,7 @@ impl State {
                 rows = rows.max(1 + lines);
             }
         }
-        rows
+        rows + spec.frame()
     }
 
     // Commands.
@@ -913,5 +913,19 @@ mod tests {
         assert_eq!(withdraw(1), (8, 4, Some(5), vec![5, 8]), "before the cursor");
         assert_eq!(withdraw(7), (7, 4, Some(5), vec![5, 8]), "after it");
         assert_eq!(withdraw(5), (6, 4, Some(6), vec![8]), "under it");
+    }
+
+    /// A percentage of `--preview-window` is one of what is within the border.
+    #[test]
+    fn height_that_leaves_no_row_empty() {
+        let height = |line: &str, items| {
+            let o = opts(&line.split(' ').collect::<Vec<_>>());
+            State::new(o, Theme::empty(), (80, 24)).content_height(items)
+        };
+        assert_eq!(height("--height=~100% --info=inline", 3), 4);
+        assert_eq!(height("--height=~100% --info=inline --border --preview=x --preview-window=up,60%", 3), 12);
+        let line = "--height=~100% --border=sharp --preview=x --preview-window=up,40%,border-bottom --padding=1 \
+                    --header=hello --header-lines=2";
+        assert_eq!(height(line, 1), 14);
     }
 }
