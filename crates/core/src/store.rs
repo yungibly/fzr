@@ -19,7 +19,8 @@ pub struct Store {
 }
 
 /// Consistent view of the store. `generation` changes only on `clear`, so two
-/// snapshots of one generation share a prefix of identical chunks.
+/// snapshots of one generation share a prefix of identical chunks, unless
+/// `trim` came between them.
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub chunks: Vec<Arc<Chunk>>,
@@ -30,6 +31,11 @@ pub struct Snapshot {
 impl Store {
     pub fn new() -> Arc<Store> {
         Arc::default()
+    }
+    /// A store whose first item has the index `first`.
+    pub fn starting_at(first: u32) -> Arc<Store> {
+        let inner = Mutex::new(Inner { total: first, ..Inner::default() });
+        Arc::new(Store { inner, total: first.into() })
     }
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // No code that runs under the lock leaves `Inner` half changed.
@@ -70,14 +76,28 @@ impl Store {
     /// of the new chunks only. Returns whether anything changed.
     pub fn refresh(&self, s: &mut Snapshot) -> bool {
         let g = self.lock();
-        if s.generation != g.generation || s.chunks.len() > g.chunks.len() {
-            s.chunks.clear();
-        } else if s.chunks.len() == g.chunks.len() {
+        if s.generation != g.generation || s.total > g.total {
+            *s = Snapshot::default();
+        }
+        let first = g.chunks.first().map_or(g.total, |c| c.base());
+        let gone = s.chunks.partition_point(|c| c.base() < first);
+        let old = g.chunks.partition_point(|c| c.base() < s.total);
+        if gone == 0 && old == g.chunks.len() && s.generation == g.generation {
             return false;
         }
-        s.chunks.extend_from_slice(&g.chunks[s.chunks.len()..]);
+        s.chunks.drain(..gone);
+        s.chunks.extend_from_slice(&g.chunks[old..]);
         (s.total, s.generation) = (g.total, g.generation);
         true
+    }
+    /// Drops the leading chunks that hold only items before the index `first`.
+    /// The others keep their indexes, and `total` still counts all.
+    pub fn trim(&self, first: u32) {
+        let mut g = self.lock();
+        let gone = g.chunks.partition_point(|c| c.base() + c.len() as u32 <= first);
+        let old: Vec<_> = g.chunks.drain(..gone).collect();
+        drop(g);
+        drop(old);
     }
     /// Drops everything, for `reload`.
     pub fn clear(&self) {
@@ -168,5 +188,23 @@ mod tests {
         assert!(s.refresh(&mut kept));
         assert_eq!((kept.total, kept.text(0)), (3, &b"50"[..]));
         assert_eq!(kept.generation, s.snapshot().generation);
+    }
+
+    #[test]
+    fn trimmed_chunks_are_freed() {
+        let s = Store::new();
+        let first = Arc::downgrade(&s.push(chunk(0..5)));
+        s.push(chunk(5..9));
+        let mut kept = s.snapshot();
+        s.trim(4);
+        assert!(!s.refresh(&mut kept), "one item of the chunk is needed");
+        s.trim(6);
+        assert!(s.refresh(&mut kept) && first.upgrade().is_none());
+        assert_eq!((kept.chunks.len(), kept.total, kept.text(5)), (1, 9, &b"5"[..]));
+        assert_eq!(s.push(chunk(9..12)).base(), 9);
+        s.trim(9);
+        assert!(s.refresh(&mut kept));
+        assert_eq!((kept.chunks.len(), kept.total, kept.text(11)), (1, 12, &b"11"[..]));
+        assert_eq!(Store::starting_at(9).push(chunk(9..10)).base(), 9);
     }
 }

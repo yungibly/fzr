@@ -37,7 +37,7 @@ pub fn run(o: &Options, query: &str, stdin_is_tty: bool, write: &mut dyn FnMut(&
     let items = match view_of(o) {
         None => Items { shown: raw, raw: None, ansi: false },
         Some(view) => {
-            let mut derived = Derived::new((*view).clone());
+            let mut derived = Derived::new((*view).clone(), 0);
             derived.follow(&raw, &pool);
             let shown = derived.snapshot();
             // The walker can take items back.

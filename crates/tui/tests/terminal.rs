@@ -31,6 +31,7 @@ const TESTS: &[(&str, fn())] = &[
     ("zoom", zoom),
     ("another_program_gets_the_terminal", another_program_gets_the_terminal),
     ("stop_and_continue", stop_and_continue),
+    ("continue_without_a_stop", continue_without_a_stop),
     ("restored_however_it_ends", restored_however_it_ends),
     ("signals_end_the_event_loop", signals_end_the_event_loop),
     ("paste_mode_is_left_as_found", paste_mode_is_left_as_found),
@@ -434,6 +435,20 @@ fn stop_and_continue() {
             assert!(s.lines.contains(&"query ab".to_owned()));
             assert_eq!(s.term.text(), ["one", "two", "$ app", "[stopped]", "$"]);
         }
+    }
+}
+
+/// Nobody has restored the terminal before SIGSTOP or the like.
+fn continue_without_a_stop() {
+    for mode in ["full", "6"] {
+        let mut s = start(mode);
+        s.until_drawn();
+        s.signal(libc::SIGCONT);
+        s.until_line(if mode == "full" { "resize 80x24" } else { "resize 80x6" });
+        s.type_keys("b\r");
+        s.finish("exit 0");
+        assert!(s.lines.contains(&"query b".to_owned()));
+        assert!(!s.term.modes.contains(&2004), "{mode}");
     }
 }
 

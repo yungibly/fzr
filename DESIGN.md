@@ -64,8 +64,9 @@ A pipe that trickles for a long time gets a longer wait, up to 50 ms, so that
 it does not fill the store with tiny chunks.
 
 - For callers that poll or fan out: `Store::refresh` updates a snapshot for the
-  cost of the new chunks, `Pool::scope` runs tasks that turn up bit by bit, and
-  `Cancel::fd` becomes readable on cancellation.
+  cost of the new chunks, `Store::trim` frees what `--tail` has passed,
+  `Pool::scope` runs tasks that turn up bit by bit, and `Cancel::fd` becomes
+  readable on cancellation.
 
 ### matcher
 ```rust
