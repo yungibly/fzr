@@ -1,7 +1,7 @@
 //! The parts that AVX2 and NEON share. They have neither lookups in large
 //! tables nor an instruction that moves selected bytes together, so classes
 //! come from pairs of 16-entry tables, one per half of a byte, and bytes are
-//! compacted 8 at a time by a shuffle that a table of 256 supplies.
+//! moved together 8 at a time by a shuffle that a table of 256 supplies.
 // See `lanes`: a caller vouches for the CPU and the pointers, and there is
 // nothing to add in each function.
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -108,8 +108,7 @@ impl<L: Bytes> Codes<L> {
         let mut sets: Vec<(u8, u16)> = Vec::new();
         let mut values = Vec::new();
         for high in 0..8u8 {
-            let after: [u8; 16] =
-                std::array::from_fn(|l| bonus(class(high << 4 | l as u8), LOWER));
+            let after: [u8; 16] = std::array::from_fn(|l| bonus(class(high << 4 | l as u8), LOWER));
             for (i, &value) in after.iter().enumerate() {
                 if value == other || after[..i].contains(&value) {
                     continue;
@@ -204,127 +203,148 @@ impl<L: Bytes> Decode<L> for Codes<L> {
     }
 }
 
-/// For each set of 8 bits, their positions in order.
-static ORDER: [u64; 256] = {
-    let mut t = [0; 256];
+/// How to move the members of a set of 8 characters together.
+#[repr(C, align(32))]
+struct Members {
+    /// Their positions, counted from 8 characters earlier, and before each the
+    /// one before it.
+    pairs: [u8; 16],
+    /// Their positions.
+    order: u64,
+    count: usize,
+}
+static MEMBERS: [Members; 256] = {
+    let mut t = [const { Members { pairs: [0; 16], order: 0, count: 0 } }; 256];
     let mut set = 0;
     while set < 256 {
-        let (mut bit, mut n) = (0, 0);
-        while bit < 8 {
-            if set >> bit & 1 == 1 {
-                t[set] |= bit << (8 * n);
+        let (mut at, mut n) = (0, 0);
+        while at < 8 {
+            if set >> at & 1 == 1 {
+                t[set].pairs[2 * n] = at + 7;
+                t[set].pairs[2 * n + 1] = at + 8;
+                t[set].order |= (at as u64) << (8 * n);
                 n += 1;
             }
-            bit += 1;
+            at += 1;
         }
+        t[set].count = n;
         set += 1;
     }
     t
 };
-/// The same, but counted from 8 characters earlier, and before each position
-/// the one before it.
-static PAIRS: Aligned = {
-    let mut t = [[0; 16]; 256];
-    let mut set = 0;
-    while set < 256 {
-        let mut i = 0;
-        while i < 8 {
-            let at = (ORDER[set] >> (8 * i)) as u8;
-            t[set][2 * i] = at + 7;
-            t[set][2 * i + 1] = at + 8;
-            i += 1;
-        }
-        set += 1;
+/// For each group of 8 characters in 256, the position of its first one, 8
+/// times.
+static FIRST_OF: [[u64; 8]; 4] = {
+    let mut t = [[0; 8]; 4];
+    let mut i = 0;
+    while i < 32 {
+        t[i / 8][i % 8] = 8 * i as u64 * 0x0101_0101_0101_0101;
+        i += 1;
     }
-    Aligned(t)
+    t
 };
-#[repr(align(64))]
-struct Aligned([[u8; 16]; 256]);
-
-/// For each byte of `x`, the number of bits set in it and all lower ones.
-#[inline(always)]
-fn running_count(x: u64) -> u64 {
-    let x = x - (x >> 1 & 0x5555_5555_5555_5555);
-    let x = (x & 0x3333_3333_3333_3333) + (x >> 2 & 0x3333_3333_3333_3333);
-    (x + (x >> 4) & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(all(1))
-}
-
-/// This in every byte.
-const fn all(b: u8) -> u64 {
-    b as u64 * 0x0101_0101_0101_0101
-}
 
 impl<L: Bytes> Codes<L> {
     /// Puts the characters of the 64 at `text` that occur in the pattern and
-    /// are selected by `mask` into `s` at `n`; returns which they are. `FIRST`
-    /// tells that the 8 characters before may not be read.
+    /// are selected by `mask` into `s` at `n`; returns which they are. `block`
+    /// is the number of the 64 characters in the item or group. `FIRST` tells
+    /// that the 8 characters before may not be read, `MANY` is `self.many`.
     #[inline(always)]
-    unsafe fn append<const FIRST: bool>(
+    unsafe fn append<const FIRST: bool, const MANY: bool>(
         &self,
         text: *const u8,
-        pos: u8,
+        block: usize,
         mask: u64,
         s: &mut Stream,
-        n: usize,
+        n: &mut usize,
     ) -> u64 {
-        let hits = L::find(&self.find, self.many, text) & mask;
-        // How many come before each group of 8.
-        let before = running_count(hits) << 8;
-        let (to_cur, to_pos) = (s.cur.as_mut_ptr().add(2 * n), s.pos.as_mut_ptr().add(n));
+        let hits = L::find(&self.find, MANY, text) & mask;
+        // The volatile access keeps the compiler from turning the reads of single
+        // bytes into shifts, which take three times as many instructions.
+        let mut sets = [0u64];
+        sets.as_mut_ptr().write_volatile(hits.to_le());
+        let sets = sets.as_ptr().cast::<u8>();
+        let (to_cur, to_pos) = (s.cur.as_mut_ptr(), s.pos.as_mut_ptr());
         let mut head = [0u8; 16];
         for k in 0..8 {
-            let n = (before >> (8 * k) & 255) as usize;
-            let set = (hits >> (8 * k) & 255) as usize;
+            let set = &MEMBERS[sets.add(k).read_volatile() as usize];
             let mut from = text.wrapping_add(8 * k).wrapping_sub(8);
             if FIRST && k == 0 {
                 head[8..].copy_from_slice(&text.cast::<[u8; 8]>().read());
                 from = head.as_ptr();
             }
-            L::shuffle(from, &PAIRS.0[set], to_cur.add(2 * n));
-            // Nothing carries over: `pos` is a multiple of 64.
-            let pos = ORDER[set] + all(pos + 8 * k as u8);
-            to_pos.add(n).cast::<u64>().write_unaligned(pos.to_le());
+            L::shuffle(from, &set.pairs, to_cur.add(2 * *n));
+            // Nothing carries over from one byte to the next.
+            let pos = set.order + FIRST_OF[block % 4][k];
+            to_pos.add(*n).cast::<u64>().write_unaligned(pos.to_le());
+            *n += set.count;
         }
         hits
     }
-}
-
-impl<L: Bytes> Front for Codes<L> {
     #[inline(always)]
-    unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
+    unsafe fn append_blocks<const MANY: bool>(
+        &self,
+        text: *const u8,
+        from: usize,
+        count: usize,
+        s: &mut Stream,
+    ) {
         let mut n = s.len;
         for b in 0..count {
             let p = text.add(from + 64 * b);
             L::prefetch(p.wrapping_add(AHEAD));
-            let pos = (b % 4 * 64) as u8;
+            s.ranks.as_mut_ptr().add(b).write(n as u32);
             let hits = if b == 0 && from < 8 {
-                self.append::<true>(p, pos, !0, s, n)
+                self.append::<true, MANY>(p, b, !0, s, &mut n)
             } else {
-                self.append::<false>(p, pos, !0, s, n)
+                self.append::<false, MANY>(p, b, !0, s, &mut n)
             };
             s.hits.as_mut_ptr().add(b).write(hits);
-            s.ranks.as_mut_ptr().add(b).write(n as u32);
-            n += hits.count_ones() as usize;
         }
         s.hits.as_mut_ptr().add(count).write(0);
         s.ranks.as_mut_ptr().add(count).write(n as u32);
         s.len = n;
     }
     #[inline(always)]
-    unsafe fn item(&self, text: *const u8, from: usize, len: usize, blocks: usize, s: &mut Stream) {
-        let (p, first) = (text.add(from), mask(len));
-        let hits = if from < 8 {
-            self.append::<true>(p, 0, first, s, s.len)
+    unsafe fn append_item<const MANY: bool>(
+        &self,
+        text: *const u8,
+        from: usize,
+        len: usize,
+        blocks: usize,
+        s: &mut Stream,
+    ) {
+        let (p, mut n) = (text.add(from), s.len);
+        if from < 8 {
+            self.append::<true, MANY>(p, 0, mask(len), s, &mut n);
         } else {
-            self.append::<false>(p, 0, first, s, s.len)
-        };
-        s.len += hits.count_ones() as usize;
-        let mut done = 64;
-        while done < len || done < 64 * blocks {
-            let mask = mask(len.saturating_sub(done));
-            let hits = self.append::<false>(p.add(done), done as u8, mask, s, s.len);
-            s.len += hits.count_ones() as usize;
-            done += 64;
+            self.append::<false, MANY>(p, 0, mask(len), s, &mut n);
+        }
+        let mut b = 1;
+        while 64 * b < len || b < blocks {
+            let mask = mask(len.saturating_sub(64 * b));
+            self.append::<false, MANY>(p.add(64 * b), b, mask, s, &mut n);
+            b += 1;
+        }
+        s.len = n;
+    }
+}
+
+impl<L: Bytes> Front for Codes<L> {
+    #[inline(always)]
+    unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
+        if self.many {
+            self.append_blocks::<true>(text, from, count, s)
+        } else {
+            self.append_blocks::<false>(text, from, count, s)
+        }
+    }
+    #[inline(always)]
+    unsafe fn item(&self, text: *const u8, from: usize, len: usize, blocks: usize, s: &mut Stream) {
+        if self.many {
+            self.append_item::<true>(text, from, len, blocks, s)
+        } else {
+            self.append_item::<false>(text, from, len, blocks, s)
         }
     }
 }
