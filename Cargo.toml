@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+fzr-core = { path = "crates/core" }
+fzr-matcher = { path = "crates/matcher" }
+fzr-walk = { path = "crates/walk" }
+fzr-grep = { path = "crates/grep" }
+fzr-preview = { path = "crates/preview" }
+fzr-tui = { path = "crates/tui" }
+memchr = "2.8"
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs", "process", "termios", "event", "pipe", "stdio", "mm", "param"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+# Same code generation as release minus the slow link; use it while iterating.
+[profile.bench]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

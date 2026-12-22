@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs a benchmark alone on the machine, once running builds have finished.
+# Build first and pass only the finished binary, so the lock is held briefly.
+d=${TMPDIR:-/tmp}/fzr-locks; mkdir -p "$d"
+exec flock "$d/gate" flock "$d/cpu" "$@"

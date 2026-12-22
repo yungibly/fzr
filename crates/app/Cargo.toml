@@ -1,0 +1,17 @@
+[package]
+name = "fzr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fzr"
+path = "src/main.rs"
+
+[dependencies]
+fzr-core.workspace = true
+fzr-matcher.workspace = true
+fzr-walk.workspace = true
+fzr-grep.workspace = true
+fzr-preview.workspace = true
+fzr-tui.workspace = true

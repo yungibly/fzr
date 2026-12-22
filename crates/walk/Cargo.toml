@@ -1,0 +1,8 @@
+[package]
+name = "fzr-walk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fzr-core.workspace = true
