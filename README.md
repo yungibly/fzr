@@ -14,7 +14,7 @@ It runs on Linux and macOS, on x86-64 and ARM.
 
 ## Install
 
-With [Rust](https://rustup.rs) 1.95 or newer:
+With [Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/yungibly/fzr fzr-app
@@ -101,8 +101,13 @@ fzr takes 1 to 2 ms and fzf 4 to 27 ms, which nobody will notice.
 | one more letter in a search of the Linux source | 470 to 580 ms with `rg` | 20 to 110 ms |
 
 The two rows without a disk cache are single runs. The first letter of a content
-search is not listed, because fzr stops at a million matches. Speed on ARM has
-not been measured.
+search is not listed, because fzr stops at a million matches.
+
+The same searches on other machines, from a key press to the screen:
+
+| | fzf | fzr |
+| --- | --- | --- |
+| ARM server, Neoverse N2, 4 cores | 81 to 504 ms | 9 to 25 ms |
 
 ## Licence
 

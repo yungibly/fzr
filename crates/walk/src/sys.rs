@@ -106,6 +106,7 @@ pub fn fd_stamp(fd: BorrowedFd) -> Result<Stamp, Errno> {
 
 /// Opens `path`. If the process has no descriptor left, waits for others to
 /// close theirs, but only for some seconds in total.
+#[allow(deprecated)] // Its new name, `try_update`, is not in Rust 1.89.
 fn open_at(dir: BorrowedFd, path: impl Arg + Copy, flags: OFlags) -> Result<OwnedFd, Errno> {
     static PATIENCE: AtomicU32 = AtomicU32::new(2000);
     loop {

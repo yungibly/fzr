@@ -7,5 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 memchr.workspace = true
-libc.workspace = true
 rustix.workspace = true
