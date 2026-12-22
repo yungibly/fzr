@@ -221,6 +221,15 @@ unsafe fn find_32(pairs: &[[__m256i; 2]; 2], both: bool, text: *const u8) -> u64
 #[target_feature(enable = "avx2")]
 #[inline]
 pub fn with_signature(sigs: &[u64], sig: u64) -> u64 {
+    // For a constant length the compiler writes out all of the loop.
+    match sigs.first_chunk::<64>() {
+        Some(all) => with_signature_among(all, sig),
+        None => with_signature_among(sigs, sig),
+    }
+}
+#[target_feature(enable = "avx2")]
+#[inline]
+fn with_signature_among(sigs: &[u64], sig: u64) -> u64 {
     let want = _mm256_set1_epi64x(sig as i64);
     let (fours, rest) = sigs.as_chunks::<4>();
     let mut all = 0;

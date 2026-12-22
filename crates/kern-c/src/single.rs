@@ -2,6 +2,8 @@
 //! occurrence with a bonus of 8 or more, or else of the one with the highest
 //! bonus. That takes no batches: from sets of 64 occurrences at a time one can
 //! tell for each item in a few steps where the first of a kind is.
+// See `lanes`: a caller vouches for the CPU and the pointers, and there is
+// nothing to add in each function.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::front::{AHEAD, Engine, ones, wanted};
 use crate::lanes::Lanes;

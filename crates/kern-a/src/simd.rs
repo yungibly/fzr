@@ -32,6 +32,10 @@ pub trait Task {
 
 pub trait Simd: Copy + 'static {
     const LANES: usize;
+    /// How many groups are tested side by side for the pattern. Each step of
+    /// that test waits for the one before. More than one group helps if that
+    /// leaves much of the CPU idle.
+    const WAYS: usize;
     /// How many rows of the recurrence fit in registers at once.
     const ROWS: usize;
     /// One byte per lane.
@@ -129,27 +133,32 @@ pub trait Simd: Copy + 'static {
     unsafe fn interleave(a: Self::V, b: Self::V) -> (Self::V, Self::V);
 
     /// Transposes 16 bytes from each of `LANES` rows: vector c holds byte
-    /// `rows[l] + c` from `text` in lane l. All of those must be readable.
+    /// `rows[first + l] + c` from `text` in lane l. All of those must be
+    /// readable.
     #[inline(always)]
-    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES]) -> [Self::V; BLOCK] {
+    unsafe fn transpose(
+        text: *const u8,
+        rows: &[u32; MAX_LANES],
+        first: usize,
+    ) -> [Self::V; BLOCK] {
         unsafe {
             let a = [
-                Self::row(text, rows, 0),
-                Self::row(text, rows, 1),
-                Self::row(text, rows, 2),
-                Self::row(text, rows, 3),
-                Self::row(text, rows, 4),
-                Self::row(text, rows, 5),
-                Self::row(text, rows, 6),
-                Self::row(text, rows, 7),
-                Self::row(text, rows, 8),
-                Self::row(text, rows, 9),
-                Self::row(text, rows, 10),
-                Self::row(text, rows, 11),
-                Self::row(text, rows, 12),
-                Self::row(text, rows, 13),
-                Self::row(text, rows, 14),
-                Self::row(text, rows, 15),
+                Self::row(text, rows, first),
+                Self::row(text, rows, first + 1),
+                Self::row(text, rows, first + 2),
+                Self::row(text, rows, first + 3),
+                Self::row(text, rows, first + 4),
+                Self::row(text, rows, first + 5),
+                Self::row(text, rows, first + 6),
+                Self::row(text, rows, first + 7),
+                Self::row(text, rows, first + 8),
+                Self::row(text, rows, first + 9),
+                Self::row(text, rows, first + 10),
+                Self::row(text, rows, first + 11),
+                Self::row(text, rows, first + 12),
+                Self::row(text, rows, first + 13),
+                Self::row(text, rows, first + 14),
+                Self::row(text, rows, first + 15),
             ];
             Self::shuffle_once(Self::shuffle_once(Self::shuffle_once(Self::shuffle_once(a))))
         }

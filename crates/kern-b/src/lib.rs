@@ -91,6 +91,8 @@ pub struct Kernel {
     rate: AtomicUsize,
 }
 
+// There is one per query.
+#[allow(clippy::large_enum_variant)]
 enum Engine {
     Single(single::Tables),
     /// The latter for patterns that are not too long.

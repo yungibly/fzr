@@ -378,7 +378,10 @@ unsafe fn score<S: Simd>(t: &Tables, count: usize, buf: &mut Buffers) {
 /// the position right after a match, that is two short of the score itself;
 /// `near` has these two more than `far`. The bonus of the run that ends at the
 /// last event is in `run`, plus the same constant as `near`.
-#[inline(always)]
+// Without optimization, variables do not share stack space, and those of all
+// instances in one function would be too much for a thread.
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
 unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buffers) {
     // SAFETY (of all below): a lane starts at `n` at most, so it reads less
     // than `columns + 64` elements behind that. `best` has a row per column,

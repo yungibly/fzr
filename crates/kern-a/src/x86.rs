@@ -10,6 +10,7 @@ pub struct Avx512;
 // pointers are valid as each method's documentation demands.
 impl Simd for Avx512 {
     const LANES: usize = 64;
+    const WAYS: usize = 1;
     const ROWS: usize = 4;
     type V = __m512i;
     type M = __mmask64;
@@ -268,6 +269,7 @@ macro_rules! no_mask_registers {
         // SAFETY (all blocks): the trait's contract, as for `Avx512`.
         impl Simd for $name {
             const LANES: usize = $lanes;
+            const WAYS: usize = 1;
             const ROWS: usize = 2;
             type V = $v;
             type M = $v;

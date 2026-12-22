@@ -27,6 +27,7 @@ unsafe fn bytes(v: [uint16x8_t; 2]) -> [V; 2] {
 // valid as each method's documentation demands.
 impl Simd for Neon {
     const LANES: usize = 16;
+    const WAYS: usize = 4;
     const ROWS: usize = 4;
     type V = V;
     type M = V;

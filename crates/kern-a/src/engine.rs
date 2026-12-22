@@ -38,7 +38,8 @@ pub struct Row {
 #[derive(Clone, Copy)]
 pub struct Line(pub [u8; 64]);
 
-/// Up to one item per lane.
+/// Items to be processed together, up to one per lane, or for fresh items one
+/// per lane of `Simd::WAYS` vectors.
 #[repr(C, align(64))]
 #[derive(Clone)]
 struct Group {
@@ -146,8 +147,9 @@ impl Output {
         self.zeros.resize(items.div_ceil(64), 0);
     }
     #[inline(always)]
-    fn put(&mut self, g: &Group, scores: &[u16; MAX_LANES]) {
-        for (&i, &s) in g.item[..g.n].iter().zip(scores) {
+    fn put<S: Simd>(&mut self, i: &Input, scores: &[u16; MAX_LANES]) {
+        let items = &i.group.item[i.first..i.group.n];
+        for (&i, &s) in items.iter().zip(&scores[..S::LANES]) {
             self.scores[i as usize] = s;
         }
     }
@@ -210,6 +212,8 @@ struct Input<'a> {
     plan: &'a Plan,
     text: &'a [u8],
     group: &'a mut Group,
+    /// The item in the first lane.
+    first: usize,
     /// `Plan::before_class` of the character before each item.
     before: &'a Line,
 }
@@ -219,7 +223,7 @@ impl Input<'_> {
     #[inline(always)]
     fn fill_up(&mut self, lanes: usize) {
         let g = &mut *self.group;
-        for l in g.n..lanes {
+        for l in g.n..self.first + lanes {
             (g.off[l], g.len[l]) = (g.off[g.n - 1], g.len[g.n - 1]);
         }
         debug_assert!(
@@ -228,26 +232,27 @@ impl Input<'_> {
     }
 
     /// Transposes the 16 columns from `at`. Those past an item's end are 255.
+    /// `way` counts vectors from the first lane.
     #[inline(always)]
-    unsafe fn block<S: Simd>(&self, at: usize) -> [S::V; BLOCK] {
+    unsafe fn block<S: Simd>(&self, at: usize, way: usize) -> [S::V; BLOCK] {
         // SAFETY: the caller vouches for S. Items shorter than `at + 16` by no
         // more than PAD are read into the padding that follows the text;
         // beyond that, reads are moved to where they stay inside of it.
         unsafe {
-            let g = &*self.group;
+            let (g, first) = (&*self.group, self.first + way * S::LANES);
             if at + BLOCK <= g.shortest {
-                return S::transpose(self.text.as_ptr().add(at), &g.off);
+                return S::transpose(self.text.as_ptr().add(at), &g.off, first);
             }
             let mut cols = if at + BLOCK <= g.shortest + fzr_core::PAD {
-                S::transpose(self.text.as_ptr().add(at), &g.off)
+                S::transpose(self.text.as_ptr().add(at), &g.off, first)
             } else {
                 let last = self.text.len() - BLOCK;
                 let off = g.off.map(|o| (o as usize + at).min(last) as u32);
-                S::transpose(self.text.as_ptr(), &off)
+                S::transpose(self.text.as_ptr(), &off, first)
             };
             let mut left = Line([0; 64]);
             for l in 0..S::LANES {
-                left.0[l] = g.len[l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
+                left.0[l] = g.len[first + l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
             }
             let left = S::load(left.0.as_ptr());
             for (c, col) in cols.iter_mut().enumerate() {
@@ -257,9 +262,10 @@ impl Input<'_> {
         }
     }
 
+    /// Bit i is set if lane i has an item of its own, of any vector.
     #[inline(always)]
     fn lanes(&self) -> u64 {
-        u64::MAX >> (64 - self.group.n)
+        u64::MAX >> (64 - (self.group.n - self.first))
     }
 }
 
@@ -334,6 +340,8 @@ struct Walk<'a, S: Simd, const T: usize> {
     /// `Plan::forward` or `Plan::backward`.
     tables: &'a [[u8; 16]],
     one: S::V,
+    /// The state in which all characters are taken.
+    end: S::V,
 }
 
 /// 1 or 2 if so many tables hold the pattern's characters and at least one
@@ -350,9 +358,12 @@ fn tables(p: &Plan) -> usize {
 impl<'a, S: Simd, const T: usize> Walk<'a, S, T> {
     /// The walk and its first state.
     #[inline(always)]
-    unsafe fn new(tables: &'a [[u8; 16]]) -> (Self, S::V) {
+    unsafe fn new(p: &Plan, tables: &'a [[u8; 16]]) -> (Self, S::V) {
         // SAFETY: the caller vouches for S.
-        unsafe { (Walk { tables, one: S::one() }, S::splat(S::INDEX_BIAS)) }
+        unsafe {
+            let end = S::splat(S::INDEX_BIAS + p.pattern.len() as u8);
+            (Walk { tables, one: S::one(), end }, S::splat(S::INDEX_BIAS))
+        }
     }
     #[inline(always)]
     unsafe fn next(&self, state: S::V, text: S::V) -> S::V {
@@ -383,43 +394,70 @@ impl<'a, S: Simd, const T: usize> Walk<'a, S, T> {
     }
 }
 
-/// Finds the lanes that match. With `KEEP`, fills `raw`, `text` and `state`.
-#[inline(always)]
-unsafe fn scan<S: Simd, const KEEP: bool>(i: &Input, c: Option<&Columns>) -> u64 {
-    // SAFETY: the caller vouches for S and made `c` for this group.
-    unsafe {
-        match tables(i.plan) {
-            1 => scan_with::<S, KEEP, 1>(i, c),
-            2 => scan_with::<S, KEEP, 2>(i, c),
-            _ => scan_with::<S, KEEP, 3>(i, c),
+/// Runs `$f` compiled for the plan's `tables`.
+macro_rules! by_tables {
+    ($plan:expr, $f:ident($($arg:expr),*)) => {
+        match tables($plan) {
+            1 => $f::<S, 1>($($arg),*),
+            2 => $f::<S, 2>($($arg),*),
+            _ => $f::<S, 3>($($arg),*),
         }
-    }
+    };
+}
+
+/// Finds the lanes that match among those of `Simd::WAYS` vectors.
+#[inline(always)]
+unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
+    const { assert!(S::WAYS == 1 || S::WAYS == 4) };
+    // SAFETY: the caller vouches for S.
+    unsafe { if S::WAYS == 1 { sift_ways::<S, T, 1>(i) } else { sift_ways::<S, T, 4>(i) } }
 }
 
 #[inline(always)]
-unsafe fn scan_with<S: Simd, const KEEP: bool, const T: usize>(
-    i: &Input,
-    c: Option<&Columns>,
-) -> u64 {
-    // SAFETY: as in `scan`.
+unsafe fn sift_ways<S: Simd, const T: usize, const WAYS: usize>(i: &Input) -> u64 {
+    // SAFETY: the caller vouches for S.
     unsafe {
         let p = i.plan;
-        let (walk, mut state) = Walk::<S, T>::new(&p.forward);
+        let (walk, start) = Walk::<S, T>::new(p, &p.forward);
+        let mut state = [start; WAYS];
         for at in (0..i.group.longest).step_by(BLOCK) {
-            let raw = i.block::<S>(at);
-            for (k, &raw) in raw.iter().enumerate() {
-                let t = folded::<S>(p, raw);
-                state = walk.next(state, t);
-                if let (true, Some(c)) = (KEEP, c) {
-                    let j = (at + k) * S::LANES;
-                    S::store(c.raw.add(j), raw);
-                    S::store(c.text.add(j), t);
-                    S::store(c.state.add(j), Walk::<S, T>::taken(state));
+            let mut raw = [[start; BLOCK]; WAYS];
+            for (w, raw) in raw.iter_mut().enumerate() {
+                *raw = i.block::<S>(at, w);
+            }
+            for c in 0..BLOCK {
+                for (state, raw) in state.iter_mut().zip(&raw) {
+                    *state = walk.next(*state, folded::<S>(p, raw[c]));
                 }
             }
         }
-        let taken = Walk::<S, T>::taken(state);
-        S::bits(S::eq(taken, S::splat(p.pattern.len() as u8))) & i.lanes()
+        let mut found = 0;
+        for (w, &state) in state.iter().enumerate() {
+            found |= S::bits(S::eq(state, walk.end)) << (w * S::LANES);
+        }
+        found & i.lanes()
+    }
+}
+
+/// Finds the lanes that match and fills `raw`, `text` and `state`.
+#[inline(always)]
+unsafe fn scan<S: Simd, const T: usize>(i: &Input, c: &Columns) -> u64 {
+    // SAFETY: the caller vouches for S and made `c` for this group.
+    unsafe {
+        let p = i.plan;
+        let (walk, mut state) = Walk::<S, T>::new(p, &p.forward);
+        for at in (0..i.group.longest).step_by(BLOCK) {
+            let raw = i.block::<S>(at, 0);
+            for (k, &raw) in raw.iter().enumerate() {
+                let t = folded::<S>(p, raw);
+                state = walk.next(state, t);
+                let j = (at + k) * S::LANES;
+                S::store(c.raw.add(j), raw);
+                S::store(c.text.add(j), t);
+                S::store(c.state.add(j), Walk::<S, T>::taken(state));
+            }
+        }
+        S::bits(S::eq(state, walk.end)) & i.lanes()
     }
 }
 
@@ -431,20 +469,8 @@ struct Band {
 
 /// Finds the band for the items in `lanes`, all of which match.
 #[inline(always)]
-unsafe fn band<S: Simd>(i: &Input, c: &Columns, lanes: S::V) -> Band {
+unsafe fn band<S: Simd, const T: usize>(i: &Input, c: &Columns, lanes: S::V) -> Band {
     // SAFETY: the caller vouches for S and `scan` filled `c`.
-    unsafe {
-        match tables(i.plan) {
-            1 => band_with::<S, 1>(i, c, lanes),
-            2 => band_with::<S, 2>(i, c, lanes),
-            _ => band_with::<S, 3>(i, c, lanes),
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn band_with<S: Simd, const T: usize>(i: &Input, c: &Columns, lanes: S::V) -> Band {
-    // SAFETY: as in `band`.
     unsafe {
         let m = i.plan.pattern.len();
         let columns = i.group.longest.next_multiple_of(BLOCK);
@@ -462,7 +488,7 @@ unsafe fn band_with<S: Simd, const T: usize>(i: &Input, c: &Columns, lanes: S::V
         if m < BOUND_ABOVE {
             return band;
         }
-        let (walk, mut state) = Walk::<S, T>::new(&i.plan.backward);
+        let (walk, mut state) = Walk::<S, T>::new(i.plan, &i.plan.backward);
         let mut left = 0;
         let mut j = columns;
         while left < m {
@@ -834,7 +860,7 @@ unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
         let mut best = S::splat(0);
         let mut before = S::load(i.before.0.as_ptr());
         for at in (0..i.group.longest).step_by(BLOCK) {
-            for raw in i.block::<S>(at) {
+            for raw in i.block::<S>(at, 0) {
                 let t = folded::<S>(p, raw);
                 let b = k.bonus(k.index(&mut before, raw));
                 for r in (1..M).rev() {
@@ -867,7 +893,7 @@ unsafe fn single<S: Simd>(i: &Input) -> [u16; MAX_LANES] {
         let mut before = S::load(i.before.0.as_ptr());
         let mut best = S::splat(0);
         for at in (0..i.group.longest).step_by(BLOCK) {
-            for raw in i.block::<S>(at) {
+            for raw in i.block::<S>(at, 0) {
                 let own = S::lut(k.bonus, k.index(&mut before, raw));
                 let eq = S::eq_and_gt(folded::<S>(p, raw), chr, decided, best);
                 best = S::max(best, S::keep(eq, own));
@@ -884,8 +910,34 @@ unsafe fn single<S: Simd>(i: &Input) -> [u16; MAX_LANES] {
     }
 }
 
-/// Scores a group. FRESH items may not match; if few do, those that do are
-/// left for another group.
+/// The share of matches among fresh items, of 256, that makes up for the lanes
+/// lost to others.
+fn enough(m: usize) -> usize {
+    match m {
+        1 => 0,
+        ..=SMALL => 140,
+        _ => 190,
+    }
+}
+
+/// Finds the items that match in a group for all of `Simd::WAYS` vectors.
+struct Sift<'a, S> {
+    input: Input<'a>,
+    s: PhantomData<S>,
+}
+
+impl<S: Simd> Task for Sift<'_, S> {
+    type Out = u64;
+    #[inline(always)]
+    unsafe fn run(mut self) -> u64 {
+        self.input.fill_up(S::LANES * S::WAYS);
+        // SAFETY: the caller vouches for S.
+        unsafe { by_tables!(self.input.plan, sift(&self.input)) }
+    }
+}
+
+/// Scores a group, or one vector of it. FRESH items may not match; if few do,
+/// those that do are left for another group.
 struct Process<'a, S, const FRESH: bool> {
     input: Input<'a>,
     shared: &'a mut Shared,
@@ -905,16 +957,8 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
             let Shared { work, out, unsure } = self.shared;
             let m = i.plan.pattern.len();
             if m == 1 {
-                out.put(i.group, &single::<S>(i));
+                out.put::<S>(i, &single::<S>(i));
                 return 0;
-            }
-            // The share of matches, of 256, that makes up for the lanes lost
-            // to other items.
-            let enough = if m <= SMALL { 140 } else { 190 };
-            if FRESH && work.density < enough {
-                let found = scan::<S, false>(i, None);
-                work.saw::<S>(found);
-                return found;
             }
             if m <= SMALL {
                 let scores = match m {
@@ -923,16 +967,16 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
                     _ => small::<S, 4>(i),
                 };
                 if FRESH {
-                    work.saw::<S>(S::nonzero(&scores) & i.lanes());
+                    work.saw(S::LANES, S::nonzero(&scores) & i.lanes());
                 }
-                out.put(i.group, &scores);
+                out.put::<S>(i, &scores);
                 return 0;
             }
             let columns = work.columns(i.group.longest, S::LANES);
-            let found = scan::<S, true>(i, Some(&columns));
+            let found = by_tables!(i.plan, scan(i, &columns));
             if FRESH {
-                work.saw::<S>(found);
-                if found.count_ones() as usize * 256 < S::LANES * enough {
+                work.saw(S::LANES, found);
+                if found.count_ones() as usize * 256 < S::LANES * enough(m) {
                     return found;
                 }
             }
@@ -940,24 +984,26 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
             for l in 0..S::LANES {
                 lanes.0[l] = if found >> l & 1 == 1 { 255 } else { 0 };
             }
-            let band = band::<S>(i, &columns, S::load(lanes.0.as_ptr()));
+            let lanes = S::load(lanes.0.as_ptr());
+            let band = by_tables!(i.plan, band(i, &columns, lanes));
             let (mut scores, base) = if self.wide {
                 (recurrence::<S, Wide>(i, &columns, &band), 0)
             } else {
                 (recurrence::<S, Narrow>(i, &columns, &band), base(m - 1) as u16)
             };
             let g = &*i.group;
-            for (l, score) in scores.iter_mut().enumerate().take(g.n) {
+            for (l, score) in scores[..S::LANES.min(g.n - i.first)].iter_mut().enumerate() {
                 if found >> l & 1 == 0 {
                     *score = 0;
                 } else if base > 0 && *score <= UNSURE {
-                    let (off, len, item) = (g.off[l], g.len[l], g.item[l]);
+                    let at = i.first + l;
+                    let (off, len, item) = (g.off[at], g.len[at], g.item[at]);
                     unsure.push(Row { off, len, item, before: i.before.0[l] });
                 } else {
                     *score += base;
                 }
             }
-            out.put(g, &scores);
+            out.put::<S>(i, &scores);
             0
         }
     }
@@ -966,8 +1012,8 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
 impl Work {
     /// Takes note of how many items of a group matched.
     #[inline(always)]
-    fn saw<S: Simd>(&mut self, found: u64) {
-        let share = found.count_ones() as usize * 256 / S::LANES;
+    fn saw(&mut self, lanes: usize, found: u64) {
+        let share = found.count_ones() as usize * 256 / lanes;
         self.density = (self.density * 7 + share) / 8;
     }
 }
@@ -1009,7 +1055,7 @@ impl<'a, S: Simd> Engine<'a, S> {
         unsafe {
             S::prefetch(start);
             S::prefetch(start.wrapping_add(len as usize - 1));
-            if g.n == S::LANES {
+            if g.n == S::LANES * S::WAYS {
                 self.fresh(bin);
             }
         }
@@ -1034,7 +1080,7 @@ impl<'a, S: Simd> Engine<'a, S> {
             // Neighbouring bins now share groups.
             let mut rest = Group::EMPTY;
             for bin in 0..self.b.fresh.0.len() {
-                while rest.take_from(&mut self.b.fresh.0[bin], S::LANES) {
+                while rest.take_from(&mut self.b.fresh.0[bin], S::LANES * S::WAYS) {
                     self.fresh_rest(&mut rest);
                 }
             }
@@ -1043,12 +1089,12 @@ impl<'a, S: Simd> Engine<'a, S> {
             }
             for bin in &mut self.b.matching.0 {
                 while rest.take_from(bin, S::LANES) {
-                    self.source.process::<S, false>(&mut rest, &mut self.b.shared, false);
+                    self.source.process::<S, false>(&mut rest, 0, &mut self.b.shared, false);
                     rest.n = 0;
                 }
             }
             if rest.n > 0 {
-                self.source.process::<S, false>(&mut rest, &mut self.b.shared, false);
+                self.source.process::<S, false>(&mut rest, 0, &mut self.b.shared, false);
             }
             let shared = &mut self.b.shared;
             self.source.rows::<S>(&mut self.b.long, shared, false);
@@ -1061,21 +1107,12 @@ impl<'a, S: Simd> Engine<'a, S> {
 
     unsafe fn fresh(&mut self, bin: usize) {
         let Buffers { fresh, matching, shared, .. } = &mut *self.b;
-        let g = &mut fresh.0[bin];
-        unsafe {
-            let found = self.source.process::<S, true>(g, shared, false);
-            self.source.regroup::<S>(g, found, matching, shared);
-        }
-        g.n = 0;
+        unsafe { self.source.fresh::<S>(&mut fresh.0[bin], matching, shared) }
     }
 
     unsafe fn fresh_rest(&mut self, g: &mut Group) {
         let Buffers { matching, shared, .. } = &mut *self.b;
-        unsafe {
-            let found = self.source.process::<S, true>(g, shared, false);
-            self.source.regroup::<S>(g, found, matching, shared);
-        }
-        g.n = 0;
+        unsafe { self.source.fresh::<S>(g, matching, shared) }
     }
 }
 
@@ -1106,12 +1143,33 @@ impl Source<'_> {
     unsafe fn process<S: Simd, const FRESH: bool>(
         self,
         group: &mut Group,
+        first: usize,
         shared: &mut Shared,
         wide: bool,
     ) -> u64 {
         let Source { plan, text, before } = self;
-        let input = Input { plan, text, group, before };
+        let input = Input { plan, text, group, first, before };
         unsafe { S::enter(Process::<S, FRESH> { input, shared, wide, s: PhantomData }) }
+    }
+
+    /// Processes and empties a group of fresh items.
+    #[inline(always)]
+    unsafe fn fresh<S: Simd>(self, g: &mut Group, matching: &mut Bins, shared: &mut Shared) {
+        unsafe {
+            if shared.work.density < enough(self.plan.pattern.len()) {
+                let Source { plan, text, before } = self;
+                let input = Input { plan, text, group: g, first: 0, before };
+                let found = S::enter(Sift { input, s: PhantomData::<S> });
+                shared.work.saw(S::LANES * S::WAYS, found);
+                self.regroup::<S>(g, found, matching, shared);
+            } else {
+                for first in (0..g.n).step_by(S::LANES) {
+                    let found = self.process::<S, true>(g, first, shared, false);
+                    self.regroup::<S>(g, found << first, matching, shared);
+                }
+            }
+        }
+        g.n = 0;
     }
 
     /// Collects the lanes in `found` in the bins of matching items.
@@ -1129,7 +1187,7 @@ impl Source<'_> {
             let g = &mut matching.0[bin(from.len[l])];
             g.push(from.off[l], from.len[l], from.item[l]);
             if g.n == S::LANES {
-                unsafe { self.process::<S, false>(g, shared, false) };
+                unsafe { self.process::<S, false>(g, 0, shared, false) };
                 g.n = 0;
             }
         }
@@ -1147,7 +1205,7 @@ impl Source<'_> {
             }
             (g.shortest, g.longest) = (r[0].len as usize, r[r.len() - 1].len as usize);
             let source = Source { before: &before, ..self };
-            unsafe { source.process::<S, false>(&mut g, shared, wide) };
+            unsafe { source.process::<S, false>(&mut g, 0, shared, wide) };
         }
         rows.clear();
     }
