@@ -37,11 +37,18 @@ pub struct IngestOptions {
     /// except where it has a background colour. The item prints as the line
     /// that was read, without its colours if `ansi` is set.
     pub transform: Option<Transform>,
+    /// Called with the number of bytes read, from the thread that waits for
+    /// input. As long as it does not return, nothing more is read. Without it,
+    /// regular files are read in parallel.
+    pub pace: Option<Pace>,
 }
+
+/// See [`IngestOptions::pace`].
+pub type Pace = Arc<dyn Fn(usize) + Send + Sync>;
 
 impl Default for IngestOptions {
     fn default() -> Self {
-        IngestOptions { delimiter: b'\n', ansi: false, transform: None }
+        IngestOptions { delimiter: b'\n', ansi: false, transform: None, pace: None }
     }
 }
 
@@ -116,7 +123,7 @@ fn read_sized(
         #[cfg(target_os = "linux")]
         pipes: Mutex::default(),
     };
-    let blocks = job.read_file(pool);
+    let blocks = if opts.pace.is_none() { job.read_file(pool) } else { 0 };
     job.read_stream(pool, blocks);
     job.output.result()
 }
@@ -247,6 +254,9 @@ impl Job<'_> {
                     return self.tails.close();
                 }
                 let (input, end) = reader.next(self);
+                if let Some(pace) = &self.opts.pace {
+                    pace(input.len());
+                }
                 let last = !matches!(end, End::No);
                 let block = next;
                 next += 1;

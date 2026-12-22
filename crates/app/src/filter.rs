@@ -3,7 +3,7 @@ use crate::app::{Exit, NO_MATCH, OK, Printer, matcher_options, view_of};
 use crate::exec::Shell;
 use crate::items::{Derived, Items};
 use crate::options::Options;
-use crate::source::{Input, Load, Reading, default_command, grep_budget, walk_options};
+use crate::source::{Input, Load, Reading, budget, default_command, walk_options};
 use fzr_core::{Cancel, Pool};
 use fzr_grep::GrepSession;
 use fzr_matcher::{Results, Searcher};
@@ -22,7 +22,7 @@ fn input(o: &Options, query: &str, pool: &Arc<Pool>, stdin_is_tty: bool) -> Inpu
             None => Input::Stdin,
         };
     };
-    let session = GrepSession::new(walk_options(o), pool.clone(), grep_budget());
+    let session = GrepSession::new(walk_options(o), pool.clone(), budget());
     Input::Grep(Arc::new(session), query.to_owned(), crate::app::grep_options(o, g))
 }
 
