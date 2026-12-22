@@ -59,7 +59,6 @@ pub fn run(o: &Options, query: &str, stdin_is_tty: bool, write: &mut dyn FnMut(&
     let query_left = if contents { "" } else { query };
     let found = searcher.search(&items.shown, query_left, &Cancel::new()).expect("nobody cancels it");
 
-    let t0 = std::time::Instant::now(); found.sorted(); eprintln!("sorted {:?}", t0.elapsed());
     let mut exit = Exit::with(if found.is_empty() { NO_MATCH } else { OK });
     if let Some(e) = load.error().filter(|_| total == 0) {
         exit.message = Some(e.to_owned());
@@ -71,7 +70,6 @@ pub fn run(o: &Options, query: &str, stdin_is_tty: bool, write: &mut dyn FnMut(&
     if start.is_empty() || write(&start) {
         write_items(&print, &items, &found, &pool, write);
     }
-    eprintln!("written {:?}", t0.elapsed());
     exit
 }
 

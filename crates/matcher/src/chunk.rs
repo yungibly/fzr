@@ -4,9 +4,10 @@ use crate::ascii::keep_containing;
 use crate::chars;
 use crate::kernel::Kernel;
 use crate::query::{Fast, FastSet, FastTerm, ItemScratch, Query, select};
+use fzr_core::chunk::signature_bit;
 use fzr_core::kernel::*;
 use fzr_core::{Cancel, Chunk, ChunkBuilder, Store};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The matches of one chunk.
 #[derive(Default)]
@@ -108,6 +109,8 @@ pub struct View {
     /// With `--nth`, one chunk per range, with the same items reduced to what
     /// that range selects.
     fields: Vec<Arc<Chunk>>,
+    /// See `names`.
+    names: OnceLock<Box<[u64]>>,
 }
 
 impl View {
@@ -137,13 +140,32 @@ impl View {
             }
         }
         let build = |b| Store::new().push(b);
-        let view = View { longest, folds, fields: parts.into_iter().map(build).collect() };
+        let view = View { longest, folds, fields: parts.into_iter().map(build).collect(), names: OnceLock::new() };
         (!cancel.is_cancelled()).then_some(view)
     }
 
     pub fn bytes(&self) -> usize {
         let fields: usize = self.fields.iter().map(|c| c.raw().len() + c.len() * 24).sum();
-        size_of::<View>() + self.folds.len() * 8 + fields
+        // Counts `names` whether it is there or not.
+        size_of::<View>() + self.folds.len() * (8 + 64 * 8) + fields
+    }
+
+    /// The characters of each item from its last slash on, as in `Meta::sig`;
+    /// all ones if it has no slash or is not ASCII.
+    pub fn names(&self, chunk: &Chunk) -> &[u64] {
+        self.names.get_or_init(|| {
+            let non_ascii = &chunk.meta().non_ascii;
+            let name = |i: usize| {
+                let text = chunk.text(i);
+                match memchr::memrchr2(b'/', b'\\', text) {
+                    Some(slash) if non_ascii[i / 64] >> (i % 64) & 1 == 0 => {
+                        text[slash..].iter().fold(0, |sig, &b| sig | signature_bit(b))
+                    }
+                    _ => !0,
+                }
+            };
+            (0..chunk.len()).map(name).collect()
+        })
     }
 
     /// Whether a kernel can deal with every item of the chunk.

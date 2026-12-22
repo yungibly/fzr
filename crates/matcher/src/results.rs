@@ -173,6 +173,6 @@ impl Results {
     }
 
     fn matches<'a>(&'a self, parts: &'a [Arc<Part>]) -> Matches<'a> {
-        Matches { query: &self.query, chunks: &self.chunks, parts }
+        Matches { query: &self.query, chunks: &self.chunks, parts, views: &[] }
     }
 }

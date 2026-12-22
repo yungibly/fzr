@@ -73,6 +73,9 @@ pub(crate) const TICKS: u32 = 1 << 24;
 
 /// `match` and `case` are keywords only at the head of a block.
 pub(crate) const SOFT: u32 = 1 << 26;
+/// Code in `${..}` within backquotes may run over lines and hold more of its
+/// kind.
+pub(crate) const TEMPLATES: u32 = 1 << 27;
 
 /// A comment or string form. Rules are tried in order, so longer openings
 /// come first.
@@ -213,6 +216,14 @@ const LONG_COMMENT: u8 = 203;
 const HERE: u8 = 204;
 /// The byte `Ctx::tag` ends it, after `Ctx::n` more of them.
 const DELIMITED: u8 = 205;
+
+/// Code within `${..}`, nothing special.
+const INSERT: u8 = 206;
+
+// With `TEMPLATES`, `Ctx::n` and `Ctx::tag` hold `Lexer::inserts` and
+// `Lexer::braces` instead.
+/// `Lexer::braces` has room for no more.
+const MAX_INSERTS: u8 = 4;
 
 // Flags in `Ctx::n` for the rules that make strings.
 const RAW: u8 = 1;
@@ -365,7 +376,7 @@ impl Table {
 pub(crate) fn line(table: &'static Table, s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
     let code = &table.code;
     let table = table.compiled.get_or_init(|| Compiled::new(code));
-    Lexer { code, table, s, ctx, p, misses: 0 }.run();
+    Lexer { code, table, s, ctx, p, misses: 0, inserts: 0, braces: 0 }.run();
 }
 
 struct Lexer<'a, 'p> {
@@ -376,6 +387,10 @@ struct Lexer<'a, 'p> {
     p: &'a mut Paint<'p>,
     /// Slashes on this line that turned out to open no regular expression.
     misses: usize,
+    /// How many `${` around this place are still open.
+    inserts: u8,
+    /// A byte for each of them, the innermost lowest: open braces inside.
+    braces: u32,
 }
 
 /// Regular expressions can be long, so each search for the end of one goes to
@@ -405,6 +420,20 @@ impl Lexer<'_, '_> {
     }
 
     fn run(&mut self) {
+        if !self.has(TEMPLATES) {
+            return self.tokens();
+        }
+        (self.inserts, self.braces) = (self.ctx.n, self.ctx.tag);
+        let kind = if self.ctx.kind == INSERT { 0 } else { self.ctx.kind };
+        *self.ctx = Ctx { kind, n: 0, tag: 0 };
+        self.tokens();
+        if self.inserts > 0 {
+            let kind = if self.ctx.kind == 0 { INSERT } else { self.ctx.kind };
+            *self.ctx = Ctx { kind, n: self.inserts, tag: self.braces };
+        }
+    }
+
+    fn tokens(&mut self) {
         let s = self.s;
         let mut prev = Prev::Open;
         let mut i = 0;
@@ -426,6 +455,14 @@ impl Lexer<'_, '_> {
             let kind = self.table.bytes[b as usize];
             if kind & SPACE != 0 {
                 i += 1;
+                continue;
+            }
+            if self.inserts > 0 && matches!(b, b'{' | b'}') {
+                i = self.brace(i);
+                prev = if b == b'{' { Prev::Open } else { Prev::Value };
+                if self.ctx.kind != 0 {
+                    return;
+                }
                 continue;
             }
             if kind & SIGN != 0
@@ -475,6 +512,31 @@ impl Lexer<'_, '_> {
         if let Some(tag) = here {
             *self.ctx = Ctx { kind: HERE, n: 0, tag };
         }
+    }
+
+    /// Counts the brace at `i`. The one that closes a `${` takes the rest of
+    /// the string along.
+    fn brace(&mut self, i: usize) -> usize {
+        let depth = self.braces & 0xff;
+        if self.s[i] == b'{' {
+            self.braces += (depth < 0xff) as u32;
+            return i + 1;
+        }
+        if depth > 0 {
+            self.braces -= 1;
+            return i + 1;
+        }
+        self.p.put(i, i + 1, Class::Escape);
+        self.inserts -= 1;
+        self.braces >>= 8;
+        let rules = self.code.rules;
+        let Some(index) = rules.iter().position(|r| r.how & DOLLARS != 0) else { return i + 1 };
+        *self.ctx = Ctx { kind: index as u8 + 1, n: 0, tag: 0 };
+        let end = self.quoted(&rules[index], i + 1, i + 1);
+        if end.is_some() {
+            *self.ctx = Ctx::default();
+        }
+        end.unwrap_or(self.s.len())
     }
 
     /// Handles a name at `i` and whatever is glued to it.
@@ -767,6 +829,18 @@ impl Lexer<'_, '_> {
                     _ => escape_len(&s[i..]),
                 };
             } else if inserts != 0 {
+                if self.has(TEMPLATES)
+                    && self.inserts < MAX_INSERTS
+                    && s[i..].starts_with(b"${")
+                    && balanced(&s[i + 1..], b'{', b'}').is_none()
+                {
+                    // What follows is code, until `brace` finds the end.
+                    self.p.put(from, i, r.class);
+                    self.p.put(i, i + 2, Class::Escape);
+                    self.inserts += 1;
+                    self.braces <<= 8;
+                    return Some(i + 2);
+                }
                 special = insert_len(&s[i..], inserts);
             }
             if special == 0 {

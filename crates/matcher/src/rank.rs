@@ -1,17 +1,19 @@
 //! Orders matches: by score, then by the criteria of `--tiebreak`, then by
 //! position. Only as many are sorted as somebody asks for.
 use crate::algo::{Kind, Text};
-use crate::chunk::Part;
+use crate::chunk::{Part, View};
 use crate::query::{ItemScratch, Query, Required};
 use crate::{Criterion, chars};
 use fzr_core::{Cancel, Chunk, Pool};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The matches of a query, chunk by chunk.
 pub struct Matches<'a> {
     pub query: &'a Query,
     pub chunks: &'a [Arc<Chunk>],
     pub parts: &'a [Arc<Part>],
+    /// What the searcher keeps about each chunk, if it is at hand.
+    pub views: &'a [OnceLock<View>],
 }
 
 /// Sort keys, best first: the inverted score, the criteria and the position,
@@ -55,8 +57,9 @@ impl Query {
     }
 
     /// The values of all criteria after the score, 16 bits each, most
-    /// significant first. Lower is better.
-    fn tiebreak(&self, chunk: &Chunk, i: usize, s: &mut ItemScratch) -> u64 {
+    /// significant first. Lower is better. `outside` tells that the match is
+    /// known not to lie within the file name.
+    fn tiebreak(&self, chunk: &Chunk, i: usize, outside: bool, s: &mut ItemScratch) -> u64 {
         let ascii = is_ascii(chunk, i);
         let trim_len = chunk.meta().trim_len[i];
         let text = chunk.text(i);
@@ -64,6 +67,7 @@ impl Query {
         self.criteria().fold(0, |key, criterion| {
             let value = match criterion {
                 Criterion::Length => trim_len,
+                Criterion::Pathname if outside => u16::MAX,
                 // Settles the matter for most items.
                 Criterion::Pathname if ascii && self.floor(criterion, text, 0) == u16::MAX => u16::MAX,
                 _ => {
@@ -82,13 +86,14 @@ impl Query {
 
     /// A lower bound for what [`tiebreak`](Self::tiebreak) returns, found
     /// without aligning the terms.
-    fn tiebreak_floor(&self, chunk: &Chunk, i: usize) -> u64 {
+    fn tiebreak_floor(&self, chunk: &Chunk, i: usize, outside: bool) -> u64 {
         // fzf counts columns differently in longer items, see `extent`.
         let ascii = is_ascii(chunk, i) && chunk.text(i).len() <= u16::MAX as usize;
         let trim_len = chunk.meta().trim_len[i];
         self.criteria().fold(0, |key, criterion| {
             let value = match criterion {
                 Criterion::Length => trim_len,
+                Criterion::Pathname if outside => u16::MAX,
                 _ if !ascii => 0,
                 _ => self.floor(criterion, chunk.text(i), trim_len),
             };
@@ -332,6 +337,7 @@ pub fn best(
     let tac = m.query.config.opts.tac;
     // Whether it takes more than a look at the item to rank it.
     let aligns = m.query.criteria().any(|c| c != Criterion::Length);
+    let by_name = m.query.sig != 0 && m.query.criteria().any(|c| c == Criterion::Pathname);
     let least = m.query.least();
     const GROUP: usize = 4;
     pool.run(todo.len().div_ceil(GROUP), |w, g| {
@@ -339,6 +345,8 @@ pub fn best(
         best.bound = best.bound.min(bound);
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
             let chunk = &m.chunks[c];
+            let view = m.views.get(c).filter(|_| by_name).and_then(|v| v.get());
+            let names = view.map_or(&[][..], |v| v.names(chunk));
             let mut stopped = false;
             m.parts[c].for_each(|item, score| {
                 if score < cutoff || score_key(score) >= best.bound || stopped {
@@ -351,10 +359,14 @@ pub fn best(
                 if !aligns {
                     return best.push(floor);
                 }
-                if floor >= best.bound || key(m.query.tiebreak_floor(chunk, item)) >= best.bound {
+                if floor >= best.bound {
                     return;
                 }
-                best.push(key(m.query.tiebreak(chunk, item, scratch)));
+                let outside = names.get(item).is_some_and(|name| m.query.sig & !name != 0);
+                if key(m.query.tiebreak_floor(chunk, item, outside)) >= best.bound {
+                    return;
+                }
+                best.push(key(m.query.tiebreak(chunk, item, outside, scratch)));
                 stopped = cancel.is_cancelled();
             });
             if cancel.is_cancelled() {
@@ -492,7 +504,7 @@ fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
             let chunk = &m.chunks[c];
             m.parts[c].for_each(|i, score| {
                 let place = &mut next.0[score as usize];
-                let criteria = if has_criteria { m.query.tiebreak(chunk, i, &mut scratch) } else { 0 };
+                let criteria = if has_criteria { m.query.tiebreak(chunk, i, false, &mut scratch) } else { 0 };
                 *place -= tac as u32;
                 // SAFETY: the counts give every match a place of its own.
                 unsafe { shared.write(*place as usize, R::new(criteria, chunk.base() + i as u32)) };

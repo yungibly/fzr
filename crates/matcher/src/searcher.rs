@@ -194,7 +194,7 @@ impl Searcher {
         let (query, pool) = (seen.query.clone(), self.pool.clone());
         let results = if query.is_ranked() {
             let parts: Vec<Arc<Part>> = seen.parts.iter().flatten().cloned().collect();
-            let m = Matches { query: &query, chunks: &self.chunks, parts: &parts };
+            let m = Matches { query: &query, chunks: &self.chunks, parts: &parts, views: &self.views };
             let ranked = seen.ranked;
             let done = |c| c < ranked;
             seen.head = rank::best(&m, &seen.head, &done, &seen.scores, HEAD, &pool, cancel)?;

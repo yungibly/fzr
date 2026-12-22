@@ -124,7 +124,7 @@ JAVASCRIPT = Code {
         WeakMap WeakSet BigInt \
         | true false null undefined NaN Infinity globalThis",
     rules: &[C_COMMENTS[0], C_COMMENTS[1], Rule::text("`").dollars(), Rule::str("\""), Rule::str("'").closed()],
-    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT, ..BASE
+    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT | TEMPLATES, ..BASE
 };
 TYPESCRIPT = Code {
     words: "abstract as asserts async await break case catch const continue debugger declare default delete do \
@@ -136,7 +136,7 @@ TYPESCRIPT = Code {
         Promise Readonly Record RegExp Set \
         | true false null undefined NaN Infinity globalThis",
     rules: &[C_COMMENTS[0], C_COMMENTS[1], Rule::text("`").dollars(), Rule::str("\""), Rule::str("'").closed()],
-    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT, ..BASE
+    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT | TEMPLATES, ..BASE
 };
 JAVA = Code {
     words: "abstract assert break case catch const continue default do else exports extends final finally for \
@@ -731,7 +731,7 @@ COFFEE = Code {
         Rule::block("###", "###"), Rule::line("#"), Rule::text("\"\"\"").hashes(), Rule::text("'''"),
         Rule::text("\"").hashes(), Rule::text("'"),
     ],
-    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT, ..BASE
+    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT | TEMPLATES, ..BASE
 };
 IGNORE = Code {
     words: "", rules: &[Rule::line("#").first(), Rule::line("!").first().of(Class::Keyword)], ..BASE

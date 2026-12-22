@@ -73,6 +73,48 @@ fn an_unchanged_tree_is_not_read_again() {
     assert_eq!(run(&opts, &t.caching()).1.dirs_read, 0);
 }
 
+/// A second change within the same tick of the clock would leave no trace.
+#[test]
+fn what_changed_just_before_a_run_is_read_again() {
+    let t = saved_tree("racy");
+    let opts = caching_options(&t.root);
+    let slow_clock = || Setup { slack: Duration::from_secs(3600), ..t.caching() };
+    let (_, first) = run(&opts, &slow_clock());
+    let (_, second) = run(&opts, &slow_clock());
+    assert_eq!((first.saved, second.seeded), (true, Some(SeedKind::Snapshot)));
+    assert_eq!((second.dirs_read, second.dirs_reused), (1 + 10 + 30, 0));
+    // Once the changes are old, they are remembered.
+    assert!(run(&opts, &t.caching()).1.saved);
+    assert_eq!(run(&opts, &slow_clock()).1.dirs_read, 0);
+}
+
+/// What a link leads to decides whether it is listed, and that changes without
+/// a trace in the link's directory.
+#[test]
+fn links_are_looked_at_again() {
+    let t = saved_tree("links");
+    let target = t.dir.path().join("outside");
+    t.dir.symlink("../../outside", "t/d1/link");
+    settle();
+    for follow in [false, true] {
+        let opts = WalkOptions { follow, ..caching_options(&t.root) };
+        for state in ["nothing", "a file", "a directory", "nothing"] {
+            let _ = fs::remove_file(&target);
+            let _ = fs::remove_dir_all(&target);
+            match state {
+                "a file" => t.dir.file("outside", ""),
+                "a directory" => t.dir.file("outside/in", ""),
+                _ => {}
+            }
+            settle();
+            let (got, stats) = run(&opts, &t.caching());
+            let below = |end: &str| got.iter().any(|p| p.ends_with(end));
+            assert_eq!(below("d1/link"), state != "a directory", "{state}, {follow}: {stats:?}");
+            assert_eq!(below("d1/link/in"), state == "a directory" && follow, "{state}: {stats:?}");
+        }
+    }
+}
+
 #[test]
 fn only_the_user_may_read_saved_lists() {
     let t = saved_tree("mode");

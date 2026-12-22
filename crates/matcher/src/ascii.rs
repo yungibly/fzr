@@ -95,37 +95,6 @@ mod arch {
             mask
         }
     }
-
-    /// The features of `Avx512` and of the functions that use it.
-    pub fn has_avx512() -> bool {
-        has_avx2() && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
-    }
-
-    pub struct Avx512;
-    impl Simd for Avx512 {
-        type Pair = [__m512i; 4];
-        #[inline(always)]
-        unsafe fn pair(a: Byte, b: Byte) -> [__m512i; 4] {
-            // SAFETY: the caller has made sure that there is AVX-512.
-            unsafe {
-                [
-                    _mm512_set1_epi8(a.value as i8),
-                    _mm512_set1_epi8(a.set as i8),
-                    _mm512_set1_epi8(b.value as i8),
-                    _mm512_set1_epi8(b.set as i8),
-                ]
-            }
-        }
-        #[inline(always)]
-        unsafe fn find(p: [__m512i; 4], a: *const u8, b: *const u8) -> u64 {
-            // SAFETY: reads 64 bytes at `a` and `b`, as the caller allows.
-            unsafe {
-                let a = _mm512_or_si512(_mm512_loadu_si512(a.cast()), p[1]);
-                let b = _mm512_or_si512(_mm512_loadu_si512(b.cast()), p[3]);
-                _mm512_mask_cmpeq_epi8_mask(_mm512_cmpeq_epi8_mask(a, p[0]), b, p[2])
-            }
-        }
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -509,21 +478,6 @@ impl AsciiTerm {
     ) {
         debug_assert!(self.kind != Kind::Fuzzy || self.len == 1);
         let scan = Scan { algo, chunk, unscored: !scored };
-        #[cfg(target_arch = "x86_64")]
-        if arch::has_avx512() {
-            #[target_feature(enable = "avx512f,avx512bw,avx2,bmi1,bmi2,lzcnt,popcnt")]
-            fn avx512(
-                term: &AsciiTerm,
-                scan: Scan,
-                candidates: &mut [u64],
-                hit: &mut impl FnMut(usize, i64),
-            ) {
-                // SAFETY: this function has the features of `Avx512`.
-                unsafe { term.scan_with::<arch::Avx512>(scan, candidates, hit) }
-            }
-            // SAFETY: the features have been detected.
-            return unsafe { avx512(self, scan, candidates, hit) };
-        }
         #[cfg(target_arch = "x86_64")]
         if arch::has_avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
