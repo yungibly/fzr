@@ -53,3 +53,12 @@ fn in_the_place_of_fzf_the_version_is_that_of_fzf() {
     let versions: Vec<&str> = out.lines().map(|l| l.split(' ').next().unwrap()).collect();
     assert_eq!((code, &versions[..]), (0, &["0.76.0", env!("CARGO_PKG_VERSION")][..]));
 }
+
+/// As a transform does when it has nothing to type.
+#[test]
+fn put_of_nothing_is_not_put_of_the_key() {
+    let mut s = Session::start("seq 9 | $FZR --bind 'a:transform(echo \"put($NONE)\")+put(x),b:put()+put'");
+    s.see("9/9");
+    s.keys("ab");
+    s.see("> xb");
+}
