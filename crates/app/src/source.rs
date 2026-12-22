@@ -1,6 +1,6 @@
 //! Where items come from: standard input, a command, the directory walker or
 //! a content search. Each load fills a store of its own on its own thread.
-use crate::exec::{Shell, TempFile};
+use crate::exec::{Shell, TempFile, kill_group};
 use crate::options::{self, Options};
 use fzr_core::ingest::{IngestOptions, read_fd};
 use fzr_core::{Cancel, Pool, Store};
@@ -9,9 +9,10 @@ use fzr_walk::WalkOptions;
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::AsFd;
-use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Called from any thread when a load has more items, or is done.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -54,19 +55,15 @@ struct State {
     /// There was more, but a limit was reached.
     limited: AtomicBool,
     error: OnceLock<String>,
-    /// Process group of the command, 0 while there is none and -1 once it
-    /// must not be started or signalled any more.
-    group: AtomicI32,
+    /// The command, as long as it has not been waited for.
+    child: Mutex<Option<Child>>,
 }
 
 impl State {
     fn stop(&self) {
         self.cancel.cancel();
-        let group = self.group.swap(-1, Ordering::AcqRel);
-        if group > 0 {
-            // SAFETY: kill has no memory effects. The group's leader is waited
-            // for only after `group` has been replaced by -1.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        if let Some(child) = &*self.child.lock().unwrap() {
+            kill_group(child);
         }
     }
 }
@@ -124,20 +121,25 @@ impl Reading {
             command.env_clear().envs(job.env.iter().map(|(k, v)| (k, v)));
         }
         let mut child = command.spawn().map_err(|_| failed())?;
-        let started = state.group.compare_exchange(0, child.id() as i32, Ordering::AcqRel, Ordering::Acquire);
-        if started.is_err() {
-            crate::exec::kill_group(&child);
-        }
         let out = child.stdout.take().expect("stdout is a pipe");
+        *state.child.lock().unwrap() = Some(child);
+        if state.cancel.is_cancelled() {
+            state.stop();
+        }
         let read = read_fd(out.as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &|| notify());
         drop(out);
-        // From here on the process may be reaped and its id reused.
-        state.group.store(-1, Ordering::Release);
-        if state.cancel.is_cancelled() {
-            crate::exec::kill_group(&child);
-        }
-        let status = child.wait();
-        match status {
+        // The process can still run after closing its output.
+        let status = loop {
+            let mut child = state.child.lock().unwrap();
+            let status = child.as_mut().expect("nobody else takes it").try_wait();
+            if !matches!(status, Ok(None)) {
+                *child = None;
+                break status;
+            }
+            drop(child);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        match status.map(|s| s.unwrap_or_default()) {
             Ok(s) if s.success() && read.is_ok() => Ok(()),
             _ => Err(failed()),
         }
@@ -237,7 +239,7 @@ pub fn grep_budget() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     fn reading() -> Reading {
         Reading { delimiter: b'\n', ansi: false, shell: Shell::new("sh -c"), pool: Pool::new(2) }

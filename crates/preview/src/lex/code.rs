@@ -256,11 +256,8 @@ impl Compiled {
         }
         for b in code.ident.bytes() {
             bytes[b as usize] |= PART;
-            // A quote may continue a name but starts something else.
-            if b != b'\'' && b != b'-' {
-                bytes[b as usize] |= START;
-            }
-            if b == b'-' && code.flags & LISP != 0 {
+            // Most of these may only continue a name.
+            if matches!(b, b'$' | b'.') || code.flags & LISP != 0 {
                 bytes[b as usize] |= START;
             }
         }
@@ -283,10 +280,11 @@ impl Compiled {
         sign(SYMBOLS, ":");
         sign(REGEX, "/");
         sign(HEREDOC, "<");
-        sign(PERCENT, "%");
+        sign(PERCENT, "%?");
         sign(SIGILS, "~");
         sign(LUA, "[-");
         sign(ASM, ".%$");
+        sign(LISP, "\\#");
 
         let count = code.words.split_ascii_whitespace().count();
         let mut slots = vec![None; (count * 2).next_power_of_two().max(2)];
@@ -521,7 +519,11 @@ impl Lexer<'_, '_> {
             }
             Some(Word::Type) => Class::Type,
             Some(Word::Constant) => Class::Constant,
-            Some(Word::Builtin) => Class::Function,
+            Some(Word::Builtin) => {
+                // `print <<END` and `split /,/`.
+                *prev = if self.has(QUOTES) { Prev::Open } else { Prev::Value };
+                Class::Function
+            }
             None => {
                 if self.has(ASM) && i == first {
                     if next == b':' { Class::Function } else { Class::Keyword }
@@ -659,7 +661,11 @@ impl Lexer<'_, '_> {
             }
             HERE => {
                 let from = run(self.s, |b| b.is_ascii_whitespace());
-                let end = from + run(&self.s[from..], is_word);
+                let mut end = from + run(&self.s[from..], is_word);
+                if hash(&self.s[from..end]) != ctx.tag {
+                    // Quoted, the word may be anything.
+                    end = self.s.trim_ascii_end().len().max(from);
+                }
                 if end > from && hash(&self.s[from..end]) == ctx.tag {
                     self.p.put(from, end, Class::Escape);
                     return Some(end);
@@ -891,21 +897,23 @@ impl Lexer<'_, '_> {
                 if next != b'[' && !(next == b'!' && self.at(i + 2) == b'[') {
                     return None;
                 }
-                let mut depth = 0;
-                let mut end = i + 1;
-                while end < s.len() {
-                    match s[end] {
-                        b'[' => depth += 1,
-                        b']' => depth -= 1,
-                        _ => {}
-                    }
-                    end += 1;
-                    if depth == 0 && s[end - 1] == b']' {
-                        break;
-                    }
-                }
+                let open = i + 1 + (next == b'!') as usize;
+                // If it goes on, what follows is read like other code.
+                let end = attribute_len(&s[open..]).map_or_else(|| self.name_end(open + 1), |n| open + n);
                 self.p.put(i, end, Class::Preproc);
                 *prev = Prev::Open;
+                Some(end)
+            }
+            b'\\' | b'#' if self.has(LISP) => {
+                // Characters: `\a`, `\"` and `#\newline`.
+                let at = i + (s[i] == b'#') as usize;
+                if self.at(at) != b'\\' || at + 1 >= s.len() {
+                    return None;
+                }
+                let end = at + 1 + char_len(&s[at + 1..]);
+                let end = end + run(&s[end..], |b| b.is_ascii_alphanumeric());
+                self.p.put(i, end, Class::String);
+                *prev = Prev::Value;
                 Some(end)
             }
             b'#' if self.has(HASH_RAW) => {
@@ -1001,7 +1009,10 @@ impl Lexer<'_, '_> {
                         while s[end - 1] == b':' {
                             end -= 1;
                         }
-                    } else if sigil == b'$' && matches!(self.at(end), b'!' | b'?' | b'&' | b'/' | b'@' | b'*') {
+                    } else if sigil == b'$'
+                        && self.has(AT_VARS)
+                        && matches!(self.at(end), b'!'..=b'/' | b':'..=b'@' | b'\\' | b'`' | b'~')
+                    {
                         end += 1;
                     }
                 }
@@ -1021,6 +1032,16 @@ impl Lexer<'_, '_> {
                     return None;
                 }
                 let end = self.delimiter(i, open)?;
+                *prev = Prev::Value;
+                Some(end)
+            }
+            b'?' => {
+                // A character in Ruby: `?a`, but not `x ? a : b`.
+                if *prev != Prev::Open || matches!(next, 0 | b' ') || is_word(self.at(i + 2)) {
+                    return None;
+                }
+                let end = i + 1 + char_len(&s[i + 1..]);
+                self.p.put(i, end, Class::String);
                 *prev = Prev::Value;
                 Some(end)
             }
@@ -1047,7 +1068,11 @@ impl Lexer<'_, '_> {
                         i + 2
                     });
                 }
-                let end = if next == b'"' { i + 1 } else { self.name_end(i + 1) };
+                let mut end = if next == b'"' { i + 1 } else { self.name_end(i + 1) };
+                if end == i + 1 && self.has(PERCENT) && matches!(before, 0 | b' ' | b'(' | b'[' | b',') {
+                    // Ruby's operators have symbols too: `:+`, `:[]=`.
+                    end += run(&s[end..], |b| b"+-*/%=<>![]~&|^".contains(&b));
+                }
                 if end == i + 1 {
                     return None;
                 }
@@ -1056,10 +1081,23 @@ impl Lexer<'_, '_> {
                 Some(end)
             }
             b'/' => {
-                if matches!(prev, Prev::Value | Prev::Dot) || matches!(next, b'/' | b'*' | b'=' | b' ' | 0) {
+                // Where here-documents exist, `//` starts no comment and
+                // expressions may run over several lines.
+                let bold = self.has(HEREDOC);
+                let closing_tag = i > 0 && s[i - 1] == b'<';
+                if matches!(prev, Prev::Value | Prev::Dot)
+                    || closing_tag
+                    || (!bold && matches!(next, b'/' | b'*' | b' '))
+                {
                     return None;
                 }
-                let end = i + regex_len(&s[i..])?;
+                let Some(end) = regex_len(&s[i..]).map(|n| i + n) else {
+                    if !bold || matches!(next, b'=' | b' ') {
+                        return None;
+                    }
+                    *self.ctx = Ctx { kind: DELIMITED, n: 0, tag: b'/' as u32 };
+                    return Some(self.delimited(i, i + 1));
+                };
                 self.p.put(i, end, Class::String);
                 *prev = Prev::Value;
                 Some(end)
@@ -1075,7 +1113,8 @@ impl Lexer<'_, '_> {
                 at += run(&s[at..], |b| b == b' ' && arrows == 3);
                 let quote = matches!(self.at(at), b'"' | b'\'' | b'`');
                 at += quote as usize;
-                let end = at + run(&s[at..], is_word);
+                let word = |b| if quote { b != s[at - 1] } else { is_word(b) };
+                let end = at + run(&s[at..], word);
                 let name = &s[at..end];
                 let plain = name.first().is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
                     && *prev != Prev::Value;
@@ -1230,6 +1269,30 @@ fn balanced(s: &[u8], open: u8, close: u8) -> Option<usize> {
             if depth == 0 {
                 return Some(i + 1);
             }
+        }
+    }
+    None
+}
+
+/// Length of the brackets at `s[0]`, minding strings inside.
+fn attribute_len(s: &[u8]) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            b'"' => {
+                i += 1;
+                while *s.get(i)? != b'"' {
+                    i += 1 + (s[i] == b'\\') as usize;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+        if depth == 0 {
+            return Some(i);
         }
     }
     None

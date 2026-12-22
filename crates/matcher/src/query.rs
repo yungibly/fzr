@@ -2,12 +2,15 @@
 //! to be run on single items or whole chunks.
 use crate::algo::{Algo, Kind, Scratch};
 use crate::ascii::AsciiTerm;
+use crate::chunk::cost;
 use crate::fields::Delimiter;
 use crate::kernel::Kernel;
-use crate::pattern::{Pattern, Term};
+use crate::pattern::{Pattern, Term, TermSet};
 use crate::{Criterion, Options, chars};
+use fzr_core::chunk::signature_bit;
 use fzr_core::kernel::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Options in the form the search needs them.
 pub struct Config {
@@ -41,12 +44,12 @@ impl Config {
 
 /// How to run a term on the ASCII items of a chunk.
 pub enum Fast {
-    /// The needle has characters outside ASCII.
+    /// Not at all: the needle has characters outside ASCII.
     Never,
     Kernel(Kernel),
     Scan(AsciiTerm),
-    /// One by one, after a look at the signature.
-    Single(u64),
+    /// One by one.
+    Single,
 }
 
 pub struct FastTerm {
@@ -54,19 +57,95 @@ pub struct FastTerm {
     pub fast: Fast,
 }
 
+/// Terms joined by `|`.
+pub struct FastSet {
+    pub terms: Vec<FastTerm>,
+    cost: f32,
+    /// How many items have been tested, and how many of them matched.
+    tested: AtomicUsize,
+    matched: AtomicUsize,
+}
+
+impl FastSet {
+    fn new(algo: &Algo, set: &TermSet) -> FastSet {
+        let prepare = |term: &Term| FastTerm { fast: Fast::new(algo, term), term: term.clone() };
+        let terms: Vec<_> = set.iter().map(prepare).collect();
+        let (tested, matched) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let cost = terms.iter().map(|t| cost(t.term.kind, &t.fast)).sum();
+        FastSet { terms, cost, tested, matched }
+    }
+
+    /// The kernel, if all there is is one fuzzy term.
+    pub fn alone(&self) -> Option<&Kernel> {
+        match &self.terms[..] {
+            [FastTerm { term, fast: Fast::Kernel(k) }] if !term.inverse => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The only term, if an item has to match it.
+    fn required(&self) -> Option<&Term> {
+        match &self.terms[..] {
+            [t] if !t.term.inverse => Some(&t.term),
+            _ => None,
+        }
+    }
+
+    pub fn note(&self, tested: usize, matched: usize) {
+        self.tested.fetch_add(tested, Ordering::Relaxed);
+        self.matched.fetch_add(matched, Ordering::Relaxed);
+    }
+
+    /// Sets with a low value should be tested first: they take little time for
+    /// each item that they rule out.
+    pub fn urgency(&self) -> f32 {
+        let tested = self.tested.load(Ordering::Relaxed) as f32;
+        let matched = self.matched.load(Ordering::Relaxed) as f32;
+        // Until there is experience, trust in long needles.
+        let len = self.terms.iter().map(|t| t.term.text.len()).min().unwrap_or(0) as f32;
+        let guess = if self.required().is_some() { 1.0 / (1.0 + len) } else { 0.7 };
+        self.cost / (1.01 - (matched + 100.0 * guess) / (tested + 100.0)).max(0.01)
+    }
+}
+
+/// An ASCII needle that is in every match.
+pub struct Required {
+    pub text: Vec<u8>,
+    pub case_sensitive: bool,
+}
+
 pub struct Query {
     pub config: Arc<Config>,
     pub pattern: Pattern,
-    /// The sets of `pattern` with their terms prepared.
-    pub sets: Vec<Vec<FastTerm>>,
+    /// The sets of `pattern`, prepared.
+    pub sets: Vec<FastSet>,
+    /// Characters that every ASCII match contains, as in `Meta::sig`.
+    pub sig: u64,
+    pub required: Vec<Required>,
+    /// Whether `required` has a needle for each set that has a say in where the
+    /// match begins and ends.
+    pub all_required: bool,
 }
 
 impl Query {
     pub fn new(config: &Arc<Config>, query: &str) -> Query {
         let pattern = Pattern::parse(&config.opts, query);
-        let prepare = |term: &Term| FastTerm { fast: Fast::new(&config.algo, term), term: term.clone() };
-        let sets = pattern.sets.iter().map(|set| set.iter().map(prepare).collect()).collect();
-        Query { config: config.clone(), pattern, sets }
+        let sets: Vec<_> = pattern.sets.iter().map(|s| FastSet::new(&config.algo, s)).collect();
+        let ascii = |t: &Term| {
+            let byte = |&c: &u32| u8::try_from(c).ok().filter(u8::is_ascii);
+            let text = t.text.iter().map(byte).collect::<Option<_>>()?;
+            Some(Required { text, case_sensitive: t.case_sensitive })
+        };
+        let required: Vec<_> = sets.iter().filter_map(|s| ascii(s.required()?)).collect();
+        let placed = sets.iter().filter(|s| s.terms.iter().any(|t| !t.term.inverse)).count();
+        Query {
+            config: config.clone(),
+            sig: required.iter().flat_map(|r| &r.text).fold(0, |s, &b| s | signature_bit(b)),
+            all_required: required.len() == placed,
+            required,
+            pattern,
+            sets,
+        }
     }
 
     /// Whether results are ranked, rather than left in their original order.
@@ -178,7 +257,7 @@ impl Fast {
         let bytes: Vec<u8> = term.text.iter().map(|&c| c as u8).collect();
         let scan = AsciiTerm::new(term.kind, &bytes, term.case_sensitive);
         match term.kind {
-            Kind::Fuzzy if algo.v1 => Fast::Single(scan.sig),
+            Kind::Fuzzy if algo.v1 => Fast::Single,
             // Searching backwards, a later occurrence can win over one that is
             // good enough to stop at when searching forwards.
             Kind::Fuzzy if !algo.forward && bytes.len() == 1 => Fast::Scan(scan),

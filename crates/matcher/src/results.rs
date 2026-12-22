@@ -2,7 +2,7 @@
 use crate::chunk::Part;
 use crate::query::Query;
 use crate::rank::{self, Histogram, Key, Matches};
-use fzr_core::{Chunk, Pool};
+use fzr_core::{Cancel, Chunk, Pool};
 use std::sync::{Arc, OnceLock};
 
 /// The matches of a query, best first. Sorting is put off until it is needed,
@@ -77,7 +77,10 @@ impl Results {
         Some(match &self.order {
             Order::Ranked { head, .. } if rank < head.len() => rank::index(head[rank], self.tac()),
             Order::Ranked { parts, scores, more, .. } if rank < MORE => {
-                let best = || rank::best(&self.matches(parts), &[], &|_| false, scores, MORE, &self.pool);
+                let best = || {
+                    let (m, never) = (self.matches(parts), Cancel::new());
+                    rank::best(&m, &[], &|_| false, scores, MORE, &self.pool, &never).unwrap()
+                };
                 rank::index(more.get_or_init(best)[rank], self.tac())
             }
             Order::Ranked { .. } => self.sorted()?[rank],

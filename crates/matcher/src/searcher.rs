@@ -175,7 +175,8 @@ impl Searcher {
             let parts: Vec<Arc<Part>> = seen.parts.iter().flatten().cloned().collect();
             let m = Matches { query: &query, chunks: &self.chunks, parts: &parts };
             let ranked = seen.ranked;
-            seen.head = rank::best(&m, &seen.head, &|c| c < ranked, &seen.scores, HEAD, &pool);
+            let done = |c| c < ranked;
+            seen.head = rank::best(&m, &seen.head, &done, &seen.scores, HEAD, &pool, cancel)?;
             seen.ranked = parts.len();
             Results {
                 len: parts.iter().map(|p| p.count as usize).sum(),

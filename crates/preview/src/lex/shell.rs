@@ -18,6 +18,8 @@ const DOUBLE: u8 = 2;
 const HERE: u8 = 3;
 /// The previous line ended in a backslash, in the middle of a command.
 const ARGUMENTS: u8 = 4;
+/// Inside the parentheses of `name=(..)`.
+const ARRAY: u8 = 5;
 
 /// Flags in `Ctx::n` for `HERE`.
 const TABS: u8 = 1;
@@ -41,8 +43,9 @@ const FISH_KEYWORDS: &[&[u8]] =
 pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
     let mut i = 0;
     let mut command = true;
+    let fish = dialect == Dialect::Fish;
     match ctx.kind {
-        SINGLE => match string_body(s, 0, 0, b'\'', false, Class::String, p) {
+        SINGLE => match string_body(s, 0, 0, b'\'', fish, Class::String, p) {
             Some(end) => i = end,
             None => return,
         },
@@ -65,17 +68,17 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
     if ctx.kind != 0 {
         command = false;
     }
-    *ctx = Ctx::default();
     let mut pending = None;
     // Whether `in` is a keyword here, and the next word a function's name.
     let mut looping = false;
     let mut naming = false;
-    let mut parens = 0;
+    // Until its closing parenthesis, `name=(..)` holds no commands.
+    let mut array = ctx.kind == ARRAY;
+    let mut parens = array as i32;
     let mut test = false;
-    let (openers, keywords) = match dialect {
-        Dialect::Fish => (FISH_OPENERS, FISH_KEYWORDS),
-        _ => (OPENERS, KEYWORDS),
-    };
+    let (openers, keywords) =
+        if fish { (FISH_OPENERS, FISH_KEYWORDS) } else { (OPENERS, KEYWORDS) };
+    *ctx = Ctx::default();
     while i < s.len() {
         let b = s[i];
         let next = s.get(i + 1).copied().unwrap_or(0);
@@ -87,7 +90,7 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
             }
             b'\'' => {
                 command = false;
-                match string_body(s, i, i + 1, b'\'', false, Class::String, p) {
+                match string_body(s, i, i + 1, b'\'', fish, Class::String, p) {
                     Some(end) => i = end,
                     None => {
                         ctx.kind = SINGLE;
@@ -178,7 +181,8 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     b';' => test = false,
                     _ => {}
                 }
-                command = !test;
+                array &= parens > 0;
+                command = !test && !array;
                 looping = false;
                 i += 1;
             }
@@ -198,12 +202,20 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                 if naming {
                     p.put(i, end, Class::Function);
                     naming = false;
+                    command = !fish;
                     i = end;
                     continue;
                 }
                 if assigns {
                     p.put(i, i + name, Class::Variable);
                     i = end + 1;
+                    if s.get(i) == Some(&b'(') {
+                        array = true;
+                        parens += 1;
+                        command = false;
+                        i += 1;
+                        continue;
+                    }
                     // The value may be a word that looks like a command.
                     if s.get(i).is_some_and(|&b| !blank(b) && !matches!(b, b'"' | b'\'' | b'$' | b'(' | b'`' | b';')) {
                         i += run(&s[i..], |b| {
@@ -212,7 +224,10 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     }
                     continue;
                 }
-                if command {
+                if matches!(after, b'<' | b'>') && w.iter().all(u8::is_ascii_digit) {
+                    // `2>file`
+                    p.put(i, end, Class::Number);
+                } else if command {
                     if w == b"function" {
                         p.put(i, end, Class::Keyword);
                         naming = true;
@@ -224,10 +239,15 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                         test = w == b"[[";
                         command = w == b"in";
                     } else {
-                        // `pattern)` in a case is no command.
-                        let pattern = after == b')' && parens == 0;
-                        p.put(i, end, if pattern { Class::Text } else { Class::Function });
                         command = false;
+                        if parens == 0
+                            && let Some(n) = pattern_len(&s[i..])
+                        {
+                            i += n;
+                            command = true;
+                            continue;
+                        }
+                        p.put(i, end, Class::Function);
                     }
                 } else if looping && w == b"in" {
                     p.put(i, end, Class::Keyword);
@@ -248,9 +268,27 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
     }
     if let Some(here) = pending {
         *ctx = here;
+    } else if array {
+        ctx.kind = ARRAY;
     } else if s.ends_with(b"\\") && !s.ends_with(b"\\\\") {
         ctx.kind = if command { 0 } else { ARGUMENTS };
     }
+}
+
+/// Length of the patterns `a|b)` of a case at the start of `s`.
+fn pattern_len(s: &[u8]) -> Option<usize> {
+    let mut last = b'|';
+    for (i, &b) in s.iter().enumerate() {
+        match b {
+            b')' => return Some(i + 1),
+            b'(' | b';' | b'&' | b'<' | b'>' | b'"' | b'\'' | b'`' => return None,
+            _ if blank(b) => {}
+            // Words apart from each other make a command.
+            _ if i > 0 && blank(s[i - 1]) && last != b'|' && b != b'|' => return None,
+            _ => last = b,
+        }
+    }
+    None
 }
 
 /// The inside of a double-quoted string from `i`, painted from `from`.

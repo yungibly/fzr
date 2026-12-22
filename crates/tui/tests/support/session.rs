@@ -22,6 +22,9 @@ pub struct Session {
     /// How many of them `until_line` has gone past.
     seen: usize,
     master: File,
+    /// Without it, there would be moments when nobody has the terminal open,
+    /// and reading from the other end fails then.
+    _slave: OwnedFd,
     stdin: ChildStdin,
     shell: Child,
     messages: Receiver<Message>,
@@ -47,6 +50,13 @@ fn mode(fd: RawFd) -> libc::termios {
     }
 }
 
+/// Takes away what would change how the application behaves.
+pub fn clean_environment(command: &mut Command) {
+    for name in ["NO_COLOR", "COLORTERM", "TERM_PROGRAM", "TMUX", "ESCDELAY", "RUST_BACKTRACE"] {
+        command.env_remove(name);
+    }
+}
+
 impl Session {
     pub fn start(columns: usize, rows: usize, before: &str, app: &str) -> Session {
         Session::with(columns, rows, before, app, |_| {})
@@ -65,9 +75,7 @@ impl Session {
 
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--shell", app, before]).stdin(Stdio::piped()).stdout(Stdio::piped());
-        for name in ["NO_COLOR", "COLORTERM", "TERM_PROGRAM", "TMUX", "ESCDELAY", "RUST_BACKTRACE"] {
-            command.env_remove(name);
-        }
+        clean_environment(&mut command);
         command.env("TERM", "xterm-256color");
         let fds = (master.as_raw_fd(), slave.as_raw_fd());
         // SAFETY: only makes system calls between fork and exec.
@@ -81,7 +89,6 @@ impl Session {
             });
         }
         let mut shell = command.spawn().unwrap();
-        drop(slave);
 
         let (sender, messages) = channel();
         let mut reader = master.try_clone().unwrap();
@@ -106,7 +113,7 @@ impl Session {
         let mut term = Emulator::new(columns, rows);
         prepare(&mut term);
         let stdin = shell.stdin.take().unwrap();
-        let mut s = Session { term, lines: Vec::new(), seen: 0, master, stdin, shell, messages };
+        let mut s = Session { term, lines: Vec::new(), seen: 0, master, _slave: slave, stdin, shell, messages };
         s.reply();
         s
     }
@@ -204,7 +211,7 @@ impl Session {
     pub fn finish(&mut self, end: &str) {
         self.until_line(&format!("{end}, restored"));
         self.until_line("all ended");
-        self.until("the prompt", |s| s.term.text().last().is_some_and(|r| r.ends_with('$')) && s.idle());
+        self.until("the prompt", |s| s.idle() && s.term.x >= 2 && s.term.cell(s.term.x - 2, s.term.y).text == "$");
         let mut modes = self.term.modes.clone();
         modes.remove(&1049);
         assert_eq!(modes, [7, 25].into(), "modes left behind");
@@ -271,5 +278,3 @@ pub fn shell(args: &[String]) {
     println!("{end}, {}", restored());
     tty.write_all(b"$ ").unwrap();
 }
-
-pub fn tmux() {}

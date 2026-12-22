@@ -174,14 +174,14 @@ impl<'a> Config<'a> {
             }
         }
         // Not shared: every repository has its own.
-        let mut own = |p: PathBuf| {
+        let own = |c: &mut Self, p: PathBuf| {
             if let Some((text, _)) = sys::read_file(CWD, &p, true, MAX_CONFIG) {
-                self.apply(&text, &p, 0);
+                c.apply(&text, &p, 0);
             }
-            self.worktree
         };
-        if own(common.join("config")) {
-            own(self.git_dir.join("config.worktree"));
+        own(self, common.join("config"));
+        if self.worktree {
+            own(self, self.git_dir.join("config.worktree"));
         }
     }
 

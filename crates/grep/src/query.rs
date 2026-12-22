@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(literal("a.b", false), (some("a.b"), false));
         assert_eq!(literal("a.bc", true), (some("bc"), true));
         assert_eq!(literal(r"a\.b", true), (some("a.b"), false));
-        assert_eq!(literal(r"fn\s+(new|with)_x", true), (some("fn"), true));
+        assert_eq!(literal(r"func\s+(new|with)_x", true), (some("func"), true));
         assert_eq!(literal(r"(foo)+x?", true), (some("foo"), true));
         assert_eq!(literal(r"(foo)*x?", true), (None, true));
         assert_eq!(literal("foo|bar", true), (None, true));
@@ -331,12 +331,12 @@ mod tests {
             ("foo(", "unclosed group at column 4"),
             ("a**b[", "unclosed character class at column 5"),
             (r"a\nb", "a line feed cannot match, lines are searched one by one"),
-            (r"\pZZ{2}", "Unicode property not found at column 1"),
+            (r"x\p{Foo}", "Unicode property not found at column 2"),
         ] {
             let Err(GrepError::Regex(e)) = Plan::new(q, &opts(true, Case::Smart, false)) else {
                 panic!("{q} compiled")
             };
-            assert!(e == want || q.starts_with(r"\p") && !e.contains('\n'), "{q}: {e}");
+            assert_eq!(e, want, "{q}");
         }
         let huge = Plan::new(r"\w{5000}{50}", &opts(true, Case::Smart, false));
         assert!(matches!(huge, Err(GrepError::Regex(e)) if !e.contains('\n')));

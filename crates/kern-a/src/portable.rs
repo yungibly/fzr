@@ -1,22 +1,32 @@
-//! Plain arrays, for CPUs without any of the instruction sets above.
+//! Plain arrays, for CPUs without any of the instruction sets above, and as a
+//! readable statement of what each operation means.
 use crate::simd::*;
 
 const N: usize = 16;
-type A = [u8; N];
+
+/// Aligned, because the engine's columns are.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct A([u8; N]);
 
 #[derive(Clone, Copy)]
 pub struct Portable;
 
 #[inline(always)]
 fn map(a: A, b: A, f: impl Fn(u8, u8) -> u8) -> A {
-    let mut r = [0; N];
-    for i in 0..N {
-        r[i] = f(a[i], b[i]);
-    }
-    r
+    A(std::array::from_fn(|i| f(a.0[i], b.0[i])))
 }
+#[inline(always)]
 fn truth(b: bool) -> u8 {
     if b { 255 } else { 0 }
+}
+#[inline(always)]
+fn split(v: [A; 2]) -> [u16; N] {
+    std::array::from_fn(|i| u16::from_le_bytes([v[0].0[i], v[1].0[i]]))
+}
+#[inline(always)]
+fn join(v: [u16; N]) -> [A; 2] {
+    [A(v.map(|x| x as u8)), A(v.map(|x| (x >> 8) as u8))]
 }
 
 // SAFETY (all blocks): pointers are valid as each method's documentation
@@ -25,10 +35,14 @@ impl Simd for Portable {
     const LANES: usize = N;
     type V = A;
     type M = A;
+    /// The bonus, 0 for none.
+    type Run = A;
+    const INDEX_BIAS: u8 = 0x70;
+    const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8) = (run_from, run_restart);
 
     #[inline(always)]
     unsafe fn splat(b: u8) -> A {
-        [b; N]
+        A([b; N])
     }
     #[inline(always)]
     unsafe fn load(p: *const u8) -> A {
@@ -40,27 +54,27 @@ impl Simd for Portable {
     }
     #[inline(always)]
     unsafe fn table(t: &[u8; 16]) -> A {
-        *t
+        A(*t)
     }
     #[inline(always)]
     unsafe fn lut(t: A, i: A) -> A {
-        i.map(|i| t[usize::from(i & 15)] & truth(i < 128))
+        A(i.0.map(|i| t.0[usize::from(i & 15)] & truth(i < 128)))
     }
     #[inline(always)]
     unsafe fn lut_low(t: A, i: A) -> A {
-        i.map(|i| t[usize::from(i & 15)])
+        A(i.0.map(|i| t.0[usize::from(i & 15)]))
     }
     #[inline(always)]
-    unsafe fn high_nibble(v: A) -> A {
-        v.map(|b| b >> 4)
+    unsafe fn lut_high(t: A, i: A) -> A {
+        A(i.0.map(|i| t.0[usize::from(i >> 3 & 15)]))
+    }
+    #[inline(always)]
+    unsafe fn lowercase(v: A) -> A {
+        A(v.0.map(|b| b.to_ascii_lowercase()))
     }
     #[inline(always)]
     unsafe fn add(a: A, b: A) -> A {
         map(a, b, u8::wrapping_add)
-    }
-    #[inline(always)]
-    unsafe fn adds(a: A, b: A) -> A {
-        map(a, b, u8::saturating_add)
     }
     #[inline(always)]
     unsafe fn sub(a: A, b: A) -> A {
@@ -75,67 +89,104 @@ impl Simd for Portable {
         map(a, b, Ord::max)
     }
     #[inline(always)]
+    unsafe fn and(a: A, b: A) -> A {
+        map(a, b, |a, b| a & b)
+    }
+    #[inline(always)]
     unsafe fn or(a: A, b: A) -> A {
         map(a, b, |a, b| a | b)
-    }
-    #[inline(always)]
-    unsafe fn xor(a: A, b: A) -> A {
-        map(a, b, |a, b| a ^ b)
-    }
-    #[inline(always)]
-    unsafe fn no_lanes() -> A {
-        [0; N]
     }
     #[inline(always)]
     unsafe fn eq(a: A, b: A) -> A {
         map(a, b, |a, b| truth(a == b))
     }
     #[inline(always)]
-    unsafe fn eq_and(m: A, a: A, b: A) -> A {
-        unsafe { Self::keep(m, Self::eq(a, b)) }
+    unsafe fn eq_and_gt(a: A, b: A, c: A, d: A) -> A {
+        unsafe { Self::and(Self::eq(a, b), Self::gt(c, d)) }
     }
     #[inline(always)]
-    unsafe fn gt_and(m: A, a: A, b: A) -> A {
-        unsafe { Self::keep(m, map(a, b, |a, b| truth(a > b))) }
-    }
-    #[inline(always)]
-    unsafe fn ge_and(m: A, a: A, b: A) -> A {
-        unsafe { Self::keep(m, map(a, b, |a, b| truth(a >= b))) }
-    }
-    #[inline(always)]
-    unsafe fn mask_or(a: A, b: A) -> A {
-        unsafe { Self::or(a, b) }
+    unsafe fn gt(a: A, b: A) -> A {
+        map(a, b, |a, b| truth(a > b))
     }
     #[inline(always)]
     unsafe fn select(m: A, a: A, b: A) -> A {
-        let mut r = [0; N];
-        for i in 0..N {
-            r[i] = (a[i] & m[i]) | (b[i] & !m[i]);
-        }
-        r
+        A(std::array::from_fn(|i| (a.0[i] & m.0[i]) | (b.0[i] & !m.0[i])))
     }
     #[inline(always)]
     unsafe fn keep(m: A, a: A) -> A {
-        map(m, a, |a, b| a & b)
+        unsafe { Self::and(m, a) }
     }
     #[inline(always)]
     unsafe fn inc(m: A, a: A) -> A {
-        map(a, m, u8::wrapping_sub)
+        unsafe { Self::sub(a, m) }
     }
     #[inline(always)]
     unsafe fn bits(m: A) -> u64 {
-        m.iter().rev().fold(0, |r, &b| r << 1 | u64::from(b & 1))
+        m.0.iter().rev().fold(0, |r, &b| r << 1 | u64::from(b & 1))
     }
     #[inline(always)]
     unsafe fn largest(v: A) -> u8 {
-        v.into_iter().fold(0, u8::max)
+        v.0.into_iter().fold(0, u8::max)
+    }
+    #[inline(always)]
+    unsafe fn settle(eq: A, s: A, gap: A) -> (A, A, A) {
+        let won = A(std::array::from_fn(|i| eq.0[i] & truth(s.0[i] >= gap.0[i])));
+        unsafe {
+            let h = Self::select(won, s, gap);
+            (h, won, map(h, won, |h, w| h.saturating_sub(1 + (w & 2))))
+        }
+    }
+    #[inline(always)]
+    unsafe fn settle_wide(eq: A, s: [A; 2], gap: [A; 2]) -> ([A; 2], A, [A; 2]) {
+        let (s, gap) = (split(s), split(gap));
+        let won = A(std::array::from_fn(|i| eq.0[i] & truth(s[i] >= gap[i])));
+        let h: [u16; N] = std::array::from_fn(|i| if won.0[i] != 0 { s[i] } else { gap[i] });
+        let next = std::array::from_fn(|i| h[i].saturating_sub(1 + u16::from(won.0[i] & 2)));
+        (join(h), won, join(next))
+    }
+    #[inline(always)]
+    unsafe fn add_wide(h: [A; 2], b: A) -> [A; 2] {
+        let h = split(h);
+        join(std::array::from_fn(|i| h[i].wrapping_add(u16::from(b.0[i]))))
+    }
+    #[inline(always)]
+    unsafe fn max_wide(a: [A; 2], b: [A; 2]) -> [A; 2] {
+        let (a, b) = (split(a), split(b));
+        join(std::array::from_fn(|i| a[i].max(b[i])))
+    }
+    #[inline(always)]
+    unsafe fn read_wide(h: [A; 2], out: &mut [u16; MAX_LANES]) {
+        out[..N].copy_from_slice(&split(h));
+    }
+    #[inline(always)]
+    unsafe fn run_start(m: A, b: Bonus<A>) -> A {
+        unsafe { Self::and(m, b.x) }
+    }
+    #[inline(always)]
+    unsafe fn run_bonus(run: A, b: Bonus<A>) -> A {
+        unsafe { Self::max(run, b.own) }
+    }
+    #[inline(always)]
+    unsafe fn run_extend(run: A, won: A, b: Bonus<A>) -> A {
+        A(std::array::from_fn(|i| {
+            let extended = if run.0[i] == 0 { b.x.0[i] } else { run.0[i].max(b.y.0[i]) };
+            won.0[i] & extended
+        }))
+    }
+    #[inline(always)]
+    unsafe fn run_load(p: *const u8, _: *const u64) -> A {
+        unsafe { Self::load(p) }
+    }
+    #[inline(always)]
+    unsafe fn run_store(p: *mut u8, _: *mut u64, r: A) {
+        unsafe { Self::store(p, r) }
     }
     #[inline(always)]
     unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [A; BLOCK]) {
         for (i, row) in rows[..N].iter().enumerate() {
-            let r = unsafe { row.add(at).cast::<A>().read() };
+            let r = unsafe { row.wrapping_add(at).cast::<[u8; BLOCK]>().read() };
             for c in 0..BLOCK {
-                out[c][i] = r[c];
+                out[c].0[i] = r[c];
             }
         }
     }

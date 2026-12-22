@@ -1,0 +1,610 @@
+//! The preview window: what it shows, how far it is scrolled, and the command
+//! or the in-process previewer behind it. Drawing follows fzf's terminal.go.
+use crate::canvas::Win;
+use crate::exec::{Shell, TempFile, kill_group};
+use crate::layout::Rect;
+use crate::list::scrollbar;
+use crate::options::{Options, PreviewCommand, PreviewWindow};
+use crate::text::{clusters, fit, width};
+use crate::theme::{Pair, Palette};
+use fzr_core::{Attr, Color, Style};
+use fzr_preview::{Doc, Line, PreviewOptions, Previewer, Request, Theme, ansi_lines};
+use std::cell::Cell;
+use std::ffi::OsString;
+use std::io::Read;
+use std::ops::Range;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a command may run before its output is shown in part.
+const PARTIAL: Duration = Duration::from_millis(100);
+/// How long nothing happens before the window says so.
+const LOADING: Duration = Duration::from_millis(500);
+/// Least time between wakes caused by a command's output.
+const PACE: Duration = Duration::from_millis(30);
+/// Clears the screen; programs that redraw themselves use it.
+const CLEAR: &[u8] = b"\x1b[2J";
+
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Output of a command so far.
+#[derive(Default)]
+struct Output {
+    lines: Vec<Line>,
+    done: bool,
+    /// How often the output has started over.
+    cleared: usize,
+}
+
+/// A running preview command.
+struct Run {
+    output: Arc<Mutex<Output>>,
+    child: Arc<Mutex<Option<Child>>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Run {
+    fn start(shell: &Shell, line: &[u8], env: &[(OsString, OsString)], files: Vec<TempFile>, tabstop: usize, wake: Wake) -> Run {
+        let run = Run { output: Arc::default(), child: Arc::default(), stopped: Arc::default() };
+        let mut command = shell.background(line);
+        // The shell joins the two, so that their order is kept.
+        command.stdin(Stdio::null()).env_clear().envs(env.iter().map(|(k, v)| (k, v)));
+        let pipe = std::io::pipe().and_then(|(r, w)| {
+            command.stdout(w.try_clone()?).stderr(w);
+            let child = command.spawn();
+            drop(command);
+            Ok((r, child?))
+        });
+        let mut pipe = match pipe {
+            Ok((pipe, child)) => {
+                *run.child.lock().unwrap() = Some(child);
+                pipe
+            }
+            Err(e) => {
+                let mut output = run.output.lock().unwrap();
+                output.lines = ansi_lines(e.to_string().as_bytes(), tabstop, &Theme::plain(), &mut Style::default());
+                output.done = true;
+                drop(output);
+                return run;
+            }
+        };
+        let (output, child, stopped) = (run.output.clone(), run.child.clone(), run.stopped.clone());
+        std::thread::spawn(move || {
+            let mut reader = LineReader { output: &output, tabstop, rest: Vec::new(), style: Style::default() };
+            let mut buffer = vec![0; 64 << 10];
+            let mut last = Instant::now();
+            while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                reader.feed(&buffer[..n], false);
+                if last.elapsed() >= PACE {
+                    last = Instant::now();
+                    wake();
+                }
+            }
+            reader.feed(b"", true);
+            drop(pipe);
+            wait(&child);
+            drop(files);
+            wake();
+        });
+        run
+    }
+
+    /// Ends the command without waiting for it.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Some(child) = &*self.child.lock().unwrap() {
+            kill_group(child);
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Waits for a child that others may signal in the meantime.
+pub fn wait(slot: &Mutex<Option<Child>>) -> Option<std::process::ExitStatus> {
+    loop {
+        let mut child = slot.lock().unwrap();
+        let status = child.as_mut()?.try_wait();
+        if !matches!(status, Ok(None)) {
+            *child = None;
+            return status.ok().flatten();
+        }
+        drop(child);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct LineReader<'a> {
+    output: &'a Mutex<Output>,
+    tabstop: usize,
+    /// The start of a line whose end has not been read.
+    rest: Vec<u8>,
+    style: Style,
+}
+
+impl LineReader<'_> {
+    fn feed(&mut self, data: &[u8], end: bool) {
+        self.rest.extend_from_slice(data);
+        let complete = match memchr::memrchr(b'\n', data) {
+            _ if end => self.rest.len(),
+            Some(at) => self.rest.len() - data.len() + at + 1,
+            None => return,
+        };
+        let mut text = &self.rest[..complete];
+        let mut clears = 0;
+        while let Some(at) = memchr::memmem::find(text, CLEAR) {
+            text = &text[at + CLEAR.len()..];
+            clears += 1;
+        }
+        let lines = ansi_lines(text, self.tabstop, &Theme::plain(), &mut self.style);
+        let mut output = self.output.lock().unwrap();
+        if clears > 0 {
+            output.lines.clear();
+            output.cleared += clears;
+        }
+        output.lines.extend(lines);
+        output.done = end;
+        drop(output);
+        self.rest.drain(..complete);
+    }
+}
+
+enum Body {
+    Empty,
+    Command(Run),
+    File(Request, Arc<Doc>),
+}
+
+enum Next {
+    Command(Run),
+    File(Request),
+}
+
+struct Pending {
+    since: Instant,
+    /// Where to scroll to, if something asks for a place.
+    offset: Option<usize>,
+    next: Next,
+}
+
+pub struct Preview {
+    pub command: PreviewCommand,
+    /// As changed by `toggle-preview` and the like.
+    pub window: PreviewWindow,
+    pub initial: PreviewWindow,
+    /// `preview(…)` shows its output even in a hidden window.
+    pub forced: bool,
+    tabstop: usize,
+    colored: bool,
+    previewer: Option<Previewer>,
+    body: Body,
+    /// Replaces `body` once there is something to see.
+    pending: Option<Pending>,
+    /// Number of the line at the top, below the header lines.
+    pub offset: usize,
+    /// Stay at the end of the output. `None` if that was not asked for.
+    follow: Option<bool>,
+    cleared: usize,
+    /// There is more than the window shows.
+    scrollable: Cell<bool>,
+}
+
+impl Preview {
+    pub fn new(o: &Options) -> Preview {
+        Preview {
+            command: o.preview.clone(),
+            window: o.preview_window.clone(),
+            initial: o.preview_window.clone(),
+            forced: false,
+            tabstop: o.tabstop,
+            colored: o.base_theme.as_ref().is_none_or(|t| t.colored),
+            previewer: None,
+            body: Body::Empty,
+            pending: None,
+            offset: 0,
+            follow: None,
+            cleared: 0,
+            scrollable: Cell::new(false),
+        }
+    }
+
+    /// Runs a command and shows its output when there is some.
+    pub fn run(&mut self, shell: &Shell, line: &[u8], env: &[(OsString, OsString)], files: Vec<TempFile>, offset: usize, wake: Wake) {
+        self.pending = None;
+        if let Body::Command(run) = &self.body {
+            run.stop();
+        }
+        let run = Run::start(shell, line, env, files, self.tabstop, wake);
+        self.pending = Some(Pending { since: Instant::now(), offset: Some(offset), next: Next::Command(run) });
+    }
+
+    /// Shows a file through the in-process previewer.
+    pub fn show(&mut self, request: Request, neighbours: &[Request], offset: Option<usize>, rows: usize, wake: Wake) {
+        let previewer = self.previewer.get_or_insert_with(|| {
+            let options = PreviewOptions {
+                theme: if self.colored { Theme::ansi() } else { Theme::plain() },
+                tabstop: self.tabstop,
+                rows: rows.max(1),
+                ..PreviewOptions::default()
+            };
+            Previewer::new(options, Box::new(move || wake()))
+        });
+        previewer.want(&request, neighbours);
+        if !matches!(&self.body, Body::File(r, _) if *r == request) {
+            self.pending = Some(Pending { since: Instant::now(), offset, next: Next::File(request) });
+        } else {
+            self.pending = None;
+        }
+    }
+
+    /// Stops what is running, but keeps what is shown.
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        if let Body::Command(run) = &self.body {
+            run.stop();
+        }
+    }
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.body = Body::Empty;
+        self.offset = 0;
+    }
+
+    /// Takes over what has become ready since the last call.
+    pub fn poll(&mut self, window: &PreviewWindow, area: Rect, sign: &str) {
+        let ready = self.pending.as_ref().is_some_and(|p| match &p.next {
+            Next::Command(run) => {
+                let output = run.output.lock().unwrap();
+                let enough = !output.lines.is_empty() && output.lines.len() >= p.offset.unwrap_or(0);
+                output.done || enough && p.since.elapsed() >= PARTIAL
+            }
+            Next::File(request) => self.previewer.as_ref().is_some_and(|v| v.get(request).is_some()),
+        });
+        let height = area.h.max(0) as usize;
+        if ready {
+            let Pending { offset, next, .. } = self.pending.take().expect("something is ready");
+            self.cleared = 0;
+            self.follow = window.follow.then_some(true);
+            self.offset = offset.unwrap_or(0);
+            match next {
+                Next::Command(run) => self.body = Body::Command(run),
+                Next::File(request) => {
+                    let doc = self.previewer.as_ref().and_then(|v| v.get(&request)).unwrap_or_default();
+                    if let (None, Some(focus)) = (offset, doc.focus) {
+                        self.offset = (doc.first + focus).saturating_sub(height / 2);
+                    }
+                    self.body = Body::File(request, doc);
+                }
+            }
+        }
+        match &mut self.body {
+            Body::Empty => {}
+            Body::Command(run) => {
+                let cleared = run.output.lock().unwrap().cleared;
+                if cleared != self.cleared {
+                    self.cleared = cleared;
+                    self.offset = 0;
+                }
+            }
+            Body::File(request, doc) => {
+                if let Some(v) = &self.previewer {
+                    v.scroll(request, self.offset..self.offset + height);
+                    if let Some(new) = v.get(request) {
+                        *doc = new;
+                    }
+                }
+            }
+        }
+        let total = self.total();
+        if self.follow == Some(true) && total > 0 {
+            self.offset = self.end(window, area, sign);
+        }
+        self.offset = self.offset.max(window.header_lines).min(total.saturating_sub(1).max(window.header_lines));
+    }
+
+    /// When to look again even if nobody calls.
+    pub fn deadline(&self) -> Option<Instant> {
+        let p = self.pending.as_ref()?;
+        let now = Instant::now();
+        [PARTIAL, LOADING].into_iter().map(|d| p.since + d).find(|t| *t > now)
+    }
+
+    /// Number of lines, as far as known.
+    pub fn total(&self) -> usize {
+        match &self.body {
+            Body::Empty => 0,
+            Body::Command(run) => run.output.lock().unwrap().lines.len(),
+            Body::File(_, doc) => doc.total().unwrap_or(doc.end()),
+        }
+    }
+
+    fn with_line<R>(&self, n: usize, f: impl FnOnce(&Line) -> R) -> Option<R> {
+        match &self.body {
+            Body::Empty => None,
+            Body::Command(run) => run.output.lock().unwrap().lines.get(n).map(f),
+            Body::File(_, doc) => doc.line(n).map(f),
+        }
+    }
+
+    /// The offset that shows the last line at the bottom.
+    fn end(&self, w: &PreviewWindow, area: Rect, sign: &str) -> usize {
+        let total = self.total();
+        let height = (area.h - w.header_lines as i32).max(0) as usize;
+        if height == 0 || total <= w.header_lines {
+            return w.header_lines;
+        }
+        if !w.wrap {
+            return self.offset.max(total.saturating_sub(height)).max(w.header_lines);
+        }
+        let mut rows = 0;
+        for n in (w.header_lines..total).rev() {
+            rows += self.with_line(n, |l| wrap(&l.text, area.w, sign, w.wrap_word).len()).unwrap_or(1);
+            if rows > height {
+                return (n + 1).min(total - 1);
+            }
+        }
+        w.header_lines
+    }
+
+    /// Scrolls to a line. Returns whether that changed anything.
+    pub fn scroll_to(&mut self, to: i64, w: &PreviewWindow, height: i32) -> bool {
+        if !self.scrollable.get() {
+            return false;
+        }
+        let (first, total) = (w.header_lines as i64, self.total() as i64);
+        let mut to = to;
+        if w.cycle && total > first {
+            to = (to - first).rem_euclid(total - first) + first;
+        }
+        let to = to.min(total - 1).max(first);
+        let changed = to != self.offset as i64;
+        self.offset = to as usize;
+        if changed && self.follow.is_some() {
+            self.follow = Some(to >= total - (height as i64 - first));
+        }
+        changed
+    }
+    pub fn scroll_by(&mut self, lines: i64, w: &PreviewWindow, height: i32) -> bool {
+        self.scroll_to(self.offset as i64 + lines, w, height)
+    }
+    pub fn follow(&mut self, on: bool) {
+        self.follow = on.then_some(true);
+    }
+
+    /// Length and start of the scrollbar below the header lines.
+    pub fn scrollbar(&self, w: &PreviewWindow, height: i32) -> (usize, usize) {
+        let header = w.header_lines;
+        let rows = (height.max(0) as usize).saturating_sub(header);
+        let mut total = self.total();
+        if header > 0 && header < total.min(height.max(0) as usize) {
+            total -= header;
+        }
+        let offset = self.offset.saturating_sub(header).min(total.saturating_sub(rows));
+        scrollbar(1, total, rows, offset)
+    }
+
+    pub fn draw(&self, win: &mut Win, w: &PreviewWindow, p: &Palette, sign: &str, now: Instant) {
+        let height = win.rect.h;
+        let waiting = self.pending.as_ref().map(|p| now - p.since);
+        let delayed = waiting.is_some_and(|t| t >= LOADING);
+        let total = self.total();
+        let mut full = false;
+        if !delayed || total > 0 {
+            let mut y = 0;
+            let header = if w.header_lines < total.min(height.max(0) as usize) { w.header_lines } else { 0 };
+            for n in (0..header).chain(self.offset..total) {
+                if y >= height {
+                    full = true;
+                    break;
+                }
+                let drawn = self.with_line(n, |l| draw_line(win, y, l, w, p, sign));
+                y += drawn.unwrap_or(1);
+            }
+            full |= y > height;
+        }
+        self.scrollable.set(full || self.offset > w.header_lines || total as i64 > height as i64);
+        self.draw_status(win, w, p, total, waiting);
+    }
+
+    fn draw_status(&self, win: &mut Win, w: &PreviewWindow, p: &Palette, total: usize, waiting: Option<Duration>) {
+        let columns = win.rect.w;
+        let info = p.info.with_attr(Attr::REVERSE.0).style();
+        if waiting.is_some_and(|t| t >= LOADING) {
+            let message = "Loading ..";
+            let x = (columns - message.len() as i32).max(0);
+            win.put(x, 0, message, info);
+            return;
+        }
+        if !self.scrollable.get() || !w.info {
+            return;
+        }
+        let text = format!("{}/{total}", self.offset + 1);
+        let (n, columns_used) = fit(&text, columns.max(0) as usize);
+        win.put(columns - columns_used as i32, 0, &text[..n], info);
+    }
+}
+
+/// Splits a line into rows. In rows after the first, `sign` takes some space.
+/// Splitting between words drops the blank, as fzf does.
+fn wrap(text: &str, columns: i32, sign: &str, words: bool) -> Vec<Range<usize>> {
+    let columns = columns.max(1) as usize;
+    if text.len() <= columns {
+        return vec![0..text.len()];
+    }
+    let rest = columns.saturating_sub(width(sign)).max(1);
+    let mut rows = Vec::new();
+    let (mut start, mut used, mut room) = (0, 0, columns);
+    // The last blank in this row: its offset, and the width up to its end.
+    let mut blank: Option<(usize, usize)> = None;
+    for c in clusters(text) {
+        if used + c.width > room && c.start > start {
+            match blank.take().filter(|_| words) {
+                Some((at, before)) => {
+                    rows.push(start..at);
+                    start = at + 1;
+                    used -= before;
+                }
+                None => {
+                    rows.push(start..c.start);
+                    start = c.start;
+                    used = 0;
+                }
+            }
+            room = rest;
+        }
+        used += c.width;
+        if c.text == " " {
+            blank = Some((c.start, used));
+        }
+    }
+    rows.push(start.min(text.len())..text.len());
+    rows
+}
+
+/// Draws a line and returns the number of rows it took.
+fn draw_line(win: &mut Win, y: i32, line: &Line, w: &PreviewWindow, p: &Palette, sign: &str) -> i32 {
+    let columns = win.rect.w;
+    let rows = if w.wrap { wrap(&line.text, columns, sign, w.wrap_word) } else { std::iter::once(0..line.text.len()).collect() };
+    let base = p.preview;
+    let plain = Pair { attr: 0, ..base }.style();
+    let styled = |s: Style| {
+        if !p.colored {
+            return Style { attr: s.attr, ..plain };
+        }
+        let or = |c, default| if c == Color::Default { default } else { c };
+        Style { fg: or(s.fg, plain.fg), bg: or(s.bg, plain.bg), attr: s.attr }
+    };
+    let count = rows.len() as i32;
+    for (i, row) in rows.into_iter().enumerate() {
+        let y = y + i as i32;
+        if y >= win.rect.h {
+            break;
+        }
+        let mut x = 0;
+        if i > 0 {
+            x = win.put(0, y, sign, Style { attr: Attr::DIM, ..plain });
+        }
+        let mut at = row.start;
+        let mut fill = None;
+        for span in &line.spans {
+            let (start, end) = (span.start as usize, span.end as usize);
+            if start == end {
+                if span.style.attr.has(Attr::FULL_BG) && row.end == line.text.len() {
+                    fill = Some(span.style.bg);
+                }
+                continue;
+            }
+            if end <= at || start >= row.end {
+                continue;
+            }
+            let (start, end) = (start.max(at), end.min(row.end));
+            x = win.put(x, y, &line.text[at..start], plain);
+            x = win.put(x, y, &line.text[start..end], styled(span.style));
+            at = end;
+        }
+        x = win.put(x, y, &line.text[at..row.end], plain);
+        if let Some(bg) = fill.filter(|_| p.colored) {
+            win.fill(x, y, columns - x, 1, Style { bg, ..Style::default() });
+        }
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::Canvas;
+    use crate::canvas::tests::Page;
+    use crate::theme::{Sections, palette};
+
+    fn pieces(text: &str, columns: i32, words: bool) -> Vec<&str> {
+        wrap(text, columns, "> ", words).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn wrapping() {
+        assert_eq!(pieces("abcdefghij", 5, false), ["abcde", "fgh", "ij"]);
+        assert_eq!(pieces("ab cd ef", 5, true), ["ab cd", "ef"]);
+        assert_eq!(pieces("ab cdefghijk", 5, true), ["ab", "cde", "fgh", "ijk"]);
+        assert_eq!(pieces("日本語", 5, false), ["日本", "語"]);
+        assert_eq!(pieces("", 5, true), [""]);
+        assert_eq!(pieces("abc", 0, true).len(), 3);
+    }
+
+    fn colors() -> Palette {
+        let t = crate::theme::Theme::dark256();
+        palette(&t, &t, true, false, Sections::default())
+    }
+
+    fn show(p: &Preview, w: &PreviewWindow, columns: u16, rows: u16) -> Vec<String> {
+        let mut page = Page::new(columns, rows);
+        let rect = Rect { x: 0, y: 0, w: columns as i32, h: rows as i32 };
+        page.fill(0, 0, columns, rows, Style::default());
+        p.draw(&mut Win { canvas: &mut page, rect }, w, &colors(), "> ", Instant::now());
+        page.rows()
+    }
+
+    fn settle(p: &mut Preview, w: &PreviewWindow, area: Rect, done: impl Fn(&Preview) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(p) {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+            p.poll(w, area, "> ");
+        }
+    }
+
+    #[test]
+    fn output_of_a_command() {
+        let o = crate::options::tests::opts(&["--preview=x", "--preview-window=~1,wrap"]);
+        let mut p = Preview::new(&o);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 12, h: 4 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        let sh = Shell::new("sh -c");
+        p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", &env, Vec::new(), 1, Arc::new(|| {}));
+        settle(&mut p, &w, area, |p| p.total() == 6 && p.pending.is_none());
+        assert_eq!(show(&p, &w, 12, 4), ["head     2/6", "10", "11", "12"]);
+        p.scroll_by(3, &w, 4);
+        assert_eq!(show(&p, &w, 12, 4), ["head     5/6", "13", "aaaaaaaaaaaa", "> bbbb"]);
+        p.scroll_by(-100, &w, 4);
+        assert_eq!(p.offset, 1, "header lines stay");
+    }
+
+    #[test]
+    fn following_the_end_and_starting_over() {
+        let o = crate::options::tests::opts(&["--preview=x", "--preview-window=follow"]);
+        let mut p = Preview::new(&o);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 10, h: 3 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        let line = b"seq 20; sleep 0.4; printf '\\033[2Jnew\\n'";
+        p.run(&Shell::new("sh -c"), line, &env, Vec::new(), 0, Arc::new(|| {}));
+        settle(&mut p, &w, area, |p| p.total() == 20);
+        assert_eq!(show(&p, &w, 10, 3), ["18   18/20", "19", "20"]);
+        settle(&mut p, &w, area, |p| p.total() == 1);
+        assert_eq!(show(&p, &w, 10, 3), ["new", "", ""]);
+    }
+
+    #[test]
+    fn a_newer_command_replaces_a_running_one() {
+        let o = crate::options::tests::opts(&["--preview=x"]);
+        let mut p = Preview::new(&o);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 10, h: 3 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        let sh = Shell::new("sh -c");
+        p.run(&sh, b"sleep 30", &env, Vec::new(), 0, Arc::new(|| {}));
+        p.run(&sh, b"echo ok", &env, Vec::new(), 0, Arc::new(|| {}));
+        settle(&mut p, &w, area, |p| p.total() == 1);
+        assert_eq!(show(&p, &w, 10, 3)[0], "ok");
+    }
+}

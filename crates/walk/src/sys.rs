@@ -1,7 +1,8 @@
 //! System calls: opening, reading and identifying directories.
+use crate::hash::mix;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -11,6 +12,9 @@ use std::path::Path;
 use getdents as reader;
 #[cfg(not(target_os = "linux"))]
 use readdir as reader;
+
+/// Tells files apart: device and inode.
+pub type Id = (u64, u64);
 
 /// What decides whether a directory (or file) is the one seen earlier and
 /// unchanged since. Times are nanoseconds since the epoch.
@@ -35,8 +39,12 @@ impl Stamp {
             size: st.st_size as u64,
         }
     }
-    pub fn id(&self) -> (u64, u64) {
+    pub fn id(&self) -> Id {
         (self.dev, self.ino)
+    }
+    /// Identifies a directory's state.
+    pub fn hash(&self) -> u64 {
+        [self.ino, self.mtime as u64, self.ctime as u64].into_iter().fold(self.dev, mix)
     }
     /// True if a change made after `before` could have left these times as
     /// they are.
@@ -104,6 +112,26 @@ pub fn read_file(dir: BorrowedFd, path: &Path, follow: bool, max: u64) -> Option
     Some((v, Stamp::new(&st)))
 }
 
+/// Whether a directory's times on this file system tell reliably that its
+/// entries changed. Network and virtual file systems may lag or never change
+/// them, so only well-known local ones count.
+pub fn has_reliable_times(fd: BorrowedFd) -> bool {
+    let Ok(fs) = retry(|| rustix::fs::fstatfs(fd)) else { return false };
+    #[cfg(target_os = "linux")]
+    {
+        // ext, xfs, btrfs, tmpfs, overlayfs, zfs, f2fs, bcachefs.
+        const LOCAL: [u32; 8] = [
+            0xef53, 0x5846_5342, 0x9123_683e, 0x0102_1994, 0x794c_7630, 0x2fc1_2fc1, 0xf2f5_2010, 0xca45_1a4e,
+        ];
+        LOCAL.contains(&(fs.f_type as u32))
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let name = fs.f_fstypename.map(|c| c as u8);
+        name.starts_with(b"apfs\0") || name.starts_with(b"hfs\0")
+    }
+}
+
 /// An open directory, being read or serving as the base of relative opens.
 pub struct Dir(reader::Handle);
 
@@ -120,6 +148,26 @@ impl Dir {
             flags |= OFlags::NOFOLLOW;
         }
         reader::Handle::new(retry(|| rustix::fs::openat(base, path, flags, Mode::empty()))?).map(Dir)
+    }
+    /// As [`Dir::open`], for a path of any length.
+    pub fn open_deep(base: BorrowedFd, path: &CStr, follow: bool) -> Result<Dir, Errno> {
+        let mut path = path.to_bytes();
+        let mut dir: Option<Dir> = None;
+        loop {
+            // Shorter than PATH_MAX everywhere, longer than any name.
+            let end = match path.get(..1000) {
+                Some(head) => head.iter().rposition(|&b| b == b'/').ok_or(Errno::NAMETOOLONG)?,
+                None => path.len(),
+            };
+            let part = CString::new(&path[..end]).map_err(|_| Errno::INVAL)?;
+            let from = dir.as_ref().map_or(base, |d| d.as_fd());
+            let next = Dir::open(from, &part, follow)?;
+            dir = Some(next);
+            if end == path.len() {
+                return dir.ok_or(Errno::INVAL);
+            }
+            path = &path[end + 1..];
+        }
     }
     pub fn open_path(path: &Path) -> Result<Dir, Errno> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -145,9 +193,6 @@ impl Entries {
     }
     pub fn clear(&mut self) {
         self.len = 0;
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
     /// Appends the next entries of `dir`. False means that none are left.
     pub fn read(&mut self, dir: &mut Dir) -> Result<bool, Errno> {

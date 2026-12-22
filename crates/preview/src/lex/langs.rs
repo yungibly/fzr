@@ -752,7 +752,7 @@ HAXE = Code {
 }
 
 pub(crate) static LANGS: &[Lang] = &[
-    lang("C", "c h def xpm idc", "", "", Syntax::Code(&C)),
+    lang("C", "c h def xpm idc y l", "", "", Syntax::Code(&C)),
     lang(
         "C++",
         "cc cpp cxx c++ C H hh hpp hxx h++ inl ipp tcc tpp inc cppm ixx ino cu cuh",

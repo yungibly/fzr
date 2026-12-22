@@ -1,10 +1,10 @@
 //! Orders matches: by score, then by the criteria of `--tiebreak`, then by
 //! position. Only as many are sorted as somebody asks for.
 use crate::algo::{Kind, Text};
-use crate::chunk::{Part, for_each_bit};
-use crate::query::{Fast, ItemScratch, Query};
+use crate::chunk::Part;
+use crate::query::{ItemScratch, Query, Required};
 use crate::{Criterion, chars};
-use fzr_core::{Chunk, Pool};
+use fzr_core::{Cancel, Chunk, Pool};
 use std::sync::{Arc, Mutex};
 
 /// The matches of a query, chunk by chunk.
@@ -36,18 +36,16 @@ impl Query {
     /// The values of all criteria after the score, 16 bits each, most
     /// significant first. Lower is better.
     fn tiebreak(&self, chunk: &Chunk, i: usize, s: &mut ItemScratch) -> u64 {
-        let ascii = chunk.meta().non_ascii[i / 64] >> (i % 64) & 1 == 0;
+        let ascii = is_ascii(chunk, i);
         let trim_len = chunk.meta().trim_len[i];
-        let mut key = 0;
+        let text = chunk.text(i);
         let mut spans = None;
-        let mut shift = 48;
-        for criterion in self.criteria() {
-            shift -= 16;
+        self.criteria().fold(0, |key, criterion| {
             let value = match criterion {
                 Criterion::Length => trim_len,
-                Criterion::Pathname if ascii && self.misses_file_name(chunk.text(i)) => u16::MAX,
+                // Settles the matter for most items.
+                Criterion::Pathname if ascii && self.floor(criterion, text, 0) == u16::MAX => u16::MAX,
                 _ => {
-                    let text = chunk.text(i);
                     let spans = spans.get_or_insert_with(|| self.spans(text, s));
                     if ascii {
                         value(criterion, text, trim_len, spans)
@@ -57,23 +55,57 @@ impl Query {
                     }
                 }
             };
-            key |= (value as u64) << shift;
-        }
-        key
+            key << 16 | value as u64
+        })
     }
 
-    /// Whether the only term cannot match within the file name. Settles the
-    /// pathname criterion for most items without aligning the term.
-    fn misses_file_name(&self, text: &[u8]) -> bool {
-        let ([set], true) = (&self.sets[..], self.config.opts.nth.is_empty()) else { return false };
-        let [t] = &set[..] else { return false };
-        if matches!(t.fast, Fast::Never) || t.term.inverse {
-            return false;
+    /// A lower bound for what [`tiebreak`](Self::tiebreak) returns, found
+    /// without aligning the terms.
+    fn tiebreak_floor(&self, chunk: &Chunk, i: usize) -> u64 {
+        let ascii = is_ascii(chunk, i);
+        let trim_len = chunk.meta().trim_len[i];
+        self.criteria().fold(0, |key, criterion| {
+            let value = match criterion {
+                Criterion::Length => trim_len,
+                _ if !ascii => 0,
+                _ => self.floor(criterion, chunk.text(i), trim_len),
+            };
+            key << 16 | value as u64
+        })
+    }
+
+    /// A lower bound for the value of a criterion that depends on the match,
+    /// for ASCII text. For pathnames, `u16::MAX` is always exact.
+    fn floor(&self, criterion: Criterion, text: &[u8], trim_len: u16) -> u16 {
+        let saturate = |v: usize| v.min(u16::MAX as usize) as u16;
+        let guess = |v: Option<usize>| if self.all_required { saturate(v.unwrap_or(0)) } else { 0 };
+        let needles = self.required.iter();
+        match criterion {
+            Criterion::Pathname => {
+                // The value is highest if a match starts before the last slash.
+                let slash = memchr::memrchr2(b'/', b'\\', text);
+                let name = &text[slash.unwrap_or(0)..];
+                let mut first = usize::MAX;
+                for needle in needles {
+                    match needle.within(name) {
+                        None if slash.is_some() => return u16::MAX,
+                        found => first = first.min(found.map_or(0, |f| f.0)),
+                    }
+                }
+                guess(Some(first.saturating_add(slash.is_none() as usize))).min(u16::MAX - 1)
+            }
+            Criterion::Chunk => guess(needles.map(|n| n.text.len()).max()),
+            Criterion::Begin => {
+                let indent = text.iter().take_while(|&&b| chars::is_ascii_space(b)).count();
+                let end = needles.map(|n| n.within(text).map_or(0, |found| found.1)).min();
+                guess(end.map(|end| end.saturating_sub(indent)))
+            }
+            Criterion::End if self.all_required => {
+                let end = needles.map(|n| n.last_within(text)).max().unwrap_or(text.len());
+                end_value(end, trim_len)
+            }
+            _ => 0,
         }
-        let Some(slash) = memchr::memrchr2(b'/', b'\\', text) else { return false };
-        let mut rest = text[slash..].iter();
-        let fold = |b: u8| if t.term.case_sensitive { b } else { b.to_ascii_lowercase() };
-        !t.term.text.iter().all(|&c| rest.any(|&b| fold(b) as u32 == c))
     }
 
     /// First beginning, first end and last end of the terms' matches.
@@ -101,6 +133,36 @@ impl Query {
     }
 }
 
+impl Required {
+    #[inline(always)]
+    fn fold(&self, b: u8) -> u8 {
+        if self.case_sensitive { b } else { b.to_ascii_lowercase() }
+    }
+    /// Where the needle's first character occurs first, and where the shortest
+    /// beginning of `text` that contains all characters in order ends.
+    fn within(&self, text: &[u8]) -> Option<(usize, usize)> {
+        let mut bytes = text.iter().enumerate();
+        let mut find = |c: u8| bytes.find(|(_, b)| self.fold(**b) == c).map(|(i, _)| i);
+        let first = find(self.text[0])?;
+        let last = self.text[1..].iter().try_fold(first, |_, &c| find(c))?;
+        Some((first, last + 1))
+    }
+    /// The end of the last occurrence of the needle's last character.
+    fn last_within(&self, text: &[u8]) -> usize {
+        let last = self.text[self.text.len() - 1];
+        text.iter().rposition(|&b| self.fold(b) == last).map_or(0, |i| i + 1)
+    }
+}
+
+fn is_ascii(chunk: &Chunk, i: usize) -> bool {
+    chunk.meta().non_ascii[i / 64] >> (i % 64) & 1 == 0
+}
+
+fn end_value(end: usize, trim_len: u16) -> u16 {
+    let most = u16::MAX as i64;
+    (most - most * end as i64 / (trim_len as i64 + 1)).clamp(0, most) as u16
+}
+
 fn value<T: Text>(criterion: Criterion, text: T, trim_len: u16, spans: &Option<Spans>) -> u16 {
     let saturate = |v: usize| v.min(u16::MAX as usize) as u16;
     let Some(Spans { begin, first_end, end }) = *spans else { return u16::MAX };
@@ -122,10 +184,7 @@ fn value<T: Text>(criterion: Criterion, text: T, trim_len: u16, spans: &Option<S
             }
         }
         Criterion::Begin => saturate(first_end.saturating_sub(indent())),
-        Criterion::End => {
-            let most = u16::MAX as i64;
-            (most - most * (end as i64 - indent() as i64) / (trim_len as i64 + 1)).clamp(0, most) as u16
-        }
+        Criterion::End => end_value(end - indent(), trim_len),
         Criterion::Length | Criterion::Index => unreachable!("not about the match"),
     }
 }
@@ -197,8 +256,8 @@ impl Histogram {
     }
 }
 
-/// The keys of the best `limit` matches, sorted. `head` has those of the parts
-/// for which `done` is true. `scores` covers all parts.
+/// The keys of the best `limit` matches, sorted, or `None` if cancelled. `head`
+/// has those of the parts for which `done` is true. `scores` covers all parts.
 pub fn best(
     m: &Matches,
     head: &[Key],
@@ -206,7 +265,8 @@ pub fn best(
     scores: &Histogram,
     limit: usize,
     pool: &Pool,
-) -> Vec<Key> {
+    cancel: &Cancel,
+) -> Option<Vec<Key>> {
     let cutoff = scores.cutoff(limit);
     let todo: Vec<usize> =
         (0..m.parts.len()).filter(|&c| m.parts[c].count > 0 && m.parts[c].best >= cutoff && !done(c)).collect();
@@ -214,39 +274,47 @@ pub fn best(
         (0..pool.threads()).map(|_| Mutex::new((Best::new(limit), ItemScratch::default()))).collect();
     let bound = if head.len() >= limit { head[limit - 1] } else { Key::MAX };
     let tac = m.query.config.opts.tac;
+    // Whether it takes more than a look at the item to rank it.
+    let aligns = m.query.criteria().any(|c| c != Criterion::Length);
     const GROUP: usize = 4;
     pool.run(todo.len().div_ceil(GROUP), |w, g| {
         let (best, scratch) = &mut *workers[w].lock().unwrap();
         best.bound = best.bound.min(bound);
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
-            let (chunk, part) = (&m.chunks[c], &m.parts[c]);
-            let mut rank = 0;
-            for (i, &word) in part.bits.iter().enumerate() {
-                let scores = &part.scores[rank..rank + word.count_ones() as usize];
-                rank += scores.len();
-                if scores.iter().fold(false, |any, &s| any | (s >= cutoff)) {
-                    let mut scores = scores.iter();
-                    for_each_bit(&[word], |bit| {
-                        let &score = scores.next().unwrap();
-                        let item = i * 64 + bit;
-                        if score >= cutoff && score_key(score) < best.bound {
-                            let index = chunk.base() + item as u32;
-                            let tie = if tac { !index } else { index };
-                            let criteria = m.query.tiebreak(chunk, item, scratch) as Key;
-                            best.push(score_key(score) | criteria << 32 | tie as Key);
-                        }
-                    });
+            let chunk = &m.chunks[c];
+            let (mut aligned, mut stopped) = (0, false);
+            m.parts[c].for_each(|item, score| {
+                if score < cutoff || score_key(score) >= best.bound || stopped {
+                    return;
                 }
+                let index = chunk.base() + item as u32;
+                let tie = if tac { !index } else { index } as Key;
+                if aligns {
+                    let floor = m.query.tiebreak_floor(chunk, item) as Key;
+                    if score_key(score) | floor << 32 | tie >= best.bound {
+                        return;
+                    }
+                    aligned += 1;
+                    stopped = aligned % 64 == 0 && cancel.is_cancelled();
+                }
+                let criteria = m.query.tiebreak(chunk, item, scratch) as Key;
+                best.push(score_key(score) | criteria << 32 | tie);
+            });
+            if cancel.is_cancelled() {
+                return;
             }
         }
     });
+    if cancel.is_cancelled() {
+        return None;
+    }
     let mut all = head.to_vec();
     for w in workers {
         all.append(&mut w.into_inner().unwrap().0.keys);
     }
     all.sort_unstable();
     all.truncate(limit);
-    all
+    Some(all)
 }
 
 /// What is sorted within matches of the same score: the criteria above the
@@ -260,7 +328,7 @@ trait Record: Copy + Ord + Send + Sync + Default {
 /// For a single criterion.
 impl Record for u64 {
     fn new(criteria: u64, index: u32) -> u64 {
-        criteria | index as u64
+        criteria << 32 | index as u64
     }
     fn criteria(self) -> u64 {
         self >> 32
@@ -364,10 +432,9 @@ fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
         let mut next = counts[g].lock().unwrap();
         let mut scratch = ItemScratch::default();
         for c in groups[g].clone() {
-            let (chunk, part) = (&m.chunks[c], &m.parts[c]);
-            let mut scores = part.scores.iter();
-            for_each_bit(&part.bits, |i| {
-                let place = &mut next.0[*scores.next().unwrap() as usize];
+            let chunk = &m.chunks[c];
+            m.parts[c].for_each(|i, score| {
+                let place = &mut next.0[score as usize];
                 let criteria = if has_criteria { m.query.tiebreak(chunk, i, &mut scratch) } else { 0 };
                 *place -= tac as u32;
                 // SAFETY: the counts give every match a place of its own.

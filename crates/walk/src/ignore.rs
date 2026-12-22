@@ -138,6 +138,10 @@ impl RuleSet {
         RuleSet { base, rules, by_name: Table::new(&names), by_ext: Table::new(&exts), others, content }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
     /// Identifies the rules and what they are relative to.
     pub fn id(&self) -> u64 {
         mix(self.content, self.base as u64)

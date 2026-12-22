@@ -122,11 +122,10 @@ impl Seed {
             let mut len = nodes[at as usize].len as usize;
             while let Some(n) = name[len..].iter().position(|&b| b == b'/') {
                 let (base, parent) = (&name[len..len + n], &nodes[at as usize]);
-                len += n;
                 path.truncate(print.len());
                 path.extend_from_slice(&name[dir.len()..len]);
-                len += 1;
-                let skipped = parent.skipped || base == b".git" || !filter.keeps(&path, base);
+                len += n + 1;
+                let skipped = parent.skipped || !filter.keeps(&path, base);
                 let node = Node {
                     entry: i as u32,
                     len: len as u32,
@@ -176,6 +175,9 @@ impl Seed {
                 ..SeedDir::default()
             });
             items += node.files;
+        }
+        if u32::try_from(seed.paths.len()).is_err() {
+            return Seed::default();
         }
         let mut next: Vec<u32> = seed.dirs.iter().map(|d| d.first_item).collect();
         let mut sorted = vec![0u32; files.len()];
@@ -245,7 +247,8 @@ impl Publisher<'_> {
         let state = Mutex::new(State { waiting: (0..n).map(|_| None).collect(), done: Vec::with_capacity(n) });
         self.pool.run(n, |_, i| {
             let text = make(i);
-            let mut s = state.lock().unwrap();
+            let mut guard = state.lock().unwrap();
+            let s = &mut *guard;
             s.waiting[i] = Some(text);
             let before = s.done.len();
             while let Some(text) = s.waiting.get_mut(s.done.len()).and_then(Option::take) {
@@ -253,8 +256,9 @@ impl Publisher<'_> {
                 let chunk = chunk.map(|t| self.store.push(t.into_builder()));
                 s.done.push(chunk);
             }
-            if s.done.len() > before {
-                drop(s);
+            let grew = s.done.len() > before;
+            drop(guard);
+            if grew {
                 (self.progress)();
             }
         });

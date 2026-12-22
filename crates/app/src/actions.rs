@@ -52,7 +52,6 @@ macro_rules! kinds {
     (plain { $($p:ident = $pname:literal $(| $alias:literal)*,)* }
      arg { $($a:ident = $aname:literal,)* }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        #[allow(unreachable_patterns)]
         pub enum Kind {
             $($p,)*
             $($a,)*
@@ -83,6 +82,7 @@ macro_rules! kinds {
         impl Kind {
             /// The value of `$FZF_ACTION`, which fzf derives from its own
             /// identifiers rather than from the names used in `--bind`.
+            #[allow(unreachable_patterns)]
             pub fn name(self) -> String {
                 let of = |t: Target| TARGETS.iter().find(|x| x.0 == t).map(|x| x.1);
                 match self {

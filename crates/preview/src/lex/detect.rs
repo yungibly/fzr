@@ -150,6 +150,8 @@ fn settle(lang: &'static Lang, name: &[u8], head: &[u8], first: &[u8]) -> &'stat
             }
         }
         "Objective-C" if name.ends_with(b".m") && !any(&["#import", "#include", "@interface", "@implementation", "//", "/*", "@import"]) => "MATLAB",
+        // What compilers write for make: `foo.o: foo.c foo.h`.
+        "D" if !any(&[";", "{"]) && has(head, ": ") => "Makefile",
         "TypeScript" if first.trim_ascii_start().starts_with(b"<") => "XML",
         "C++" if name.ends_with(b".inc") => {
             if any(&["<?php"]) {

@@ -177,7 +177,7 @@ pub struct AsciiTerm {
     /// Two rare bytes and where in the needle they are.
     rare: [(usize, Byte); 2],
     /// Characters an item must contain, as in `Meta::sig`.
-    pub sig: u64,
+    sig: u64,
     starts_blank: bool,
     ends_blank: bool,
 }
@@ -419,14 +419,8 @@ impl AsciiTerm {
         hit: &mut impl FnMut(usize, i64),
     ) {
         let (raw, spans) = (scan.chunk.raw(), scan.chunk.items());
-        let mut count = 0;
-        for (word, sigs) in candidates.iter_mut().zip(scan.chunk.meta().sig.chunks(64)) {
-            if *word != 0 {
-                let has_all = |mask, (i, s): (usize, &u64)| mask | ((self.sig & !s == 0) as u64) << i;
-                *word &= sigs.iter().enumerate().fold(0u64, has_all);
-                count += word.count_ones() as usize;
-            }
-        }
+        let sigs = &scan.chunk.meta().sig;
+        let count = keep(candidates, |w, word| word & containing(self.sig, sigs, w));
         if count == 0 {
             return;
         }
@@ -486,4 +480,47 @@ impl AsciiTerm {
         // SAFETY: `Baseline` needs nothing the target does not guarantee.
         unsafe { self.scan_with::<Baseline>(scan, candidates, hit) }
     }
+}
+
+/// Which of the 64 items of word `w` have all characters of `sig`.
+#[inline(always)]
+fn containing(sig: u64, sigs: &[u64], w: usize) -> u64 {
+    let sigs = &sigs[w * 64..sigs.len().min(w * 64 + 64)];
+    let mut mask = 0;
+    for (i, s) in sigs.iter().enumerate() {
+        mask |= ((sig & !s == 0) as u64) << i;
+    }
+    mask
+}
+
+/// Replaces each word that is not zero, and counts the bits that stay.
+#[inline(always)]
+fn keep(bits: &mut [u64], f: impl Fn(usize, u64) -> u64) -> usize {
+    let mut count = 0;
+    for (w, word) in bits.iter_mut().enumerate() {
+        if *word != 0 {
+            *word = f(w, *word);
+            count += word.count_ones() as usize;
+        }
+    }
+    count
+}
+
+/// Clears the bits of items that lack one of the characters in `sig`, unless
+/// they are not ASCII.
+pub fn keep_containing(sig: u64, sigs: &[u64], non_ascii: &[u64], bits: &mut [u64]) {
+    #[inline(always)]
+    fn any(sig: u64, sigs: &[u64], non_ascii: &[u64], bits: &mut [u64]) {
+        keep(bits, |w, word| word & (containing(sig, sigs, w) | non_ascii[w]));
+    }
+    #[cfg(target_arch = "x86_64")]
+    if arch::has_avx2() {
+        #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+        fn avx2(sig: u64, sigs: &[u64], non_ascii: &[u64], bits: &mut [u64]) {
+            any(sig, sigs, non_ascii, bits)
+        }
+        // SAFETY: the features have been detected.
+        return unsafe { avx2(sig, sigs, non_ascii, bits) };
+    }
+    any(sig, sigs, non_ascii, bits)
 }

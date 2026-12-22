@@ -255,22 +255,18 @@ mod tests {
     #[test]
     fn both_paths_agree() {
         // The accent forces the careful path; without it the simple one runs.
-        let spans = |shift| {
-            vec![
-                Span { start: 0, end: 4 + shift, style: style(1) },
-                Span { start: 4 + shift, end: 6 + shift, style: style(2) },
-            ]
-        };
+        let spans = [
+            Span { start: 0, end: 5, style: style(1) },
+            Span { start: 5, end: 6, style: style(2) },
+            Span { start: 8, end: 10, style: style(3) },
+        ];
         let mut b = Builder::new(8, &Theme::plain());
-        let simple = b.line(b"\t  if x {}", &spans(0), None);
-        let careful = b.line("\t  if x {}\u{e9}".as_bytes(), &spans(0), None);
-        assert_eq!(simple.text, careful.text.trim_end_matches('\u{e9}'));
-        let visible = |l: &Line| -> Vec<_> {
-            (8..l.text.len().min(18))
-                .map(|i| l.spans.iter().find(|s| (s.start..s.end).contains(&(i as u32))).map(|s| s.style))
-                .collect()
-        };
-        assert_eq!(visible(&simple)[2..], visible(&careful)[2..]);
+        let simple = b.line(b"\t  if x {}", &spans, None);
+        let careful = b.line("\t  if x {}\u{e9}".as_bytes(), &spans, None);
+        assert_eq!(simple.text, "          if x {}");
+        assert_eq!(careful.text, simple.text.clone() + "\u{e9}");
+        assert_eq!(simple.spans, careful.spans);
+        assert_eq!((simple.spans[2].start, simple.spans[2].end), (15, 17));
     }
 
     #[test]

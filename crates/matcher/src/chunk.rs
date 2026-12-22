@@ -1,8 +1,9 @@
 //! Runs a query over one chunk of items.
 use crate::algo::Kind;
+use crate::ascii::keep_containing;
 use crate::chars;
 use crate::kernel::Kernel;
-use crate::query::{Fast, FastTerm, ItemScratch, Query, select};
+use crate::query::{Fast, FastSet, FastTerm, ItemScratch, Query, select};
 use fzr_core::kernel::*;
 use fzr_core::{Cancel, Chunk, ChunkBuilder, Store};
 use std::sync::Arc;
@@ -45,19 +46,23 @@ impl Part {
         panic!("no such match")
     }
 
+    /// Calls `f` with each match and its score.
+    pub fn for_each(&self, mut f: impl FnMut(usize, u16)) {
+        let mut scores = self.scores.iter();
+        for_each_bit(&self.bits, |i| f(i, scores.next().copied().unwrap_or(0)));
+    }
+
     /// The same matches without items that have been killed since.
     pub fn without_dead(&self, chunk: &Chunk) -> Part {
         let dead = chunk.dead_count();
-        let mut scores = Vec::with_capacity(self.scores.len());
         let mut bits = self.bits.to_vec();
-        let mut n = 0;
-        for_each_bit(&self.bits, |i| {
+        let mut scores = Vec::with_capacity(self.scores.len());
+        self.for_each(|i, score| {
             if chunk.is_dead(i) {
                 bits[i / 64] &= !(1 << (i % 64));
-            } else if let Some(&s) = self.scores.get(n) {
-                scores.push(s);
+            } else if !self.scores.is_empty() {
+                scores.push(score);
             }
-            n += 1;
         });
         Part { dead, inexact: self.inexact, ..Part::new(&bits, scores) }
     }
@@ -70,7 +75,7 @@ impl Part {
         Part {
             bits: bits.into(),
             count,
-            best: scores.iter().copied().max().unwrap_or(0),
+            best: scores.iter().fold(0, |a, &b| a.max(b)),
             scores: scores.into(),
             inexact: false,
             dead: 0,
@@ -78,7 +83,7 @@ impl Part {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
     for (w, &word) in bits.iter().enumerate() {
         let mut word = word;
@@ -87,6 +92,10 @@ pub fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
             word &= word - 1;
         }
     }
+}
+
+fn count_ones(bits: &[u64]) -> usize {
+    bits.iter().map(|w| w.count_ones() as usize).sum()
 }
 
 /// What a chunk's items look like to the search. Built on first use.
@@ -120,6 +129,13 @@ impl View {
     pub fn bytes(&self) -> usize {
         self.fields.iter().map(|c| c.raw().len() + c.len() * 24).sum::<usize>() + size_of::<View>()
     }
+
+    /// Whether a kernel can deal with every item of the chunk.
+    fn is_simple(&self, chunk: &Chunk, needle: usize) -> bool {
+        self.fields.is_empty()
+            && fits_v2(self.longest, needle)
+            && chunk.meta().non_ascii.iter().all(|&w| w == 0)
+    }
 }
 
 /// Buffers of one worker thread.
@@ -131,28 +147,30 @@ pub struct Worker {
     /// Items that match all sets so far, and those that match the current one.
     candidates: Vec<u64>,
     matched: Vec<u64>,
-    /// Items the current set has yet to be decided for, and a mask over them.
-    rest: Vec<u64>,
+    /// Items for which no term of the current set has settled the outcome,
+    /// and those of them that the current term does not match.
+    undecided: Vec<u64>,
+    left: Vec<u64>,
+    /// Items to be handled by a kernel or scan.
     mask: Vec<u64>,
     /// Scores by item: of the current set, and the sum of earlier ones.
     set_score: Vec<i32>,
     total: Vec<i32>,
 }
 
-/// A set of terms whose scores for the chunk are known from an earlier query.
-pub type KnownSets<'a> = [Option<&'a Part>];
-
 /// Finds the matches of `query` among the items of `base`, or among all.
+/// `known` may hold results of queries that consist of one of the sets only.
 /// Returns `None` if cancelled.
 pub fn search(
     query: &Query,
     chunk: &Chunk,
     view: &View,
     base: Option<&Part>,
-    known: &KnownSets,
+    known: &[Option<&Part>],
     w: &mut Worker,
     cancel: &Cancel,
 ) -> Option<Part> {
+    // Read first, so that items killed from now on are noticed next time.
     let dead = chunk.dead_count();
     if base.is_some_and(|b| b.count == 0) {
         return Some(Part { dead, ..Part::default() });
@@ -163,21 +181,18 @@ pub fn search(
         Some(base) => w.candidates.extend_from_slice(&base.bits),
         None => {
             w.candidates.resize(words, !0);
-            if chunk.len() % 64 != 0 {
+            if !chunk.len().is_multiple_of(64) {
                 w.candidates[words - 1] = (1 << (chunk.len() % 64)) - 1;
             }
         }
     }
     if dead > 0 {
-        for (i, word) in w.candidates.iter_mut().enumerate() {
-            for bit in 0..64.min(chunk.len() - i * 64) {
-                *word &= !((chunk.is_dead(i * 64 + bit) as u64) << bit);
-            }
+        for i in 0..chunk.len() {
+            w.candidates[i / 64] &= !((chunk.is_dead(i) as u64) << (i % 64));
         }
     }
-    let ranked = query.is_ranked();
     let part = match &query.sets[..] {
-        [set] if let Some(kernel) = alone(set) && view.is_simple(chunk, set[0].term.text.len()) => {
+        [set] if let Some(kernel) = set.alone() && view.is_simple(chunk, set.terms[0].term.text.len()) => {
             // The common case: all of it can be left to the kernel.
             w.hits.clear();
             let all = base.is_none() && dead == 0;
@@ -185,6 +200,7 @@ pub fn search(
             w.matched.clear();
             w.matched.resize(words, 0);
             w.hits.iter().for_each(|h| w.matched[h.item as usize / 64] |= 1 << (h.item % 64));
+            let ranked = query.is_ranked();
             let scores = if ranked { w.hits.iter().map(|h| h.score).collect() } else { Vec::new() };
             Part::new(&w.matched, scores)
         }
@@ -196,79 +212,72 @@ pub fn search(
     Some(Part { dead, ..part })
 }
 
-/// The kernel of a query that is a single fuzzy term.
-fn alone(set: &[FastTerm]) -> Option<&Kernel> {
-    match set {
-        [FastTerm { term, fast: Fast::Kernel(k) }] if !term.inverse => Some(k),
-        _ => None,
-    }
-}
-
-impl View {
-    /// Whether a kernel can deal with every item of the chunk.
-    fn is_simple(&self, chunk: &Chunk, needle: usize) -> bool {
-        self.fields.is_empty()
-            && fits_v2(self.longest, needle)
-            && chunk.meta().non_ascii.iter().all(|&w| w == 0)
-    }
-}
-
 /// Whether fzf uses the dynamic programming algorithm. Longer items go to the
-/// scalar code, whose scores for them can be negative and depend on the
-/// direction of the search.
+/// scalar code: their scores can be negative, and depend on the direction of
+/// the search.
 fn fits_v2(text: usize, needle: usize) -> bool {
     text * needle <= V2_MAX_CELLS && needle <= V2_MAX_PATTERN
 }
 
+/// Tests one set after the other, each on the items that are left.
 fn search_sets(
     query: &Query,
     chunk: &Chunk,
     view: &View,
-    known: &KnownSets,
+    known: &[Option<&Part>],
     w: &mut Worker,
     cancel: &Cancel,
 ) -> Option<Part> {
-    let words = w.candidates.len();
     let ranked = query.is_ranked();
+    let meta = chunk.meta();
+    keep_containing(query.sig, &meta.sig, &meta.non_ascii, &mut w.candidates);
     w.total.clear();
     w.total.resize(chunk.len(), 0);
-    w.set_score.resize(chunk.len().max(w.set_score.len()), 0);
+    if w.set_score.len() < chunk.len() {
+        w.set_score.resize(chunk.len(), 0);
+    }
+
+    let known = |s: usize| known.get(s).copied().flatten();
     let mut order: Vec<usize> = (0..query.sets.len()).collect();
-    order.sort_by_key(|&s| (known.get(s).is_none_or(|k| k.is_none()), cost(&query.sets[s])));
-    for s in order {
+    let urgency = |s: usize| if known(s).is_some() { -1.0 } else { query.sets[s].urgency() };
+    order.sort_by(|&a, &b| urgency(a).total_cmp(&urgency(b)));
+    for (nth, s) in order.into_iter().enumerate() {
+        let before = count_ones(&w.candidates);
+        if before == 0 {
+            break;
+        }
         w.matched.clear();
-        if let Some(Some(known)) = known.get(s) {
-            if known.count == 0 {
-                return Some(Part::default());
-            }
+        if let Some(known) = known(s) {
             w.matched.extend(w.candidates.iter().zip(&known.bits).map(|(a, b)| a & b));
-            let mut before = 0;
+            w.matched.resize(w.candidates.len(), 0);
+            let mut rank = 0;
             for (i, (&all, &wanted)) in known.bits.iter().zip(&w.matched).enumerate() {
                 for_each_bit(&[wanted], |bit| {
-                    let rank = before + (all & ((1 << bit) - 1)).count_ones() as usize;
+                    let rank = rank + (all & ((1 << bit) - 1)).count_ones() as usize;
                     w.total[i * 64 + bit] += known.scores[rank] as i32;
                 });
-                before += all.count_ones() as usize;
+                rank += all.count_ones() as usize;
             }
             std::mem::swap(&mut w.candidates, &mut w.matched);
             continue;
         }
-        w.matched.resize(words, 0);
+        w.matched.resize(w.candidates.len(), 0);
         search_set(query, &query.sets[s], chunk, view, ranked, w, cancel)?;
         std::mem::swap(&mut w.candidates, &mut w.matched);
-        if w.candidates.iter().all(|&w| w == 0) {
-            return Some(Part::default());
-        }
-        if query.sets.len() == 1 {
-            std::mem::swap(&mut w.total, &mut w.set_score);
-        } else if ranked {
-            let (total, scores) = (&mut w.total, &w.set_score);
-            for_each_bit(&w.candidates, |i| total[i] = total[i].saturating_add(scores[i]));
+        query.sets[s].note(before, count_ones(&w.candidates));
+        if ranked {
+            if nth == 0 && query.sets.len() == 1 {
+                std::mem::swap(&mut w.total, &mut w.set_score);
+            } else {
+                let (total, scores) = (&mut w.total, &w.set_score);
+                for_each_bit(&w.candidates, |i| total[i] = total[i].saturating_add(scores[i]));
+            }
         }
     }
     let mut scores = Vec::new();
     let mut inexact = false;
     if ranked {
+        scores.reserve_exact(count_ones(&w.candidates));
         for_each_bit(&w.candidates, |i| {
             let score = w.total[i].clamp(0, u16::MAX as i32);
             inexact |= score != w.total[i];
@@ -278,63 +287,52 @@ fn search_sets(
     Some(Part { inexact, ..Part::new(&w.candidates, scores) })
 }
 
-/// Sets that are cheap to test and likely to leave little go first.
-fn cost(set: &[FastTerm]) -> (usize, std::cmp::Reverse<usize>) {
-    let fuzzy = set.iter().any(|t| t.term.kind == Kind::Fuzzy);
-    let class = match (set, fuzzy) {
-        ([t], _) if t.term.inverse => 3,
-        ([_], false) => 0,
-        ([_], true) => 1,
-        _ => 2,
-    };
-    (class, std::cmp::Reverse(set.iter().map(|t| t.term.text.len()).min().unwrap_or(0)))
-}
-
-/// Leaves the candidates that match in `w.matched` and their scores in
-/// `w.set_score`.
+/// Leaves the candidates that match in `w.matched`, which must be all zeros,
+/// and their scores in `w.set_score`.
 fn search_set(
     query: &Query,
-    set: &[FastTerm],
+    set: &FastSet,
     chunk: &Chunk,
     view: &View,
     ranked: bool,
     w: &mut Worker,
     cancel: &Cancel,
 ) -> Option<()> {
-    let single = [chunk];
+    let whole = [chunk];
     let fields: Vec<&Chunk> = view.fields.iter().map(|c| &**c).collect();
-    let texts = if fields.is_empty() { &single[..] } else { &fields };
-    let mut undecided = std::mem::take(&mut w.rest);
-    undecided.clear();
-    undecided.extend_from_slice(&w.candidates);
-    for t in set {
+    let texts = if fields.is_empty() { &whole[..] } else { &fields };
+    let mut undecided = std::mem::take(&mut w.undecided);
+    let mut left = std::mem::take(&mut w.left);
+    undecided.clone_from(&w.candidates);
+    let mut complete = Some(());
+    for t in &set.terms {
         // Terms are tried in turn until one matches. An inverse term that does
         // not match selects the item, but a later term may still score it.
-        let mut left = undecided.clone();
+        left.clone_from(&undecided);
         for needle in 0..1 + t.term.alt.is_some() as usize {
             for text in texts {
                 let scored = ranked && !t.term.inverse;
-                search_term(query, t, needle, text, view, &mut left, scored, w, cancel)?;
+                complete = complete
+                    .and_then(|_| search_term(query, t, needle, text, view, &mut left, scored, w, cancel));
             }
         }
         for i in 0..undecided.len() {
-            let found = undecided[i] & !left[i];
             if t.term.inverse {
                 let selected = left[i] & !w.matched[i];
                 w.matched[i] |= left[i];
                 for_each_bit(&[selected], |bit| w.set_score[i * 64 + bit] = 0);
             } else {
-                w.matched[i] |= found;
+                w.matched[i] |= undecided[i] & !left[i];
                 undecided[i] = left[i];
             }
         }
     }
-    w.rest = undecided;
-    Some(())
+    (w.undecided, w.left) = (undecided, left);
+    complete
 }
 
 /// Searches the items in `left` for one needle of a term, clears the bits of
-/// those that match and notes their scores.
+/// those that match and, if `scored`, notes their scores.
 #[allow(clippy::too_many_arguments)]
 fn search_term(
     query: &Query,
@@ -352,8 +350,7 @@ fn search_term(
     }
     let algo = &query.config.algo;
     let non_ascii = &text.meta().non_ascii[..];
-    let mut mask = std::mem::take(&mut w.mask);
-    let set_score = &mut w.set_score;
+    let set_score = &mut w.set_score[..text.len()];
     let mut hit = |i: usize, score: i64, left: &mut [u64]| {
         left[i / 64] &= !(1 << (i % 64));
         if scored {
@@ -361,38 +358,31 @@ fn search_term(
         }
     };
     let needle = t.term.needles().nth(needle)?;
+    let fits = |item: usize| fits_v2(text.items()[item].len as usize, needle.text.len());
 
     // Items the fast paths do not decide are left for the loop at the end.
     let mut ascii_left = false;
+    let mask = &mut w.mask;
+    mask.clear();
+    mask.extend(left.iter().zip(non_ascii).map(|(l, n)| l & !n));
     match &t.fast {
         Fast::Never => {}
         Fast::Kernel(kernel) => {
-            mask.clear();
-            mask.extend(left.iter().zip(non_ascii).map(|(l, n)| l & !n));
             if !fits_v2(view.longest, needle.text.len()) {
-                for (i, item) in text.items().iter().enumerate() {
-                    if !fits_v2(item.len as usize, needle.text.len()) {
-                        ascii_left = true;
-                        mask[i / 64] &= !(1 << (i % 64));
-                    }
-                }
+                ascii_left = true;
+                (0..text.len())
+                    .filter(|&i| !fits(i))
+                    .for_each(|i| mask[i / 64] &= !(1 << (i % 64)));
             }
             w.hits.clear();
-            kernel.run(text, Some(&mask), &mut w.kernel, &mut w.hits);
+            kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
             w.hits.iter().for_each(|h| hit(h.item as usize, h.score as i64, left));
         }
         Fast::Scan(scan) => {
-            mask.clear();
-            mask.extend(left.iter().zip(non_ascii).map(|(l, n)| l & !n));
-            scan.scan(algo, text, &mut mask, scored, &mut |i, score| hit(i, score, left));
+            scan.scan(algo, text, mask, scored, &mut |i, score| hit(i, score, left));
         }
-        Fast::Single(_) => ascii_left = true,
+        Fast::Single => ascii_left = true,
     }
-    let sig = match t.fast {
-        Fast::Single(sig) => sig,
-        _ => 0,
-    };
-    let sigs = &text.meta().sig;
     for i in 0..left.len() {
         let ascii = if ascii_left { left[i] & !non_ascii[i] } else { 0 };
         let wide = left[i] & non_ascii[i];
@@ -400,23 +390,30 @@ fn search_term(
             return None;
         }
         for_each_bit(&[ascii], |bit| {
-            let at = i * 64 + bit;
-            let item = text.text(at);
-            let done = matches!(t.fast, Fast::Kernel(_)) && fits_v2(item.len(), needle.text.len());
-            if !done
-                && sig & !sigs[at] == 0
-                && let Some(m) = algo.find(item, &needle, None, &mut w.item.algo)
-            {
-                hit(at, m.score, left);
+            let item = i * 64 + bit;
+            let done = matches!(t.fast, Fast::Kernel(_)) && fits(item);
+            if !done && let Some(m) = algo.find(text.text(item), &needle, None, &mut w.item.algo) {
+                hit(item, m.score, left);
             }
         });
         for_each_bit(&[wide], |bit| {
-            chars::decode(text.text(i * 64 + bit), &mut w.item.runes);
+            let item = i * 64 + bit;
+            chars::decode(text.text(item), &mut w.item.runes);
             if let Some(m) = algo.find(&w.item.runes[..], &needle, None, &mut w.item.algo) {
-                hit(i * 64 + bit, m.score, left);
+                hit(item, m.score, left);
             }
         });
     }
-    w.mask = mask;
     Some(())
+}
+
+/// Rough time to test an item for a term, relative to other kinds of terms.
+pub fn cost(kind: Kind, fast: &Fast) -> f32 {
+    match (kind, fast) {
+        (Kind::Prefix | Kind::Suffix | Kind::Equal, _) => 1.0,
+        (_, Fast::Scan(_)) => 2.0,
+        (_, Fast::Kernel(_)) => 6.0,
+        (_, Fast::Never) => 1.0,
+        (_, Fast::Single) => 40.0,
+    }
 }

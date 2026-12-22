@@ -7,6 +7,8 @@ mod app;
 mod emulator;
 #[path = "support/session.rs"]
 mod session;
+#[path = "support/tmux.rs"]
+mod tmux;
 
 use session::Session;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -35,7 +37,7 @@ const TESTS: &[(&str, fn())] = &[
     ("standard_streams_stay_free", standard_streams_stay_free),
     ("frames_are_small", frames_are_small),
     ("hangup", hangup),
-    ("tmux", tmux),
+    ("tmux_shows_the_same", tmux_shows_the_same),
 ];
 
 fn main() {
@@ -442,7 +444,7 @@ fn frames_are_small() {
     let typed = bytes(&mut s, "a", |s| s.term.row(0) == "> a");
     assert!(typed <= 50, "{typed}");
     let moved = bytes(&mut s, "\x1b[B", |s| s.term.cell(0, 3).style.bg != fzr_core::Color::Default);
-    assert!(moved <= 120, "{moved}");
+    assert!(moved <= 80 + 80, "{moved}"); // one bar across 80 columns
     // Only the cursor moves.
     let cursor = bytes(&mut s, "\x1b[D", |s| s.term.x == 2);
     assert!(cursor <= 5, "{cursor}");
@@ -458,6 +460,53 @@ fn hangup() {
     s.until_line("all ended");
 }
 
-fn tmux() {
-    session::tmux();
+/// Runs the application in tmux as well, and compares every cell.
+fn tmux_shows_the_same() {
+    if !tmux::available() {
+        return println!("tmux is not installed");
+    }
+    let keys: &[(&str, &str)] = &[
+        ("a", "a"),
+        ("한글", "한글"),
+        ("e\u{301}", "e\u{301}"),
+        ("Down", "\x1b[B"),
+        ("Down", "\x1b[B"),
+        ("Up", "\x1b[A"),
+        ("C-Up", "\x1b[1;5A"),
+        ("BSpace", "\x7f"),
+        ("F3", "\x1bOR"), // zoom
+        ("Down", "\x1b[B"),
+        ("F3", "\x1bOR"),
+        ("F7", "\x1b[18~"), // fewer items
+        ("F6", "\x1b[17~"),
+        ("Left", "\x1b[D"),
+        ("Enter", "\r"),
+    ];
+    for app in ["full", "6", "~100%,items=12"] {
+        for before in [BEFORE, &format!("{BEFORE}{}", "more\r\n".repeat(18)), "one\r\n$ cd "] {
+            let mut s = Session::start(80, 24, before, app);
+            s.until_drawn();
+            let real = tmux::Tmux::start(80, 24, before, app);
+            real.compare(&s, &format!("{app}, the first frame"));
+            for (name, bytes) in keys {
+                s.type_keys(bytes);
+                real.type_key(name);
+                // Whatever the key does is done when its last report is in.
+                s.until_line(if *name == "Enter" { "all ended" } else { "drawn" });
+                s.pump_for(Duration::from_millis(20));
+                s.until("the end of the frame", |s| s.idle());
+                real.compare(&s, &format!("{app}, after {name}"));
+            }
+        }
+    }
+    // tmux moves lines to fit a new width, so compare what is redrawn.
+    let mut s = start("full");
+    s.until_drawn();
+    let real = tmux::Tmux::start(80, 24, BEFORE, "full");
+    for (w, h) in [(50, 12), (100, 30)] {
+        s.resize(w, h);
+        real.resize(w, h);
+        s.until("the new size", |s| s.idle() && s.term.row(1) == format!("{w}x{h}"));
+        real.compare(&s, &format!("{w}x{h}"));
+    }
 }

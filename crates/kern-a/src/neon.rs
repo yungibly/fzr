@@ -5,126 +5,210 @@ use core::arch::aarch64::*;
 #[derive(Clone, Copy)]
 pub struct Neon;
 
+type V = uint8x16_t;
+
+#[inline(always)]
+unsafe fn halves(v: V) -> [uint16x8_t; 2] {
+    // SAFETY: NEON is part of the aarch64 baseline.
+    unsafe { [vmovl_u8(vget_low_u8(v)), vmovl_high_u8(v)] }
+}
+#[inline(always)]
+unsafe fn wide(v: [V; 2]) -> [uint16x8_t; 2] {
+    // SAFETY: as above.
+    unsafe { [vreinterpretq_u16_u8(v[0]), vreinterpretq_u16_u8(v[1])] }
+}
+#[inline(always)]
+unsafe fn bytes(v: [uint16x8_t; 2]) -> [V; 2] {
+    // SAFETY: as above.
+    unsafe { [vreinterpretq_u8_u16(v[0]), vreinterpretq_u8_u16(v[1])] }
+}
+
 // SAFETY (all blocks): NEON is part of the aarch64 baseline, and pointers are
 // valid as each method's documentation demands.
 impl Simd for Neon {
     const LANES: usize = 16;
-    type V = uint8x16_t;
-    type M = uint8x16_t;
+    type V = V;
+    type M = V;
+    /// The bonus, 0 for none.
+    type Run = V;
+    const INDEX_BIAS: u8 = 0;
+    const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8) = (run_from, run_restart);
 
     #[inline(always)]
-    unsafe fn splat(b: u8) -> uint8x16_t {
+    unsafe fn splat(b: u8) -> V {
         unsafe { vdupq_n_u8(b) }
     }
     #[inline(always)]
-    unsafe fn load(p: *const u8) -> uint8x16_t {
+    unsafe fn load(p: *const u8) -> V {
         unsafe { vld1q_u8(p) }
     }
     #[inline(always)]
-    unsafe fn store(p: *mut u8, v: uint8x16_t) {
+    unsafe fn store(p: *mut u8, v: V) {
         unsafe { vst1q_u8(p, v) }
     }
     #[inline(always)]
-    unsafe fn table(t: &[u8; 16]) -> uint8x16_t {
+    unsafe fn table(t: &[u8; 16]) -> V {
         unsafe { vld1q_u8(t.as_ptr()) }
     }
     #[inline(always)]
-    unsafe fn lut(t: uint8x16_t, i: uint8x16_t) -> uint8x16_t {
+    unsafe fn lut(t: V, i: V) -> V {
         unsafe { vqtbl1q_u8(t, i) }
     }
     #[inline(always)]
-    unsafe fn lut_low(t: uint8x16_t, i: uint8x16_t) -> uint8x16_t {
+    unsafe fn lut_low(t: V, i: V) -> V {
         unsafe { vqtbl1q_u8(t, vandq_u8(i, vdupq_n_u8(15))) }
     }
     #[inline(always)]
-    unsafe fn high_nibble(v: uint8x16_t) -> uint8x16_t {
-        unsafe { vshrq_n_u8(v, 4) }
+    unsafe fn lut_high(t: V, i: V) -> V {
+        unsafe { vqtbl1q_u8(t, vshrq_n_u8(i, 3)) }
     }
     #[inline(always)]
-    unsafe fn add(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn lowercase(v: V) -> V {
+        unsafe {
+            let upper = vcltq_u8(vsubq_u8(v, vdupq_n_u8(b'A')), vdupq_n_u8(26));
+            vorrq_u8(v, vandq_u8(upper, vdupq_n_u8(32)))
+        }
+    }
+    #[inline(always)]
+    unsafe fn add(a: V, b: V) -> V {
         unsafe { vaddq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn adds(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        unsafe { vqaddq_u8(a, b) }
-    }
-    #[inline(always)]
-    unsafe fn sub(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn sub(a: V, b: V) -> V {
         unsafe { vsubq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn subs(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn subs(a: V, b: V) -> V {
         unsafe { vqsubq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn max(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn max(a: V, b: V) -> V {
         unsafe { vmaxq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn or(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn and(a: V, b: V) -> V {
+        unsafe { vandq_u8(a, b) }
+    }
+    #[inline(always)]
+    unsafe fn or(a: V, b: V) -> V {
         unsafe { vorrq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn xor(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        unsafe { veorq_u8(a, b) }
-    }
-    #[inline(always)]
-    unsafe fn no_lanes() -> uint8x16_t {
-        unsafe { vdupq_n_u8(0) }
-    }
-    #[inline(always)]
-    unsafe fn eq(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn eq(a: V, b: V) -> V {
         unsafe { vceqq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn eq_and(m: uint8x16_t, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        unsafe { vandq_u8(m, vceqq_u8(a, b)) }
+    unsafe fn eq_and_gt(a: V, b: V, c: V, d: V) -> V {
+        unsafe { vandq_u8(vceqq_u8(a, b), vcgtq_u8(c, d)) }
     }
     #[inline(always)]
-    unsafe fn gt_and(m: uint8x16_t, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        unsafe { vandq_u8(m, vcgtq_u8(a, b)) }
+    unsafe fn gt(a: V, b: V) -> V {
+        unsafe { vcgtq_u8(a, b) }
     }
     #[inline(always)]
-    unsafe fn ge_and(m: uint8x16_t, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        unsafe { vandq_u8(m, vcgeq_u8(a, b)) }
-    }
-    #[inline(always)]
-    unsafe fn mask_or(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-        unsafe { vorrq_u8(a, b) }
-    }
-    #[inline(always)]
-    unsafe fn select(m: uint8x16_t, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    unsafe fn select(m: V, a: V, b: V) -> V {
         unsafe { vbslq_u8(m, a, b) }
     }
     #[inline(always)]
-    unsafe fn keep(m: uint8x16_t, a: uint8x16_t) -> uint8x16_t {
+    unsafe fn keep(m: V, a: V) -> V {
         unsafe { vandq_u8(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: uint8x16_t, a: uint8x16_t) -> uint8x16_t {
+    unsafe fn inc(m: V, a: V) -> V {
         unsafe { vsubq_u8(a, m) }
     }
     #[inline(always)]
-    unsafe fn bits(m: uint8x16_t) -> u64 {
+    unsafe fn bits(m: V) -> u64 {
         const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
         unsafe {
             let w = vandq_u8(m, vld1q_u8(WEIGHTS.as_ptr()));
             let w = vpaddq_u8(w, w);
             let w = vpaddq_u8(w, w);
             let w = vpaddq_u8(w, w);
-            u64::from(vgetq_lane_u16(vreinterpretq_u16_u8(w), 0))
+            u64::from(vgetq_lane_u16::<0>(vreinterpretq_u16_u8(w)))
         }
     }
     #[inline(always)]
-    unsafe fn largest(v: uint8x16_t) -> u8 {
+    unsafe fn largest(v: V) -> u8 {
         unsafe { vmaxvq_u8(v) }
     }
     #[inline(always)]
-    unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [uint8x16_t; BLOCK]) {
+    unsafe fn settle(eq: V, s: V, gap: V) -> (V, V, V) {
+        unsafe {
+            let won = vandq_u8(eq, vcgeq_u8(s, gap));
+            let h = vbslq_u8(won, s, gap);
+            (h, won, vqsubq_u8(h, vbslq_u8(won, vdupq_n_u8(3), vdupq_n_u8(1))))
+        }
+    }
+    #[inline(always)]
+    unsafe fn settle_wide(eq: V, s: [V; 2], gap: [V; 2]) -> ([V; 2], V, [V; 2]) {
+        unsafe {
+            let (s, gap) = (wide(s), wide(gap));
+            let ge = vcombine_u8(
+                vmovn_u16(vcgeq_u16(s[0], gap[0])),
+                vmovn_u16(vcgeq_u16(s[1], gap[1])),
+            );
+            let won = vandq_u8(eq, ge);
+            let pick = wide([vzip1q_u8(won, won), vzip2q_u8(won, won)]);
+            let one = |pick, s, gap| {
+                let h = vbslq_u16(pick, s, gap);
+                (h, vqsubq_u16(h, vbslq_u16(pick, vdupq_n_u16(3), vdupq_n_u16(1))))
+            };
+            let a = one(pick[0], s[0], gap[0]);
+            let b = one(pick[1], s[1], gap[1]);
+            (bytes([a.0, b.0]), won, bytes([a.1, b.1]))
+        }
+    }
+    #[inline(always)]
+    unsafe fn add_wide(h: [V; 2], b: V) -> [V; 2] {
+        unsafe {
+            let (h, b) = (wide(h), halves(b));
+            bytes([vaddq_u16(h[0], b[0]), vaddq_u16(h[1], b[1])])
+        }
+    }
+    #[inline(always)]
+    unsafe fn max_wide(a: [V; 2], b: [V; 2]) -> [V; 2] {
+        unsafe {
+            let (a, b) = (wide(a), wide(b));
+            bytes([vmaxq_u16(a[0], b[0]), vmaxq_u16(a[1], b[1])])
+        }
+    }
+    #[inline(always)]
+    unsafe fn read_wide(h: [V; 2], out: &mut [u16; MAX_LANES]) {
+        unsafe {
+            let h = wide(h);
+            vst1q_u16(out.as_mut_ptr(), h[0]);
+            vst1q_u16(out.as_mut_ptr().add(8), h[1]);
+        }
+    }
+    #[inline(always)]
+    unsafe fn run_start(m: V, b: Bonus<V>) -> V {
+        unsafe { vandq_u8(m, b.x) }
+    }
+    #[inline(always)]
+    unsafe fn run_bonus(run: V, b: Bonus<V>) -> V {
+        unsafe { vmaxq_u8(run, b.own) }
+    }
+    // A run is 20 to 26 and so is `b.x`: subtracting an existing run from
+    // `b.x` leaves next to nothing, which `max` then ignores.
+    #[inline(always)]
+    unsafe fn run_extend(run: V, won: V, b: Bonus<V>) -> V {
+        unsafe { vandq_u8(won, vmaxq_u8(vmaxq_u8(run, b.y), vqsubq_u8(b.x, run))) }
+    }
+    #[inline(always)]
+    unsafe fn run_load(p: *const u8, _: *const u64) -> V {
+        unsafe { vld1q_u8(p) }
+    }
+    #[inline(always)]
+    unsafe fn run_store(p: *mut u8, _: *mut u64, r: V) {
+        unsafe { vst1q_u8(p, r) }
+    }
+    #[inline(always)]
+    unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [V; BLOCK]) {
         unsafe {
             let mut a = [vdupq_n_u8(0); 16];
             for i in 0..16 {
-                a[i] = vld1q_u8(rows[i].add(at));
+                a[i] = vld1q_u8(rows[i].wrapping_add(at));
             }
             for _ in 0..4 {
                 let mut b = [vdupq_n_u8(0); 16];

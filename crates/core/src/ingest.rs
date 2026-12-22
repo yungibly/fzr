@@ -1,12 +1,12 @@
 //! Reading lines from a file descriptor into a [`Store`].
 //!
 //! The input is cut into numbered blocks wherever they happen to end. Workers
-//! load blocks at the same time, but they pass through two gates in order:
-//!
-//! 1. [`Tails`]: a worker leaves the unfinished line at the end of its block
-//!    for the next one, and gets the one left before it. It copies that to
-//!    just before its own text, so blocks themselves are not copied.
-//! 2. [`Output`]: finished chunks enter the store in block order.
+//! load and split blocks at the same time. A line that ends in one block but
+//! started in an earlier one belongs to the later: with files, a worker reads
+//! a little of what comes before its block; otherwise the earlier worker leaves
+//! the start of the line in [`Tails`]. It goes to free space before the block,
+//! so blocks themselves are not copied. [`Output`] appends the finished chunks
+//! in block order.
 //!
 //! Regular files are read with `pread` by all workers. For anything else one
 //! thread waits for input; on Linux it moves full pipe buffers to a private
@@ -20,10 +20,9 @@ use crate::store::Store;
 use crate::style::{Color, Span, Style};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -103,10 +102,8 @@ fn read_sized(
         pipes: Mutex::default(),
     };
     let blocks = job.read_file(pool);
-    if !job.tails.closed() {
-        job.read_stream(pool, blocks);
-    }
-    job.finish()
+    job.read_stream(pool, blocks);
+    job.output.result()
 }
 
 struct Job<'a> {
@@ -137,6 +134,9 @@ impl Worker {
 struct Block {
     part: Part,
     len: usize,
+    /// Bytes at the end of the headroom that are the start of the first line,
+    /// if it is already there.
+    head: Option<usize>,
 }
 
 /// A block on its way to a worker.
@@ -144,6 +144,15 @@ enum Input {
     Memory(Block),
     #[cfg(target_os = "linux")]
     Pipe(Pipe, usize),
+}
+impl Input {
+    fn len(&self) -> usize {
+        match self {
+            Input::Memory(b) => b.len,
+            #[cfg(target_os = "linux")]
+            Input::Pipe(_, len) => *len,
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -161,31 +170,40 @@ impl Job<'_> {
         // Zero for files in /proc, whatever they hold.
         let size = (stat.st_size as u64).saturating_sub(start);
         let blocks = size.div_ceil(self.sizes.block as u64);
-        let _guard = CloseOnPanic(&self.tails);
         pool.run(blocks as usize, |w, b| {
+            let _guard = CloseOnPanic(&self.tails);
             if self.cancel.is_cancelled() {
-                return self.tails.close(None);
+                return self.tails.close();
             }
-            let at = b as u64 * self.sizes.block as u64;
-            let len = (size - at).min(self.sizes.block as u64) as usize;
+            let Sizes { block, headroom } = self.sizes;
+            let at = b as u64 * block as u64;
+            let len = (size - at).min(block as u64) as usize;
+            let before = at.min(headroom as u64) as usize;
             let w = &mut *lock(&self.workers[w]);
-            let mut part = w.arena.part(self.sizes.headroom + len + PAD);
-            let text = &mut part.get::<u8>()[self.sizes.headroom..][..len];
+            let mut part = w.arena.part(headroom + len + PAD);
+            let text = &mut part.get::<u8>()[headroom - before..][..before + len];
+            let from = start + at - before as u64;
             let mut got = 0;
             let mut end = End::No;
-            while got < len {
-                match rustix::io::pread(self.fd, &mut text[got..], start + at + got as u64) {
+            while got < text.len() {
+                match rustix::io::pread(self.fd, &mut text[got..], from + got as u64) {
                     // Somebody has cut the file short.
                     Ok(0) => end = End::Eof,
                     Ok(n) => got += n,
                     Err(Errno::INTR) => {}
-                    Err(e) => end = End::Failed(e),
+                    Err(e) => end = End::Failed(e.into()),
                 }
                 if !matches!(end, End::No) {
                     break;
                 }
             }
-            self.process(w, b as u64, Block { part, len: got }, end);
+            let head = match memchr::memrchr(self.opts.delimiter, &text[..before]) {
+                _ if got < before => None,
+                Some(i) => Some(before - i - 1),
+                None => (before as u64 == at).then_some(before),
+            };
+            let len = got.saturating_sub(before);
+            self.process(w, b as u64, Block { part, len, head }, end);
         });
         // Leave the offset where reading would have: other processes may
         // share it, and `read_stream` looks for more from there.
@@ -195,62 +213,48 @@ impl Job<'_> {
 
     /// Reads until the end of the input, starting with block number `next`.
     fn read_stream(&self, pool: &Pool, mut next: u64) {
-        let _guard = CloseOnPanic(&self.tails);
         let mut reader = Reader::new(self);
         pool.scope(|s| {
+            let _guard = CloseOnPanic(&self.tails);
             loop {
+                if self.cancel.is_cancelled() || self.output.closed() {
+                    return self.tails.close();
+                }
                 let (input, end) = reader.next(self);
-                let done = !matches!(end, End::No);
-                if let Some(input) = input {
-                    let block = next;
-                    next += 1;
-                    let len = match &input {
-                        Input::Memory(b) => b.len,
-                        #[cfg(target_os = "linux")]
-                        Input::Pipe(_, n) => *n,
-                    };
-                    if pool.threads() > 1 && len >= self.sizes.block / 2 {
-                        s.spawn(move |w| self.load(w, block, input));
-                        // Do not let input pile up if the others are slow.
-                        while s.waiting() > pool.threads() && s.help() {}
-                    } else {
-                        // Earlier blocks must have been started by now, for
-                        // `Tails` waits for them.
-                        while s.help() {}
-                        self.load(0, block, input);
-                    }
+                let last = !matches!(end, End::No);
+                let block = next;
+                next += 1;
+                if pool.threads() > 1 && !last && input.len() >= self.sizes.block / 2 {
+                    s.spawn(move |w| self.load(w, block, input, end));
+                    // Do not let input pile up if the others are slow.
+                    while s.waiting() > pool.threads() && s.help() {}
+                } else {
+                    // `Tails` relies on earlier blocks having been started.
+                    while s.help() {}
+                    self.load(0, block, input, end);
                 }
-                match end {
-                    End::Failed(e) => {
-                        while s.help() {}
-                        self.tails.wait_for(next);
-                        self.tails.close(Some(e.into()));
-                    }
-                    End::Cancelled => self.tails.close(None),
-                    End::No | End::Eof => {}
-                }
-                if done {
+                if last {
                     break;
                 }
             }
         });
     }
 
-    fn load(&self, w: usize, block: u64, input: Input) {
+    fn load(&self, w: usize, block: u64, input: Input, end: End) {
         let _guard = CloseOnPanic(&self.tails);
         let w = &mut *lock(&self.workers[w]);
         match input {
-            Input::Memory(b) => self.process(w, block, b, End::No),
+            Input::Memory(b) => self.process(w, block, b, end),
             #[cfg(target_os = "linux")]
             Input::Pipe(pipe, len) => {
                 let mut part = w.arena.part(self.sizes.headroom + len + PAD);
                 let text = &mut part.get::<u8>()[self.sizes.headroom..][..len];
-                let (got, end) = match pipe.empty_into(text) {
-                    Ok(()) => (len, End::No),
-                    Err(e) => (0, End::Failed(e)),
+                let (len, end) = match pipe.empty_into(text) {
+                    Ok(()) => (len, end),
+                    Err(e) => (0, End::Failed(e.into())),
                 };
                 lock(&self.pipes).push(pipe);
-                self.process(w, block, Block { part, len: got }, end);
+                self.process(w, block, Block { part, len, head: None }, end);
             }
         }
     }
@@ -258,45 +262,52 @@ impl Job<'_> {
     /// Turns a block into a chunk. `end` tells if no block after it counts.
     fn process(&self, w: &mut Worker, block: u64, b: Block, end: End) {
         let headroom = self.sizes.headroom;
-        let Block { mut part, len } = b;
+        let Block { mut part, len, mut head } = b;
         let text = part.get::<u8>();
         let data = &text[headroom..headroom + len];
-        let last = memchr::memrchr(self.opts.delimiter, data);
-        let Some(head) = self.tails.pass(block, data, last, end) else { return };
-        let Some(last) = last else { return self.output.add(block, None) };
-        let part = if head.len() <= headroom {
-            let start = headroom - head.len();
-            text[start..headroom].copy_from_slice(&head);
+        // Where the lines of this chunk end, without the last delimiter.
+        let last = match memchr::memrchr(self.opts.delimiter, data) {
+            _ if !matches!(end, End::No) => {
+                self.tails.leave(block, Vec::new());
+                Some(len)
+            }
+            Some(i) => {
+                self.tails.leave(block, data[i + 1..].to_vec());
+                Some(i)
+            }
+            None => None,
+        };
+        let mut start = Vec::new();
+        if head.is_none() || last.is_none() {
+            let Some(t) = self.tails.take(block) else { return };
+            (start, head) = (t, None);
+        }
+        // Offsets within a chunk have 32 bits.
+        if start.len() + len + PAD >= u32::MAX as usize {
+            self.tails.leave(block, Vec::new());
+            let e = io::Error::other("a line is longer than 4 GB");
+            return self.output.add(block, None, End::Failed(e));
+        }
+        let Some(last) = last else {
+            start.extend_from_slice(data);
+            self.tails.leave(block, start);
+            return self.output.add(block, None, end);
+        };
+        let part = if start.len() <= headroom {
+            let from = headroom - head.unwrap_or(start.len());
+            text[headroom - start.len()..headroom].copy_from_slice(&start);
             text[headroom + last..][..PAD].fill(0);
-            part.narrow(start..headroom + last + PAD)
+            part.narrow(from..headroom + last + PAD)
         } else {
-            let mut long = w.arena.part(head.len() + last + PAD);
+            let mut long = w.arena.part(start.len() + last + PAD);
             let to = long.get::<u8>();
-            to[..head.len()].copy_from_slice(&head);
-            to[head.len()..][..last].copy_from_slice(&text[headroom..][..last]);
-            to[head.len() + last..].fill(0);
+            to[..start.len()].copy_from_slice(&start);
+            to[start.len()..][..last].copy_from_slice(&text[headroom..][..last]);
+            to[start.len() + last..].fill(0);
             long
         };
-        let built = self.output.build(w, part);
-        self.output.add(block, Some(built));
-    }
-
-    /// Adds a last line without delimiter and reports errors.
-    fn finish(self) -> io::Result<()> {
-        let t = self.tails.0.into_inner().unwrap_or_else(|e| e.into_inner());
-        if !self.cancel.is_cancelled() && !t.tail.is_empty() {
-            let w = &mut *lock(&self.workers[0]);
-            let mut part = Arena::new(t.tail.len() + PAD).part(t.tail.len() + PAD);
-            part.get::<u8>()[..t.tail.len()].copy_from_slice(&t.tail);
-            let block = self.output.next_block();
-            let built = self.output.build(w, part);
-            self.output.add(block, Some(built));
-        }
-        match (t.error, self.output.full()) {
-            (Some(e), _) => Err(e),
-            (None, true) => Err(io::Error::other("more than 4294967295 lines")),
-            (None, false) => Ok(()),
-        }
+        let built = self.output.build(w, part, !matches!(end, End::No));
+        self.output.add(block, built, end);
     }
 }
 
@@ -304,90 +315,53 @@ impl Job<'_> {
 enum End {
     No,
     Eof,
-    Cancelled,
-    Failed(Errno),
+    Failed(io::Error),
 }
 
-/// Hands the start of an unfinished line from each block to the next.
+/// Unfinished lines at the ends of blocks, for the blocks after them.
 #[derive(Default)]
-struct Tails(Mutex<TailState>, Condvar, AtomicU64);
+struct Tails {
+    state: Mutex<TailState>,
+    changed: Condvar,
+}
 
 #[derive(Default)]
 struct TailState {
-    /// The block whose turn it is; mirrored in the atomic for spinning.
-    next: u64,
-    /// The unfinished line at the end of the block before `next`.
-    tail: Vec<u8>,
-    /// No further block counts.
+    left: HashMap<u64, Vec<u8>>,
+    waiting: usize,
+    /// Set when a worker gives up, so that others do not wait for it.
     closed: bool,
-    error: Option<io::Error>,
 }
 
 impl Tails {
-    /// Waits for the blocks before this one, which must all have been started,
-    /// takes the line they left unfinished and leaves what follows `last`, the
-    /// last delimiter in `data`. Without a delimiter all of `data` is added to
-    /// the unfinished line. `None` if the block does not count any more.
-    fn pass(&self, block: u64, data: &[u8], last: Option<usize>, end: End) -> Option<Vec<u8>> {
-        let new = last.map(|i| data[i + 1..].to_vec());
-        let mut g = self.turn(block);
-        if g.closed {
-            return None;
+    /// Leaves the start of a line for the block after this one.
+    fn leave(&self, block: u64, start: Vec<u8>) {
+        let mut g = lock(&self.state);
+        g.left.insert(block, start);
+        if g.waiting > 0 {
+            self.changed.notify_all();
         }
-        // Offsets within a chunk have 32 bits.
-        if g.tail.len() + data.len() + PAD >= u32::MAX as usize {
-            g.error = Some(io::Error::other("a line is longer than 4 GB"));
-            g.tail = Vec::new();
-            g.closed = true;
-            self.1.notify_all();
-            return None;
-        }
-        let head = match new {
-            Some(new) => std::mem::replace(&mut g.tail, new),
-            None => {
-                g.tail.extend_from_slice(data);
-                Vec::new()
+    }
+    /// What the block before this one left. Waits until it is loaded; its
+    /// worker must have started. `None` if that will not happen any more.
+    fn take(&self, block: u64) -> Option<Vec<u8>> {
+        let Some(before) = block.checked_sub(1) else { return Some(Vec::new()) };
+        let mut g = lock(&self.state);
+        loop {
+            if g.closed {
+                return None;
             }
-        };
-        g.next = block + 1;
-        self.2.store(g.next, Ordering::Release);
-        g.closed = !matches!(end, End::No);
-        if let End::Failed(e) = end {
-            g.error = Some(e.into());
-        }
-        drop(g);
-        self.1.notify_all();
-        Some(head)
-    }
-    fn turn(&self, block: u64) -> MutexGuard<'_, TailState> {
-        // The block before is being read right now, so this is short.
-        for _ in 0..2000 {
-            if self.2.load(Ordering::Acquire) >= block {
-                break;
+            if let Some(t) = g.left.remove(&before) {
+                return Some(t);
             }
-            std::hint::spin_loop();
+            g.waiting += 1;
+            g = self.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+            g.waiting -= 1;
         }
-        let mut g = lock(&self.0);
-        while g.next < block && !g.closed {
-            g = self.1.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        g
     }
-    /// Waits until all blocks before this one have passed.
-    fn wait_for(&self, block: u64) {
-        drop(self.turn(block));
-    }
-    fn close(&self, error: Option<io::Error>) {
-        let mut g = lock(&self.0);
-        if !g.closed {
-            g.closed = true;
-            g.error = error;
-        }
-        drop(g);
-        self.1.notify_all();
-    }
-    fn closed(&self) -> bool {
-        lock(&self.0).closed
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.changed.notify_all();
     }
 }
 
@@ -396,7 +370,7 @@ struct CloseOnPanic<'a>(&'a Tails);
 impl Drop for CloseOnPanic<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.close(None);
+            self.0.close();
         }
     }
 }
@@ -413,11 +387,12 @@ struct Output<'a> {
 struct OutputState {
     /// The block to append next, and those that are ready too early.
     next: u64,
-    early: BTreeMap<u64, Option<Built>>,
+    early: HashMap<u64, (Option<Built>, End)>,
     /// Colours at the end of the last block appended.
     style: Style,
-    /// The store has as many items as it can take.
-    full: bool,
+    /// No further block counts, because of the error if there is one.
+    closed: bool,
+    error: Option<io::Error>,
 }
 
 struct Built {
@@ -430,21 +405,27 @@ struct Built {
 }
 
 impl Output<'_> {
-    fn next_block(&self) -> u64 {
-        lock(&self.state).next
+    fn closed(&self) -> bool {
+        lock(&self.state).closed
     }
-    fn full(&self) -> bool {
-        lock(&self.state).full
+    fn result(&self) -> io::Result<()> {
+        lock(&self.state).error.take().map_or(Ok(()), Err)
     }
 
     /// Makes a chunk of whole lines, given as text without the last delimiter
-    /// and `PAD` zeros behind it.
-    fn build(&self, w: &mut Worker, mut lines: Part) -> Built {
+    /// and `PAD` zeros behind it. At the end of the input the last line does
+    /// not count if it is empty, for then there was a delimiter before it.
+    fn build(&self, w: &mut Worker, mut lines: Part, at_end: bool) -> Option<Built> {
         let text = lines.get::<u8>();
         let end = text.len() - PAD;
         w.ends.clear();
         find_all(&text[..end], self.opts.delimiter, &mut w.ends);
-        w.ends.push(end as u32);
+        if !at_end || w.ends.last().map_or(0, |&e| e as usize + 1) < end {
+            w.ends.push(end as u32);
+        }
+        if w.ends.is_empty() {
+            return None;
+        }
         let mut start = 0;
         let spans = w.ends.iter().map(|&e| {
             let s = ItemSpan { off: start, len: e - start };
@@ -463,7 +444,7 @@ impl Output<'_> {
             let mut after = before;
             let chunk = self.rewrite(text, &spans, &mut after);
             let raw = self.opts.ansi.then_some((lines, spans));
-            return Built { chunk, raw, before, after };
+            return Some(Built { chunk, raw, before, after });
         }
 
         let n = w.ends.len();
@@ -482,7 +463,7 @@ impl Output<'_> {
             sig: sig.freeze(),
         };
         let chunk = Chunk::new(lines.freeze(), items.freeze(), Some(meta));
-        Built { chunk, raw: None, before, after: before }
+        Some(Built { chunk, raw: None, before, after: before })
     }
 
     /// Makes a chunk whose text differs from the input.
@@ -539,25 +520,34 @@ impl Output<'_> {
     }
 
     /// Appends the block, and those that waited for it.
-    fn add(&self, block: u64, built: Option<Built>) {
+    fn add(&self, block: u64, built: Option<Built>, end: End) {
         let mut any = false;
         let mut g = lock(&self.state);
-        g.early.insert(block, built);
-        loop {
+        g.early.insert(block, (built, end));
+        while !g.closed {
             let next = g.next;
-            let Some(built) = g.early.remove(&next) else { break };
+            let Some((built, end)) = g.early.remove(&next) else { break };
             g.next += 1;
-            let Some(mut b) = built else { continue };
-            if b.before != g.style {
-                b.after = g.style;
-                b.chunk = match &mut b.raw {
-                    Some((text, lines)) => self.rewrite(text.get(), lines, &mut b.after),
-                    None => self.rewrite(b.chunk.raw(), b.chunk.items(), &mut b.after),
-                };
+            if let Some(mut b) = built {
+                if b.before != g.style {
+                    b.after = g.style;
+                    b.chunk = match &mut b.raw {
+                        Some((text, lines)) => self.rewrite(text.get(), lines, &mut b.after),
+                        None => self.rewrite(b.chunk.raw(), b.chunk.items(), &mut b.after),
+                    };
+                }
+                g.style = b.after;
+                any |= !b.chunk.is_empty();
+                if self.store.push_chunk(b.chunk).is_err() {
+                    g.closed = true;
+                    g.error = Some(io::Error::other("more than 4294967295 lines"));
+                }
             }
-            g.style = b.after;
-            any |= !b.chunk.is_empty();
-            g.full |= g.full || self.store.push_chunk(b.chunk).is_err();
+            match end {
+                End::No => {}
+                End::Eof => g.closed = true,
+                End::Failed(e) => (g.closed, g.error) = (true, Some(e)),
+            }
         }
         drop(g);
         if any {
@@ -619,8 +609,8 @@ impl Reader {
         }
     }
 
-    /// The next block, if there is one, and whether it was the last.
-    fn next(&mut self, job: &Job) -> (Option<Input>, End) {
+    /// The next block, which may be empty if it is the last.
+    fn next(&mut self, job: &Job) -> (Input, End) {
         #[cfg(target_os = "linux")]
         if self.bulk && self.can_splice {
             match job.empty_pipe() {
@@ -629,14 +619,12 @@ impl Reader {
             }
         }
         let part = self.arena.part(job.sizes.headroom + job.sizes.block + PAD);
-        let (part, len, end) = self.fill(job, part, 0);
-        let part = self.arena.shorten(part, job.sizes.headroom + len + PAD);
-        ((len > 0).then_some(Input::Memory(Block { part, len })), end)
+        self.fill(job, part, 0)
     }
 
     /// Reads into `part`, which holds `got` bytes, until it is nearly full,
     /// time is up, or there is no more.
-    fn fill(&mut self, job: &Job, mut part: Part, mut got: usize) -> (Part, usize, End) {
+    fn fill(&mut self, job: &Job, mut part: Part, mut got: usize) -> (Input, End) {
         let block = job.sizes.block;
         let text = &mut part.get::<u8>()[job.sizes.headroom..][..block];
         let mut deadline = (got > 0).then(|| self.deadline());
@@ -654,10 +642,7 @@ impl Reader {
                     self.partial = self.partial.saturating_add(1);
                     break;
                 }
-                Wait::Cancelled => {
-                    end = End::Cancelled;
-                    break;
-                }
+                Wait::Cancelled => break,
             }
             match rustix::io::read(job.fd, &mut text[got..]) {
                 Ok(0) => {
@@ -668,11 +653,11 @@ impl Reader {
                     got += n;
                     deadline.get_or_insert_with(|| self.deadline());
                     self.small_reads = match self.small_reads {
-                        r if n < 4096 => r.saturating_add(1),
-                        r if napped && n < 32 << 10 => r,
+                        r if n < block / 64 => r.saturating_add(1),
+                        r if napped && n < block / 8 => r,
                         _ => 0,
                     };
-                    let bulk = n >= 32 << 10;
+                    let bulk = n >= block / 8;
                     #[cfg(target_os = "linux")]
                     if bulk && !self.bulk {
                         // The writer then blocks less often. Fails for
@@ -683,12 +668,13 @@ impl Reader {
                 }
                 Err(Errno::INTR | Errno::AGAIN) => {}
                 Err(e) => {
-                    end = End::Failed(e);
+                    end = End::Failed(e.into());
                     break;
                 }
             }
         }
-        (part, got, end)
+        let part = self.arena.shorten(part, job.sizes.headroom + got + PAD);
+        (Input::Memory(Block { part, len: got, head: None }), end)
     }
 
     fn deadline(&self) -> Instant {
@@ -697,7 +683,7 @@ impl Reader {
 
     /// As `next`, but only moves pages from pipe to pipe.
     #[cfg(target_os = "linux")]
-    fn next_by_splice(&mut self, job: &Job, pipe: Pipe) -> (Option<Input>, End) {
+    fn next_by_splice(&mut self, job: &Job, pipe: Pipe) -> (Input, End) {
         use rustix::pipe::{SpliceFlags, splice};
         let block = job.sizes.block;
         let (mut got, mut moves) = (0, 0);
@@ -710,10 +696,7 @@ impl Reader {
                     self.partial = self.partial.saturating_add(1);
                     break;
                 }
-                Wait::Cancelled => {
-                    end = End::Cancelled;
-                    break;
-                }
+                Wait::Cancelled => break,
             }
             let flags = SpliceFlags::NONBLOCK | SpliceFlags::MOVE;
             match splice(job.fd, None, &pipe.write, None, block - got, flags) {
@@ -732,26 +715,22 @@ impl Reader {
                     self.can_splice = e != Errno::INVAL;
                     self.bulk = false;
                     let mut part = self.arena.part(job.sizes.headroom + block + PAD);
-                    if let Err(e) = pipe.empty_into(&mut part.get::<u8>()[job.sizes.headroom..][..got]) {
-                        return (None, End::Failed(e));
+                    let text = &mut part.get::<u8>()[job.sizes.headroom..][..got];
+                    if let Err(e) = pipe.empty_into(text) {
+                        let none = Block { part, len: 0, head: None };
+                        return (Input::Memory(none), End::Failed(e.into()));
                     }
                     lock(&job.pipes).push(pipe);
-                    let (part, len, end) = self.fill(job, part, got);
-                    let part = self.arena.shorten(part, job.sizes.headroom + len + PAD);
-                    return ((len > 0).then_some(Input::Memory(Block { part, len })), end);
+                    return self.fill(job, part, got);
                 }
                 Err(e) => {
-                    end = End::Failed(e);
+                    end = End::Failed(e.into());
                     break;
                 }
             }
         }
-        self.bulk = got >= moves * (16 << 10);
-        if got == 0 {
-            lock(&job.pipes).push(pipe);
-            return (None, end);
-        }
-        (Some(Input::Pipe(pipe, got)), end)
+        self.bulk = got >= moves * (block / 16);
+        (Input::Pipe(pipe, got), end)
     }
 }
 
@@ -830,7 +809,7 @@ mod tests {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsFd;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TINY: &[Sizes] = &[
         Sizes { block: 1, headroom: 0 },
@@ -931,10 +910,11 @@ mod tests {
         let mut r = Rng::new(1);
         for round in 0..120 {
             let delimiter = *r.pick(b"\n\0");
-            let data = random_input(&mut r, delimiter);
+            let (threads, sizes) = (1 + r.below(4), *r.pick(TINY));
+            let mut data = random_input(&mut r, delimiter);
+            data.truncate(sizes.block * 500);
             let want = model(&data, delimiter);
             let opts = IngestOptions { delimiter, ..Default::default() };
-            let (threads, sizes) = (1 + r.below(4), *r.pick(TINY));
             let store = read(file(&data), &opts, threads, sizes);
             assert_eq!(texts(&store), want, "file, round {round}");
             check_chunks(&store);

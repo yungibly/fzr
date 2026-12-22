@@ -37,6 +37,8 @@ dependencies = [
  "fzr-preview",
  "fzr-tui",
  "fzr-walk",
+ "libc",
+ "memchr",
 ]
 
 [[package]]
@@ -65,6 +67,7 @@ name = "fzr-kern-a"
 version = "0.1.0"
 dependencies = [
  "fzr-core",
+ "memchr",
 ]
 
 [[package]]
