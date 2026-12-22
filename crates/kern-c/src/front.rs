@@ -11,13 +11,12 @@ use fzr_core::{Chunk, PAD};
 /// The characters of some text that occur in the pattern, back to back.
 #[derive(Default)]
 pub struct Stream {
+    /// One or two bytes for each, as the decoder wants.
     pub cur: Vec<u8>,
+    /// Their positions, of which only the lower byte.
     pub pos: Vec<u8>,
-    pub prev: Vec<u8>,
     /// The last entry is an empty block.
     pub blocks: Vec<Block>,
-    /// For `Front::blocks`: something for each character, from entry 1 on.
-    pub entries: Vec<[u64; 8]>,
 }
 /// 64 bytes of text: which of them are in the stream, and how much of the
 /// stream comes before.
@@ -39,11 +38,9 @@ impl Stream {
     }
     #[cold]
     fn grow(&mut self, blocks: usize) {
-        for v in [&mut self.cur, &mut self.prev, &mut self.pos] {
-            v.resize(64 * blocks + 64 + MAX_COLS, 0);
-        }
+        self.pos.resize(64 * blocks + 64 + MAX_COLS, 0);
+        self.cur.resize(2 * self.pos.len(), 0);
         self.blocks.resize(blocks + 1, Block::default());
-        self.entries.resize(blocks + 1, [0; 8]);
     }
 }
 
@@ -84,8 +81,8 @@ pub fn mask(n: usize) -> u64 {
 pub trait Engine: Front {
     /// Lanes of a batch.
     const N: usize;
-    /// Whether batches need `prev`.
-    const PREV: bool;
+    /// See `Decode::PAIRS`.
+    const PAIRS: bool;
     unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64;
     /// Finds the lanes that match.
     unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> u64;
@@ -93,6 +90,10 @@ pub trait Engine: Front {
     /// longer than `SHORT_ROWS` all lanes must match and `matching` have been
     /// called just before.
     unsafe fn score(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]);
+    /// `Scratch::finish`, as a function of its own.
+    unsafe fn finish(&self, job: &Job<Self>, s: &mut Scratch, batch: usize)
+    where
+        Self: Sized;
 }
 
 /// The batches: the most columns an item in each may have.
@@ -148,11 +149,13 @@ impl Default for Scratch {
 }
 
 /// One call's arguments.
-struct Job<'a, E> {
+pub struct Job<'a, E> {
     e: &'a E,
     p: &'a Plan,
     text: &'a [u8],
     items: &'a [ItemSpan],
+    /// Of the items that go into batches.
+    max_len: usize,
 }
 
 /// Positions of the bits set.
@@ -182,14 +185,6 @@ fn wanted(chunk: &Chunk, candidates: Option<&[u64]>, g: usize, mut bits: u64) ->
 
 /// After a batch in which most items match, how many to score as they are.
 const UNFILTERED: u32 = 15;
-
-/// `x`, but the compiler does not know.
-#[inline(always)]
-fn opaque(mut x: u64) -> u64 {
-    // SAFETY: no instructions.
-    unsafe { std::arch::asm!("/* {0} */", inout(reg) x, options(pure, nomem, nostack, preserves_flags)) };
-    x
-}
 
 /// Position of the last bit set.
 #[inline(always)]
@@ -225,30 +220,26 @@ pub unsafe fn run<E: Engine>(
     s: &mut Scratch,
     out: &mut Vec<Hit>,
 ) {
-    let job = &Job { e, p, text: chunk.raw(), items: chunk.items() };
+    let max_len = MAX_LEN.min(p.max_v2_len);
+    let job = &Job { e, p, text: chunk.raw(), items: chunk.items(), max_len };
     let n = job.items.len();
     let sigs = &chunk.meta().sig[..];
     assert!(sigs.len() == n && n < u32::MAX as usize);
-    let max_len = MAX_LEN.min(p.max_v2_len);
     s.out.scores.clear();
     s.out.scores.resize(n, 0);
     s.out.zeros.clear();
     s.unfiltered = 0;
     for (g, sigs) in sigs.chunks(64).enumerate() {
         // SAFETY: passed on.
-        let mut bits = wanted(chunk, candidates, g, unsafe { e.with_signature(sigs, p.sig) });
-        for i in ones(bits) {
-            if job.items[64 * g + i].len as usize > max_len {
-                bits &= !(1 << i);
-                s.slow(job, 64 * g + i);
-            }
+        let bits = wanted(chunk, candidates, g, unsafe { e.with_signature(sigs, p.sig) });
+        if bits != 0 {
+            // SAFETY: only bits of items are set.
+            unsafe { s.group(job, 64 * g, bits) };
         }
-        // SAFETY: only bits of items are set, and `max_len <= MAX_LEN`.
-        unsafe { s.group(job, 64 * g, bits) };
     }
     for b in 0..WIDTHS.len() {
         // SAFETY: passed on.
-        unsafe { s.finish(job, b) };
+        unsafe { e.finish(job, s, b) };
     }
     for b in 0..WIDTHS.len() {
         // SAFETY: passed on.
@@ -277,117 +268,179 @@ pub fn run_scalar(
     }
 }
 
+/// How the items of a group lie in the text.
+struct Layout {
+    /// The longest.
+    len: u32,
+    /// The least and most bytes between two.
+    gaps: (u32, u32),
+}
+impl Layout {
+    #[inline(always)]
+    fn new(items: &[ItemSpan]) -> Layout {
+        let (mut len, mut least, mut most) = (0, u32::MAX, 0);
+        for s in items {
+            len = s.len.max(len);
+        }
+        for (a, b) in items.iter().zip(&items[1..]) {
+            let gap = b.off.wrapping_sub(a.off + a.len);
+            least = gap.min(least);
+            most = gap.max(most);
+        }
+        Layout { len, gaps: (least, most) }
+    }
+}
+
 impl Scratch {
     /// Sorts the items set in `bits`, counted from item `base`, into batches.
     ///
     /// # Safety
-    /// Those items must exist and be no longer than `MAX_LEN`.
+    /// There must be such items.
     #[inline(always)]
-    unsafe fn group<E: Engine>(&mut self, job: &Job<E>, mut base: usize, mut bits: u64) {
-        if bits == 0 {
-            return;
-        }
+    unsafe fn group<E: Engine>(&mut self, job: &Job<E>, base: usize, mut bits: u64) {
         // Counted from the first item instead.
-        base += bits.trailing_zeros() as usize;
+        let base = base + bits.trailing_zeros() as usize;
         bits >>= bits.trailing_zeros();
-        // SAFETY: the item exists.
-        let item = |i: usize| unsafe { *job.items.get_unchecked(base + i) };
-        let last = item(last_of(bits));
+        let mut items = &job.items[base..][..last_of(bits) + 1];
+        let mut layout = Layout::new(items);
+        if layout.len as usize > job.max_len {
+            for i in ones(bits) {
+                if items[i].len as usize > job.max_len {
+                    bits &= !(1 << i);
+                    self.slow(job, base + i);
+                }
+            }
+            if bits == 0 {
+                return;
+            }
+            items = &items[..last_of(bits) + 1];
+            // Where an item was left out, others do not follow each other.
+            layout.gaps = (0, u32::MAX);
+        }
         let text = job.text.as_ptr();
-        let mut from = item(0).off as usize;
+        let (first, last) = (items[0], items[items.len() - 1]);
         let to = (last.off + last.len) as usize;
         // Loads of whole cache lines, unless that would be before the text.
-        from -= Some((text as usize + from) % 64).filter(|&skew| skew <= from).unwrap_or(0);
+        let skew = (text as usize + first.off as usize) % 64;
+        let from = first.off as usize - if skew <= first.off as usize { skew } else { 0 };
         if bits.count_ones() >= DENSE && to - from <= DENSE_TEXT {
             let blocks = (to - from).div_ceil(64);
             self.stream.reserve(blocks);
             // SAFETY: each block starts before the end of an item, behind
-            // which `PAD` bytes are readable.
-            unsafe { job.e.blocks(text, from, blocks, &mut self.stream) };
-            let items = &job.items[base..][..last_of(bits) + 1];
-            // SAFETY: `from` and `to` were chosen for that.
-            let (starts, ends) = unsafe { self.ranks(items, from) };
-            let parts = typical(ends[items.len() - 1] as usize, items.len(), ROW).min(MAX_PARTS);
-            for i in ones(bits) {
-                let at = (item(i).off as usize - from) as u8;
-                // SAFETY: `i < 64`.
-                let (a, b) = unsafe { (*starts.get_unchecked(i), *ends.get_unchecked(i)) };
-                // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, at, a as usize, (b - a) as usize, parts) };
+            // which `PAD` bytes are readable. The items are in the blocks.
+            unsafe {
+                job.e.blocks(text, from, blocks, &mut self.stream);
+                match layout.gaps {
+                    (_, 0) => self.dense::<_, 0>(job, items, from, base, bits),
+                    (1, 1) => self.dense::<_, 1>(job, items, from, base, bits),
+                    _ => self.dense::<_, 2>(job, items, from, base, bits),
+                }
             }
         } else {
-            let count = bits.count_ones() as usize;
-            self.stream.reserve(count * MAX_LEN.div_ceil(64));
-            let blocks = typical(to - from, last_of(bits) + 1, 64).min(MAX_LEN / 64);
-            let (mut n, mut ends) = (0, [0; 65]);
-            for (k, i) in ones(bits).enumerate() {
-                let s = item(i);
-                let (from, len) = (s.off as usize, s.len as usize);
-                let blocks = if from + 64 * blocks <= job.text.len() { blocks } else { 1 };
-                // SAFETY: `text` ends with `PAD` readable bytes, so blocks that
-                // start inside of the item may be read. So may the others, as
-                // just checked.
-                n += unsafe { job.e.item(text, from, len, blocks, &mut self.stream, n) };
-                ends[k + 1] = n;
-            }
-            let parts = typical(n, count, ROW).min(MAX_PARTS);
-            for (k, i) in ones(bits).enumerate() {
-                // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, 0, ends[k], ends[k + 1] - ends[k], parts) };
-            }
+            // SAFETY: passed on.
+            unsafe { self.sparse(job, base, bits, (to - from) / items.len()) };
         }
     }
 
-    /// How much of the stream comes before each item, and before the end of
-    /// it. The stream starts with character `from` of the chunk.
+    /// Puts items into batches, given the stream for the text from `from` on.
+    /// `GAP` is the number of bytes between items, or 2 if that varies.
     ///
     /// # Safety
-    /// The items must lie in the blocks of the stream.
+    /// The items must lie in the blocks of the stream. If not wanted, they
+    /// may be of any length.
     #[inline(always)]
-    unsafe fn ranks(&self, items: &[ItemSpan], from: usize) -> ([u32; 64], [u32; 64]) {
+    unsafe fn dense<E: Engine, const GAP: u64>(
+        &mut self,
+        job: &Job<E>,
+        items: &[ItemSpan],
+        from: usize,
+        base: usize,
+        mut bits: u64,
+    ) {
+        // How much of the stream comes before position `q`, and which of the
+        // characters from there on are in it.
         let blocks = self.stream.blocks.as_ptr();
-        // What comes before position `q`, and whether `q` is in the stream.
         let rank = |q: usize| {
             // SAFETY: `q` lies in one of the blocks, or right behind the last.
             let b = unsafe { *blocks.add(q / 64) };
-            // Keeps the compiler from vectorizing this with loads from many
-            // addresses, which are slow.
-            let hits = opaque(b.hits);
-            let before = hits & !(!0 << (q % 64));
-            (b.rank as u32 + before.count_ones(), hits >> (q % 64) & 1 == 1)
+            let before = b.hits & !(!0 << (q % 64));
+            (b.rank as usize + before.count_ones() as usize, b.hits >> (q % 64))
         };
-        let (mut starts, mut ends) = ([0; 64], [0; 64]);
-        // Items mostly follow each other, or have one byte in between that is
-        // not in the pattern. An item then starts where the last one ended.
-        let mut most = 0;
-        for i in 1..items.len() {
-            most = most.max(items[i].off.wrapping_sub(items[i - 1].off + items[i - 1].len));
+        let end = items[items.len() - 1];
+        let all = rank((end.off + end.len) as usize - from).0;
+        let parts = typical(all, items.len(), ROW).min(MAX_PARTS);
+        let m = job.p.pattern.len();
+        let mut start = rank(items[0].off as usize - from).0;
+        for (i, s) in items.iter().enumerate() {
+            let at = s.off as usize - from;
+            if GAP == 2 {
+                start = rank(at).0;
+            }
+            let (end, next) = rank(at + s.len as usize);
+            let n = end - start;
+            // Items that are not wanted go into a batch too, but the next one
+            // replaces them. That takes less time than a wrong guess.
+            let keep = bits & 1 == 1 && n >= m;
+            bits >>= 1;
+            if n <= MAX_COLS {
+                // SAFETY: that part of the stream has been written.
+                unsafe { self.add(job, base + i, at as u8, start, n, parts, keep) };
+            } else if keep {
+                self.slow(job, base + i);
+            }
+            // If the byte in between is in the stream, it is skipped.
+            start = end + (next & GAP & 1) as usize;
         }
-        let mut between = false;
-        let mut n = rank(items[0].off as usize - from).0;
-        for (i, s) in items.iter().take(64).enumerate() {
-            starts[i] = n;
-            let hit;
-            (n, hit) = rank((s.off + s.len) as usize - from);
-            between |= hit;
-            ends[i] = n;
+    }
+
+    /// Puts the items set in `bits` into batches one by one. `len` is their
+    /// typical length.
+    ///
+    /// # Safety
+    /// The items must exist and be no longer than `MAX_LEN`.
+    #[inline(always)]
+    unsafe fn sparse<E: Engine>(&mut self, job: &Job<E>, base: usize, bits: u64, len: usize) {
+        let count = bits.count_ones() as usize;
+        self.stream.reserve(count * MAX_LEN / 64);
+        let blocks = typical(len, 1, 64).min(MAX_LEN / 64);
+        let (mut n, mut ends) = (0, [0; 65]);
+        for (k, i) in ones(bits).enumerate() {
+            // SAFETY: the item exists.
+            let s = unsafe { job.items.get_unchecked(base + i) };
+            let (from, len) = (s.off as usize, s.len as usize);
+            let blocks = if from + 64 * blocks <= job.text.len() { blocks } else { 1 };
+            // SAFETY: `text` ends with `PAD` readable bytes, so blocks that
+            // start inside of the item may be read. So may the others, as
+            // just checked.
+            n += unsafe {
+                job.e.item(job.text.as_ptr(), from, len, blocks, &mut self.stream, n)
+            };
+            ends[k + 1] = n;
         }
-        if most > 1 || most == 1 && between {
-            for (i, s) in items.iter().take(64).enumerate() {
-                starts[i] = rank(s.off as usize - from).0;
+        let parts = typical(n, count, ROW).min(MAX_PARTS);
+        let m = job.p.pattern.len();
+        for (k, i) in ones(bits).enumerate() {
+            let n = ends[k + 1] - ends[k];
+            if n <= MAX_COLS {
+                // SAFETY: that part of the stream has been written.
+                unsafe { self.add(job, base + i, 0, ends[k], n, parts, n >= m) };
+            } else {
+                self.slow(job, base + i);
             }
         }
-        (starts, ends)
     }
 
     /// Puts an item with `n` characters from `start` on in the stream into a
     /// batch. A first character would have the position `off`. Copies at least
-    /// `parts` times `ROW` characters.
+    /// `parts` times `ROW` characters. Unless `keep` is set, the item will be
+    /// replaced by the next one.
     ///
     /// # Safety
     /// That part of the stream must have been written, and have been
-    /// allocated by `Stream::reserve`. A batch must have room for `parts`.
+    /// allocated by `Stream::reserve`; `n` be at most `MAX_COLS` and `parts`
+    /// at most `MAX_PARTS`.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn add<E: Engine>(
         &mut self,
         job: &Job<E>,
@@ -396,54 +449,48 @@ impl Scratch {
         start: usize,
         n: usize,
         parts: usize,
+        keep: bool,
     ) {
-        if n < job.p.pattern.len() {
-            return;
-        }
-        if n > MAX_COLS {
-            return self.slow(job, id);
-        }
-        // SAFETY: `n` is in range, and so are the table's entries.
-        let (w, b) = unsafe {
-            let w = *BATCH_OF.get_unchecked(n) as usize;
-            (w, self.batches.get_unchecked_mut(w))
-        };
-        let lane = b.fill;
         let st = &self.stream;
-        // SAFETY: `lane < E::N` as full batches are emptied, and there are 64
-        // rows for every 32 columns. The stream has `MAX_COLS` more bytes than
-        // it can fill; what is copied beyond `n` is junk.
+        // SAFETY: `n` is in range, and so are the table's entries. A batch has
+        // `fill < E::N`, as full ones are emptied. The stream has `MAX_COLS`
+        // more bytes than it can fill; what is copied beyond `n` is junk.
         unsafe {
-            b.tags.get_unchecked_mut(lane).clone_from(&Tag::new(id, n, off));
+            let w = *BATCH_OF.get_unchecked(n) as usize;
+            let b = self.batches.get_unchecked_mut(w);
+            let lane = b.fill;
+            *b.tags.get_unchecked_mut(lane) = Tag::new(id, n, off);
             let mut part = 0;
             loop {
                 let (from, to) = (start + ROW * part, 64 * part + lane);
-                let row = b.rows.as_mut_ptr().add(to);
-                let copy = |from: *const u8, to: *mut [u8; ROW]| {
-                    to.cast::<u8>().copy_from_nonoverlapping(from, ROW)
-                };
-                copy(st.cur.as_ptr().add(from), &raw mut (*row).cur);
-                copy(st.pos.as_ptr().add(from), &raw mut (*row).pos);
-                if E::PREV {
-                    copy(st.prev.as_ptr().add(from), b.prev.as_mut_ptr().add(to));
+                let row = b.rows.get_unchecked_mut(to);
+                row.pos = st.pos.as_ptr().add(from).cast::<[u8; ROW]>().read();
+                if E::PAIRS {
+                    let cur = st.cur.as_ptr().add(2 * from).cast::<[u8; ROW]>();
+                    row.cur = cur.read();
+                    *b.more.get_unchecked_mut(to) = cur.add(1).read();
+                } else {
+                    row.cur = st.cur.as_ptr().add(from).cast::<[u8; ROW]>().read();
                 }
                 part += 1;
                 if ROW * part >= n && part >= parts {
                     break;
                 }
             }
-        }
-        b.fill += 1;
-        if b.fill == E::N {
-            // SAFETY: passed on.
-            unsafe { self.finish(job, w) };
+            b.fill = lane + keep as usize;
+            if b.fill == E::N {
+                job.e.finish(job, self, w);
+            }
         }
     }
 
     /// Empties a batch: scores all of it, or if few of its items match, moves
     /// those to another batch first.
+    ///
+    /// # Safety
+    /// The CPU must have what `E` needs.
     #[inline(always)]
-    unsafe fn finish<E: Engine>(&mut self, job: &Job<E>, w: usize) {
+    pub unsafe fn finish<E: Engine>(&mut self, job: &Job<E>, w: usize) {
         let b = &mut self.batches[w];
         let rows = job.p.pattern.len();
         if b.fill == 0 {
@@ -470,7 +517,7 @@ impl Scratch {
             for lane in ones(found) {
                 let b = &self.batches[w];
                 let to = &mut self.matching[w];
-                if E::PREV {
+                if E::PAIRS {
                     to.push_lane::<true>(b, lane)
                 } else {
                     to.push_lane::<false>(b, lane)

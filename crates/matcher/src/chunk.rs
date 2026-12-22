@@ -140,7 +140,8 @@ impl View {
             }
         }
         let build = |b| Store::new().push(b);
-        let view = View { longest, folds, fields: parts.into_iter().map(build).collect(), names: OnceLock::new() };
+        let fields = parts.into_iter().map(build).collect();
+        let view = View { longest, folds, fields, names: OnceLock::new() };
         (!cancel.is_cancelled()).then_some(view)
     }
 

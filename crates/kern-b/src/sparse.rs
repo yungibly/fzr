@@ -10,19 +10,16 @@ pub struct Buffers {
     sets: Vec<[u64; BATCH]>,
 }
 
-/// Longest item handled here.
-pub const MAX_LEN: usize = 128;
-
-/// Calls `hit` for each item in `list` that matches, with the set of
-/// positions where a pattern character occurs that may be part of a match.
-/// The items must have between 1 and `64 * W` bytes.
+/// Appends the items in `list` that match to `hits`, each with the set of
+/// positions of pattern characters that may be part of a match. The items must
+/// have between 1 and `64 * W` bytes.
 ///
 /// # Safety
 /// The CPU must support `S`, `items` must be as described there, and `list`
 /// made of valid indices.
 #[inline(always)]
 pub unsafe fn run<S: Simd, const W: usize>(
-    plan: &Plan, items: Items, list: &[u32], buf: &mut Buffers, mut hit: impl FnMut(u32, u128),
+    plan: &Plan, items: Items, list: &[u32], buf: &mut Buffers, hits: &mut Vec<(u32, u128)>,
 ) {
     let chars = plan.chars.len();
     buf.sets.resize(chars * W, [0; BATCH]);
@@ -71,7 +68,7 @@ pub unsafe fn run<S: Simd, const W: usize>(
             } else {
                 band!(u128, |c| set(c, 0) as u128 | (set(c, W - 1) as u128) << 64)
             };
-            hit(batch[k], all);
+            hits.push((batch[k], all));
         }
     }
 }

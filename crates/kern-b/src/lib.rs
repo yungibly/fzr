@@ -88,6 +88,8 @@ pub struct Scratch {
     short: Vec<u32>,
     medium: Vec<u32>,
     long: Vec<u32>,
+    /// What `sparse` has found.
+    hits: Vec<(u32, u128)>,
     single: single::Buffers,
     sparse: sparse::Buffers,
     lanes: lanes::Buffers,
@@ -184,16 +186,14 @@ impl Kernel {
                 s.short.set_len(n1);
                 s.medium.set_len(n2);
                 s.long.set_len(n3);
-                let mut hit = |i: u32, band: u128| match &self.tables {
-                    Some(t) => {
+                s.hits.clear();
+                sparse::run::<S, 1>(plan, items, &s.short, &mut s.sparse, &mut s.hits);
+                sparse::run::<S, 2>(plan, items, &s.medium, &mut s.sparse, &mut s.hits);
+                if let Some(t) = &self.tables {
+                    for &(i, band) in &s.hits {
                         let off = items.spans.get_unchecked(i as usize).off as usize;
                         lanes::add::<S>(t, i, items.text.as_ptr().add(off), band, &mut s.lanes);
                     }
-                    None => s.long.push(i),
-                };
-                sparse::run::<S, 1>(plan, items, &s.short, &mut s.sparse, &mut hit);
-                sparse::run::<S, 2>(plan, items, &s.medium, &mut s.sparse, &mut hit);
-                if let Some(t) = &self.tables {
                     lanes::finish::<S>(t, &mut s.lanes, |i, score| match score {
                         Some(score) => {
                             scores[i as usize] = score;
@@ -201,6 +201,8 @@ impl Kernel {
                         }
                         None => s.long.push(i),
                     });
+                } else {
+                    s.long.extend(s.hits.iter().map(|h| h.0));
                 }
             }
             for &i in &s.long {

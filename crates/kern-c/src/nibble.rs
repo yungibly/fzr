@@ -17,11 +17,11 @@ pub trait Bytes: Lanes {
     /// `high[c >> 4]`, in the first or, if `both` is set, either pair.
     unsafe fn find(pairs: &[[Self::V; 2]; 2], both: bool, text: *const u8) -> u64;
     unsafe fn prefetch(p: *const u8);
-    /// Stores 8 bytes at `to` that are those at `from` in the order given.
-    unsafe fn shuffle(from: *const u8, order: u64, to: *mut u8);
+    /// Stores 16 bytes at `to`: those at `from` in the order given.
+    unsafe fn shuffle(from: *const u8, order: &[u8; 16], to: *mut u8);
 }
 
-/// Items carry their characters as they are, and the ones before them.
+/// Items carry their characters as they are, each with the one before it.
 #[derive(Clone, Copy)]
 pub struct Codes<L: Bytes> {
     /// Finds the characters of the pattern: each has a bit of its own.
@@ -173,7 +173,7 @@ impl<L: Bytes> Codes<L> {
 }
 
 impl<L: Bytes> Decode<L> for Codes<L> {
-    const PREV: bool = true;
+    const PAIRS: bool = true;
     #[inline(always)]
     fn row(&self, row: usize) -> u8 {
         self.rows[row]
@@ -223,6 +223,24 @@ static ORDER: [u64; 256] = {
     }
     t
 };
+/// The same with each position followed by the one after it.
+static PAIRS: Aligned = {
+    let mut t = [[0; 16]; 256];
+    let mut set = 0;
+    while set < 256 {
+        let mut i = 0;
+        while i < 8 {
+            let at = (ORDER[set] >> (8 * i)) as u8;
+            t[set][2 * i] = at;
+            t[set][2 * i + 1] = at + 1;
+            i += 1;
+        }
+        set += 1;
+    }
+    Aligned(t)
+};
+#[repr(align(64))]
+struct Aligned([[u8; 16]; 256]);
 
 /// For each byte of `x`, the number of bits set in it and all lower ones.
 #[inline(always)]
@@ -239,13 +257,12 @@ const fn all(b: u8) -> u64 {
 
 impl<L: Bytes> Codes<L> {
     /// Puts the characters of the 64 at `text` that occur in the pattern and
-    /// are selected by `mask` into `s` at `n`; returns which they are. `first`
+    /// are selected by `mask` into `s` at `n`; returns which they are. `FIRST`
     /// tells that nothing may be read before `text`.
     #[inline(always)]
-    unsafe fn append(
+    unsafe fn append<const FIRST: bool>(
         &self,
         text: *const u8,
-        first: bool,
         pos: u8,
         mask: u64,
         s: &mut Stream,
@@ -255,21 +272,20 @@ impl<L: Bytes> Codes<L> {
             let hits = L::find(&self.find, self.many, text) & mask;
             // How many come before each group of 8.
             let before = running_count(hits) << 8;
-            let mut head = [0u8; 9];
+            let (to_cur, to_pos) = (s.cur.as_mut_ptr().add(2 * n), s.pos.as_mut_ptr().add(n));
+            let mut head = [0u8; 16];
             for k in 0..8 {
-                let n = n + (before >> (8 * k) & 255) as usize;
-                let order = ORDER[(hits >> (8 * k) & 255) as usize];
-                let from = text.add(8 * k);
-                let mut prev = from.wrapping_sub(1);
-                if k == 0 && first {
-                    head[1..].copy_from_slice(&from.cast::<[u8; 8]>().read());
-                    prev = head.as_ptr();
+                let n = (before >> (8 * k) & 255) as usize;
+                let set = (hits >> (8 * k) & 255) as usize;
+                let mut from = text.wrapping_add(8 * k).wrapping_sub(1);
+                if FIRST && k == 0 {
+                    head[1..].copy_from_slice(&text.cast::<[u8; 15]>().read());
+                    from = head.as_ptr();
                 }
-                L::shuffle(from, order, s.cur.as_mut_ptr().add(n));
-                L::shuffle(prev, order, s.prev.as_mut_ptr().add(n));
+                L::shuffle(from, &PAIRS.0[set], to_cur.add(2 * n));
                 // Nothing carries over: `pos` is a multiple of 64.
-                let pos = order + all(pos + 8 * k as u8);
-                s.pos.as_mut_ptr().add(n).cast::<u64>().write_unaligned(pos.to_le());
+                let pos = ORDER[set] + all(pos + 8 * k as u8);
+                to_pos.add(n).cast::<u64>().write_unaligned(pos.to_le());
             }
             hits
         }
@@ -284,7 +300,12 @@ impl<L: Bytes> Front for Codes<L> {
             for b in 0..count {
                 let p = text.add(from + 64 * b);
                 L::prefetch(p.wrapping_add(AHEAD));
-                let hits = self.append(p, b == 0, (b % 4 * 64) as u8, !0, s, n);
+                let pos = (b % 4 * 64) as u8;
+                let hits = if from + b == 0 {
+                    self.append::<true>(p, pos, !0, s, n)
+                } else {
+                    self.append::<false>(p, pos, !0, s, n)
+                };
                 s.blocks.as_mut_ptr().add(b).write(Block { hits, rank: n as u64 });
                 n += hits.count_ones() as usize;
             }
@@ -302,11 +323,19 @@ impl<L: Bytes> Front for Codes<L> {
         n: usize,
     ) -> usize {
         unsafe {
-            let (mut added, mut done) = (0, 0);
+            let (p, first) = (text.add(from), mask(len));
+            // What comes before the item does not matter; it is only read if
+            // that is allowed.
+            let hits = if from == 0 {
+                self.append::<true>(p, 0, first, s, n)
+            } else {
+                self.append::<false>(p, 0, first, s, n)
+            };
+            let mut added = hits.count_ones() as usize;
+            let mut done = 64;
             while done < len || done < 64 * blocks {
-                let p = text.add(from + done);
                 let mask = mask(len.saturating_sub(done));
-                let hits = self.append(p, done == 0, done as u8, mask, s, n + added);
+                let hits = self.append::<false>(p.add(done), done as u8, mask, s, n + added);
                 added += hits.count_ones() as usize;
                 done += 64;
             }

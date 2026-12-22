@@ -411,7 +411,9 @@ impl Preview {
         if !delayed || total > 0 {
             let mut y = 0;
             let header = if w.header_lines < total.min(height.max(0) as usize) { w.header_lines } else { 0 };
-            for n in (0..header).chain(self.offset..total) {
+            // Without room for the header lines, nothing sets them apart.
+            let first = self.offset.saturating_sub(w.header_lines - header);
+            for n in (0..header).chain(first..total) {
                 if y >= height {
                     full = true;
                     break;
@@ -692,8 +694,11 @@ mod tests {
         let line = b"seq 20; sleep 0.4; printf '\\033[2Jnew\\n'";
         p.run(&Shell::new("sh -c"), line, env, Vec::new(), 0, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 20);
-        assert_eq!(show(&p, &w, 10, 3), ["18   18/20", "19", "20"]);
-        settle(&mut p, &w, area, |p| p.total() == 1);
+        let rows = show(&p, &w, 10, 3);
+        // There is a spinner between them if that took long.
+        assert!(rows[0].starts_with("18 ") && rows[0].ends_with(" 18/20"), "{rows:?}");
+        assert_eq!(rows[1..], ["19", "20"]);
+        settle(&mut p, &w, area, |p| p.total() == 1 && p.streaming_since().is_none());
         assert_eq!(show(&p, &w, 10, 3), ["new", "", ""]);
     }
 

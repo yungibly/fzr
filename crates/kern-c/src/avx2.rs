@@ -166,11 +166,11 @@ impl Bytes for L32 {
         unsafe { _mm_prefetch::<_MM_HINT_T0>(p.cast()) }
     }
     #[inline(always)]
-    unsafe fn shuffle(from: *const u8, order: u64, to: *mut u8) {
+    unsafe fn shuffle(from: *const u8, order: &[u8; 16], to: *mut u8) {
         unsafe {
-            let v = _mm_loadl_epi64(from.cast());
-            let v = _mm_shuffle_epi8(v, _mm_cvtsi64_si128(order as i64));
-            _mm_storel_epi64(to.cast(), v);
+            let v = _mm_loadu_si128(from.cast());
+            let v = _mm_shuffle_epi8(v, _mm_loadu_si128(order.as_ptr().cast()));
+            _mm_storeu_si128(to.cast(), v);
         }
     }
 }

@@ -179,11 +179,8 @@ impl Bytes for L16 {
         unsafe { std::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, readonly)) }
     }
     #[inline(always)]
-    unsafe fn shuffle(from: *const u8, order: u64, to: *mut u8) {
-        unsafe {
-            let v = vcombine_u8(vld1_u8(from), vdup_n_u8(0));
-            vst1_u8(to, vqtbl1_u8(v, vcreate_u8(order)));
-        }
+    unsafe fn shuffle(from: *const u8, order: &[u8; 16], to: *mut u8) {
+        unsafe { vst1q_u8(to, vqtbl1q_u8(vld1q_u8(from), vld1q_u8(order.as_ptr()))) }
     }
 }
 

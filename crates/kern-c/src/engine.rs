@@ -1,5 +1,5 @@
 //! The vector code built once for each instruction set.
-use crate::front::{self, Engine, Front, Scratch, Stream};
+use crate::front::{self, Engine, Front, Job, Scratch, Stream};
 use crate::lanes::*;
 use crate::plan::Plan;
 use fzr_core::Chunk;
@@ -62,6 +62,13 @@ macro_rules! engine {
             }
         }
 
+        impl $name {
+            #[target_feature(enable = $features)]
+            unsafe fn finish_batch(&self, job: &Job<Self>, s: &mut Scratch, batch: usize) {
+                unsafe { s.finish(job, batch) }
+            }
+        }
+
         impl Front for $name {
             #[inline(always)]
             unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
@@ -83,11 +90,15 @@ macro_rules! engine {
 
         impl Engine for $name {
             const N: usize = <$lanes>::N;
-            const PREV: bool = <$codes as Decode<$lanes>>::PREV;
+            const PAIRS: bool = <$codes as Decode<$lanes>>::PAIRS;
             #[inline(always)]
             unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64 {
                 #[allow(unused_unsafe)]
                 unsafe { $with_signature(sigs, sig) }
+            }
+            #[inline(always)]
+            unsafe fn finish(&self, job: &Job<Self>, s: &mut Scratch, batch: usize) {
+                unsafe { self.finish_batch(job, s, batch) }
             }
             #[inline(always)]
             unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> u64 {

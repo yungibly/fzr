@@ -248,9 +248,13 @@ pub struct Baseline;
 
 /// One vector operation, spelled out as a loop.
 macro_rules! each {
-    (|$i:ident| $e:expr) => {
-        std::array::from_fn(|$i| $e)
-    };
+    (|$i:ident| $e:expr) => {{
+        let mut v = [0; 16];
+        for $i in 0..16 {
+            v[$i] = $e;
+        }
+        v
+    }};
 }
 type V16 = [u8; 16];
 const fn all_if(b: bool) -> u8 {

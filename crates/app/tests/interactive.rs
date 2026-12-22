@@ -185,11 +185,11 @@ fn reload_replaces_the_items() {
     s.keys(CTRL_A);
     s.see("3/3");
     s.see("> 1");
-    if is_fzf() {
-        // It can get stuck when one reload follows another at once.
-        s.pump_for(Duration::from_millis(200));
-    }
     s.keys(CTRL_B);
+    if is_fzf() {
+        // It never loads the items if the query changes at once.
+        s.pump_for(Duration::from_millis(50));
+    }
     s.keys(BACKSPACE);
     // Still the old items while the new ones are on their way.
     s.see("3/3");
