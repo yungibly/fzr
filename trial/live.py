@@ -28,7 +28,7 @@ class Session:
         self.screen = pyte.Screen(120, 40); self.stream = pyte.ByteStream(self.screen)
     def counter(self):
         for row in reversed(self.screen.display):
-            if m := re.match(r'\s*(\d+/\d+)\s*$', row): return m[1]
+            if m := re.match(r'\s*(\d+/\d+)( \(\d+%\))?\s*$', row): return m[1]
     def wait(self, text, since, limit=float(os.environ.get('LIMIT', 30))):
         """Time until the counter shows `text`: when those bytes came, not when we were done with them."""
         while True:

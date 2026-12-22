@@ -43,12 +43,6 @@ jobs:
             n=${r#*/}; git clone -q --bare --depth 1 --filter=blob:none https://github.com/$r.git $n && git -C $n ls-tree -r --name-only HEAD | sed "s|^|$n/|" >> ../all.txt || echo "no $r"
           done
           cd ..; wc all.txt
-      - name: Kernel, four vectors at a time against one
-        run: |
-          uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu 2>/dev/null || lscpu | grep -E "Model name|^CPU\(s\)"
-          for i in 1 2 3; do for k in four one; do echo "== $k"; trial/bin/$k trial/all.txt Neon | tail -16; done; done
-      - name: Whole runs
-        run: trial/filter.sh trial/all.txt 7 trial/bin/fzr trial/bin/fzf
       - name: From key press to screen
         if: always()
-        run: LIMIT=60 python3 trial/live.py trial/all.txt 5 fzr=$PWD/trial/bin/fzr one=$PWD/trial/bin/fzr-one fzf=$PWD/trial/bin/fzf
+        run: sysctl -n machdep.cpu.brand_string hw.ncpu; LIMIT=60 python3 trial/live.py trial/all.txt 9 fzr=$PWD/trial/bin/fzr fzf=$PWD/trial/bin/fzf
