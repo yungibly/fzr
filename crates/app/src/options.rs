@@ -215,7 +215,8 @@ pub struct Options {
     pub read0: bool,
     pub ansi: bool,
     pub sync: bool,
-    pub walker: Walker,
+    /// What `--walker` says.
+    pub walker: Option<Walker>,
     pub walker_root: Vec<PathBuf>,
     pub walker_skip: Vec<String>,
     pub ignore_files: bool,
@@ -339,7 +340,7 @@ impl Default for Options {
             read0: false,
             ansi: false,
             sync: false,
-            walker: Walker { files: true, dirs: false, hidden: true, follow: true },
+            walker: None,
             walker_root: vec![PathBuf::from(".")],
             walker_skip: vec![".git".into(), "node_modules".into()],
             ignore_files: true,
@@ -959,7 +960,7 @@ impl Options {
             "--sync" => self.sync = true,
             "--no-sync" | "--async" => self.sync = false,
             "--walker" => {
-                self.walker = parse_walker(&a.required("walker options required [file][,dir][,follow][,hidden]")?)?
+                self.walker = Some(parse_walker(&a.required("walker options required [file][,dir][,follow][,hidden]")?)?)
             }
             "--walker-root" => {
                 let mut roots: Vec<PathBuf> = a.value.take().map(PathBuf::from).into_iter().collect();

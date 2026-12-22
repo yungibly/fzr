@@ -233,8 +233,15 @@ impl Load {
     }
 }
 
-pub fn walk_options(o: &Options) -> WalkOptions {
-    let options::Walker { files, dirs, hidden, follow } = o.walker;
+/// `contents` is for searching in files. By default, that does not follow
+/// symbolic links, to find each line once.
+pub fn walk_options(o: &Options, contents: bool) -> WalkOptions {
+    let options::Walker { files, dirs, hidden, follow } = o.walker.unwrap_or(options::Walker {
+        files: true,
+        dirs: false,
+        hidden: true,
+        follow: !contents,
+    });
     WalkOptions {
         roots: o.walker_root.clone(),
         files,
@@ -262,7 +269,7 @@ pub fn default_input(stdin_is_tty: bool, o: &Options) -> Input {
     }
     match default_command() {
         Some(command) => Input::Command(Job::new(command.into_vec())),
-        None => Input::Walk(walk_options(o)),
+        None => Input::Walk(walk_options(o, false)),
     }
 }
 

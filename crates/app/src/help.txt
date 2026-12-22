@@ -29,6 +29,7 @@ Usage: fzr [options]
     --grep[=OPTS]            Search the contents of files as you type. ctrl-g
                              switches between that and filtering the results.
                              [regex][,word][,max=N] (max: matches per file)
+                             Does not follow symbolic links, unless --walker says so.
 
   INPUT/OUTPUT
     --read0                  Read input delimited by ASCII NUL characters
