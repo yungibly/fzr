@@ -194,3 +194,19 @@ fn shells_ask_for_a_popup_in_place_of_fzf_tmux() {
         }
     }
 }
+
+/// A click is a press and a release.
+#[test]
+fn the_last_action_before_a_click_is_one_of_the_mouse() {
+    let mut s = Session::start(
+        "seq 9 | $FZR --header head --footer foot --style full --bind 'a:up' \
+         --bind 'click-header,click-footer:execute-silent:echo $FZF_ACTION >> actions'",
+    );
+    s.see("9/9");
+    let row = |s: &Session, text: &str| s.term.text().iter().position(|r| r.contains(text)).unwrap() + 1;
+    for (text, seen) in [("head", "mouse\n"), ("foot", "mouse\nmouse\n")] {
+        let at = format!("\x1b[<0;6;{}", row(&s, text));
+        s.keys(&format!("a{at}M{at}m"));
+        s.see_file("actions", seen);
+    }
+}

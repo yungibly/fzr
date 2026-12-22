@@ -28,16 +28,29 @@ pub struct Mouse {
     at: (i32, i32),
     /// The item under the last press, and when that was.
     item: Option<(Instant, usize)>,
+    /// Whether the last event has been left to what is bound to it.
+    passed_on: bool,
 }
 
 impl App {
     fn gesture(&mut self, g: Gesture) {
+        self.mouse.passed_on = true;
         if let Some(list) = self.keymap.get(Trigger::Mouse(g)).cloned() {
             self.run(&list);
         }
     }
 
     pub fn on_mouse(&mut self, m: tui::Mouse) {
+        self.mouse.passed_on = false;
+        self.follow(m);
+        // To press the button is an action of its own to what is bound to a
+        // click.
+        if !self.mouse.passed_on {
+            self.s.action_name = "mouse".to_owned();
+        }
+    }
+
+    fn follow(&mut self, m: tui::Mouse) {
         let (x, y) = (m.x, m.y);
         let shifted = m.mods != Mods::NONE;
         let preview = self.s.areas.preview;
@@ -205,6 +218,7 @@ impl App {
     }
 
     fn run_bound(&mut self, e: Event) {
+        self.mouse.passed_on = true;
         if let Some(list) = self.keymap.get(Trigger::Event(e)).cloned() {
             self.run(&list);
         }
