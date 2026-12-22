@@ -85,6 +85,10 @@ impl Part {
     }
 }
 
+pub fn is_ascii(chunk: &Chunk, i: usize) -> bool {
+    chunk.meta().non_ascii[i / 64] >> (i % 64) & 1 == 0
+}
+
 #[inline(always)]
 pub fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
     for (w, &word) in bits.iter().enumerate() {
@@ -178,14 +182,14 @@ impl Names {
         let known = &self.0[i];
         let mut name = known.load(Ordering::Relaxed);
         if name == 0 {
-            let text = chunk.text(i);
-            name = match memchr::memrchr2(b'/', b'\\', text) {
-                Some(slash) if text.is_ascii() => {
-                    let bits = &*SIGNATURE_BITS;
-                    text[slash..].iter().fold(0, |sig, &b| sig | bits[b as usize])
-                }
-                _ => !0,
-            };
+            let bits = &*SIGNATURE_BITS;
+            let slash = chunk.text(i).iter().rposition(|&b| {
+                name |= bits[b as usize];
+                matches!(b, b'/' | b'\\')
+            });
+            if slash.is_none() || !is_ascii(chunk, i) {
+                name = !0;
+            }
             known.store(name, Ordering::Relaxed);
         }
         sig & !name != 0
@@ -253,7 +257,16 @@ pub fn search(
             kernel.run(chunk, (!all).then_some(&w.candidates), &mut w.kernel, &mut w.hits);
             w.matched.clear();
             w.matched.resize(words, 0);
-            w.hits.iter().for_each(|h| w.matched[h.item as usize / 64] |= 1 << (h.item % 64));
+            let (mut at, mut word) = (0, 0);
+            for h in &w.hits {
+                let next = h.item as usize / 64;
+                if next != at {
+                    w.matched[at] = word;
+                    (at, word) = (next, 0);
+                }
+                word |= 1 << (h.item % 64);
+            }
+            w.matched[at] = word;
             let ranked = query.is_ranked();
             let scores = if ranked { w.hits.iter().map(|h| h.score).collect() } else { Vec::new() };
             Part::new(&w.matched, scores)
@@ -269,7 +282,7 @@ pub fn search(
 /// Whether fzf uses the dynamic programming algorithm. Longer items go to the
 /// scalar code: their scores can be negative, and depend on the direction of
 /// the search.
-fn fits_v2(text: usize, needle: usize) -> bool {
+pub fn fits_v2(text: usize, needle: usize) -> bool {
     text * needle <= V2_MAX_CELLS && needle <= V2_MAX_PATTERN
 }
 
@@ -434,22 +447,7 @@ fn search_term(
             kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
             w.hits.iter().for_each(|h| hit(h.item as usize, h.score as i64, left));
         }
-        Fast::Twice(kernel, scan) if scored => {
-            w.hits.clear();
-            kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
-            mask.fill(0);
-            let score = |bonus: i16| (SCORE_MATCH + bonus * FIRST_CHAR_MULTIPLIER) as u16;
-            let unsure = score(BONUS_BOUNDARY)..score(scan.top_bonus(algo));
-            for h in &w.hits {
-                if unsure.contains(&h.score) {
-                    mask[h.item as usize / 64] |= 1 << (h.item % 64);
-                } else {
-                    hit(h.item as usize, h.score as i64, left);
-                }
-            }
-            scan.scan(algo, text, mask, scored, &mut |i, score| hit(i, score, left));
-        }
-        Fast::Scan(scan) | Fast::Twice(_, scan) => {
+        Fast::Scan(scan) => {
             scan.scan(algo, text, mask, scored, &mut |i, score| hit(i, score, left));
         }
         Fast::Single => ascii_left = true,
@@ -485,7 +483,7 @@ pub fn cost(kind: Kind, fast: &Fast) -> f32 {
     match (kind, fast) {
         (Kind::Prefix | Kind::Suffix | Kind::Equal, _) => 1.0,
         (_, Fast::Scan(_)) => 2.0,
-        (_, Fast::Kernel(_) | Fast::Twice(..)) => 6.0,
+        (_, Fast::Kernel(_)) => 6.0,
         (_, Fast::Never) => 1.0,
         (_, Fast::Single) => 40.0,
     }
