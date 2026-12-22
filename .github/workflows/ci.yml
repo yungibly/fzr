@@ -1,28 +1,52 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  test:
+  speed:
     strategy:
       fail-fast: false
       matrix:
-        # x86-64 Linux, ARM Linux and Apple silicon.
-        os: [macos-14, macos-15, macos-26, macos-15-intel]
+        os: [ubuntu-24.04-arm, macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 40
+    env:
+      # This branch only: times fzr and fzf on real ARM machines.
+      GOTOOLCHAIN: auto
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - run: cargo test --workspace --locked --profile bench --no-fail-fast
+      - name: Programs
+        run: |
+          python3 -m pip install -q pyte
+          GOBIN=$PWD/trial/bin go install github.com/junegunn/fzf@v0.76.0
+          export CARGO_PROFILE_BENCH_LTO=fat CARGO_PROFILE_BENCH_CODEGEN_UNITS=1
+          cargo build --release --locked && cp target/release/fzr trial/bin/fzr
+          cargo build --profile bench --locked -p fzr-matcher --example kernel && cp target/release/examples/kernel trial/bin/four
+          sed -i.bak 's/const WAYS: usize = 4;/const WAYS: usize = 1;/' crates/matcher/src/kernel/neon.rs
+          cargo build --profile bench --locked -p fzr-matcher --example kernel && cp target/release/examples/kernel trial/bin/one
+          cmp trial/bin/one trial/bin/four && exit 1
+          cargo build --release --locked && cp target/release/fzr trial/bin/fzr-one
+          trial/bin/fzf --version; ls -l trial/bin
+      - name: Paths of real repositories
+        run: |
+          mkdir trial/repos && cd trial/repos
+          for r in chromium/chromium torvalds/linux llvm/llvm-project gcc-mirror/gcc rust-lang/rust NixOS/nixpkgs WebKit/WebKit; do
+            n=${r#*/}; git clone -q --bare --depth 1 --filter=blob:none https://github.com/$r.git $n && git -C $n ls-tree -r --name-only HEAD | sed "s|^|$n/|" >> ../all.txt || echo "no $r"
+          done
+          cd ..; wc all.txt
+      - name: Kernel, four vectors at a time against one
+        run: |
+          uname -m; sysctl -n machdep.cpu.brand_string hw.ncpu 2>/dev/null || lscpu | grep -E "Model name|^CPU\(s\)"
+          for i in 1 2 3; do for k in four one; do echo "== $k"; trial/bin/$k trial/all.txt Neon | tail -16; done; done
+      - name: Whole runs
+        run: trial/filter.sh trial/all.txt 7 trial/bin/fzr trial/bin/fzf
+      - name: From key press to screen
+        if: always()
+        run: LIMIT=60 python3 trial/live.py trial/all.txt 5 fzr=$PWD/trial/bin/fzr one=$PWD/trial/bin/fzr-one fzf=$PWD/trial/bin/fzf

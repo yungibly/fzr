@@ -113,3 +113,23 @@ fn version_and_help() {
     let help = out("$FZR --help", "");
     assert!(help.contains("--grep") && help.contains("--filter"));
 }
+
+#[test]
+fn contents_behind_links_are_found_once() {
+    let dir = Dir::new();
+    dir.write("tree/real/a", "needle\n");
+    std::os::unix::fs::symlink("real", dir.path().join("tree/link")).unwrap();
+    std::os::unix::fs::symlink("real/a", dir.path().join("tree/b")).unwrap();
+    std::os::unix::fs::symlink("tree", dir.path().join("root")).unwrap();
+    let grep = |options: &str| {
+        let (code, out, err) = run_in(&dir, &format!("$FZR --grep {options} -f needle"), b"");
+        assert_eq!((code, &err[..]), (0, ""), "{options}");
+        let mut files: Vec<_> = out.lines().filter_map(|l| Some(l.split_once(':')?.0.to_owned())).collect();
+        files.sort();
+        files.join(" ")
+    };
+    assert_eq!(grep("--walker-root tree"), "tree/real/a");
+    assert_eq!(grep("--walker-root tree --walker file,follow"), "tree/b tree/link/a tree/real/a");
+    // One that is named is searched all the same.
+    assert_eq!(grep("--walker-root root"), "root/real/a");
+}

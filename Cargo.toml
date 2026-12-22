@@ -6,6 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+rust-version = "1.95"
 
 [workspace.dependencies]
 fzr-core = { path = "crates/core" }
@@ -23,10 +24,12 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-debug = 1
+strip = true
 
 # Same code generation as release minus the slow link; use it while iterating.
 [profile.bench]
 inherits = "release"
+strip = false
+debug = 1
 lto = "thin"
 codegen-units = 16
