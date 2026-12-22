@@ -2,7 +2,7 @@
 use crate::{Isa, Kernel, Scratch};
 use fzr_core::kernel::*;
 use fzr_core::kernel_harness::verify;
-use fzr_core::{Chunk, ChunkBuilder, Store};
+use fzr_core::{Chunk, ChunkBuilder, ItemSpan, Store};
 use std::sync::Arc;
 
 macro_rules! isa_tests {
@@ -27,6 +27,12 @@ macro_rules! isa_tests {
             }
         }
         #[test]
+        fn mixed_lengths() {
+            if $isa.available() {
+                (1..=300).for_each(|seed| mixed($isa, seed));
+            }
+        }
+        #[test]
         fn scores_from_fzf() {
             if $isa.available() {
                 golden($isa);
@@ -48,6 +54,57 @@ fn chunk(items: &[&[u8]]) -> Arc<Chunk> {
     items.iter().for_each(|i| b.push(i));
     store.push(b);
     store.snapshot().chunks[0].clone()
+}
+
+/// Chunks of items whose lengths range from 0 to beyond every limit that code
+/// treats differently, with text between them that belongs to none, and
+/// candidates from all to hardly any.
+fn mixed(isa: Isa, seed: u64) {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % below
+    };
+    const TEXT: &[u8] = b"abABc/_ .xyzZ019-";
+    let pattern: &[&[u8]] = &[
+        b"a", b"/", b"ab", b"aa", b"a/b", b"abc", b"abca", b"abc/", b"xyz1", b"abcab", b"a-b_c/x",
+        b"abcabcabcabcabcabc", b"xyz/abc/xyz/abc/xyz/abc/xyz/abc/xyz/abc",
+    ];
+    let p = FuzzyPattern {
+        bytes: pattern[random(pattern.len())].into(),
+        case_sensitive: random(2) == 0,
+        tables: Tables::new([Scheme::Default, Scheme::Path, Scheme::History][random(3)]),
+    };
+    // Few characters of the pattern among many others, or the reverse.
+    let share = [1, 5, 50, 100][random(4)];
+    let longest = [40, 300, 1200, 60_000][random(4)];
+    let (mut text, mut items) = (Vec::new(), Vec::new());
+    for _ in 0..random(if longest > 2000 { 30 } else { 500 }) {
+        let filler = if random(4) == 0 { random(200) } else { 0 };
+        text.extend((0..filler).map(|_| TEXT[random(TEXT.len())]));
+        let len = if random(20) == 0 { random(longest) } else { random(longest.min(100)) };
+        items.push(ItemSpan { off: text.len() as u32, len: len as u32 });
+        for _ in 0..len {
+            let from = if random(100) < share { &p.bytes[..] } else { TEXT };
+            text.push(from[random(from.len())]);
+        }
+    }
+    let (n, store) = (items.len(), Store::new());
+    store.push(ChunkBuilder::from_block(text, items));
+    let Some(c) = store.snapshot().chunks.first().cloned() else { return };
+    let few = [1, 2, 64, 200][random(4)];
+    let candidates: Vec<u64> =
+        (0..n.div_ceil(64)).map(|_| (0..64).fold(0, |b, i| b | u64::from(random(few) == 0) << i)).collect();
+    let want: Vec<Hit> = (0..n)
+        .filter(|i| candidates[i / 64] >> (i % 64) & 1 == 1)
+        .filter_map(|i| Some(Hit { item: i as u32, score: reference_score(&p, c.text(i))? }))
+        .collect();
+    let mut out = Vec::new();
+    Kernel::with_isa(&p, isa).run(&c, Some(&candidates), &mut Scratch::default(), &mut out);
+    let wrong = out.iter().zip(&want).find(|(a, b)| a != b);
+    let pattern = String::from_utf8_lossy(&p.bytes);
+    assert_eq!(wrong, None, "{isa:?} seed {seed} pattern {pattern:?}");
+    assert_eq!(out.len(), want.len(), "{isa:?} seed {seed} pattern {pattern:?}");
 }
 
 /// Checks scores that fzf itself gave. FZR_GOLDEN names a file with more.

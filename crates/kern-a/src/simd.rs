@@ -85,14 +85,14 @@ pub trait Simd: Copy + 'static {
     unsafe fn select(m: Self::M, a: Self::V, b: Self::V) -> Self::V;
     /// Lane-wise `m ? a : 0`.
     unsafe fn keep(m: Self::M, a: Self::V) -> Self::V;
-    /// The value 1, in a way the compiler cannot see: it replaces masked
-    /// additions of a known 1 with a slower sequence.
+    /// The value 1, in a way the compiler cannot see: with a known 1 it finds
+    /// a slower way to do `inc_equal`.
     #[inline(always)]
     unsafe fn one() -> Self::V {
         unsafe { Self::splat(std::hint::black_box(1)) }
     }
-    /// Adds `one` in the lanes of `m`.
-    unsafe fn inc(m: Self::M, a: Self::V, one: Self::V) -> Self::V;
+    /// Adds `one` to `a` where `b == c`.
+    unsafe fn inc_equal(a: Self::V, b: Self::V, c: Self::V, one: Self::V) -> Self::V;
     /// Bit i is lane i.
     unsafe fn bits(m: Self::M) -> u64;
     unsafe fn largest(v: Self::V) -> u8;

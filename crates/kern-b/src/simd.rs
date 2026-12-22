@@ -89,8 +89,8 @@ pub trait Simd: Copy + 'static {
 
     /// The bits of each set where `mask` has any, moved together.
     #[inline(always)]
-    unsafe fn extract(sets: [u64; 3], mut mask: u64) -> [u64; 3] {
-        let mut to = [0; 3];
+    unsafe fn extract<const K: usize>(sets: [u64; K], mut mask: u64) -> [u64; K] {
+        let mut to = [0; K];
         let mut bit = 1;
         while mask != 0 {
             let i = mask.trailing_zeros();

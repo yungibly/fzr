@@ -79,8 +79,11 @@ impl Simd for Avx512 {
         out
     }
     #[inline(always)]
-    unsafe fn extract([a, b, c]: [u64; 3], mask: u64) -> [u64; 3] {
-        unsafe { [_pext_u64(a, mask), _pext_u64(b, mask), _pext_u64(c, mask)] }
+    unsafe fn extract<const K: usize>(mut sets: [u64; K], mask: u64) -> [u64; K] {
+        for s in &mut sets {
+            *s = unsafe { _pext_u64(*s, mask) };
+        }
+        sets
     }
     #[inline(always)]
     unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
@@ -356,8 +359,11 @@ impl Simd for Avx2 {
         set
     }
     #[inline(always)]
-    unsafe fn extract([a, b, c]: [u64; 3], mask: u64) -> [u64; 3] {
-        unsafe { [_pext_u64(a, mask), _pext_u64(b, mask), _pext_u64(c, mask)] }
+    unsafe fn extract<const K: usize>(mut sets: [u64; K], mask: u64) -> [u64; K] {
+        for s in &mut sets {
+            *s = unsafe { _pext_u64(*s, mask) };
+        }
+        sets
     }
     #[inline(always)]
     unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {

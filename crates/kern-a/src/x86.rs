@@ -118,8 +118,9 @@ impl Simd for Avx512 {
         unsafe { _mm512_maskz_mov_epi8(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: __mmask64, a: __m512i, one: __m512i) -> __m512i {
-        unsafe { _mm512_mask_add_epi8(a, m, a, one) }
+    unsafe fn inc_equal(a: __m512i, b: __m512i, c: __m512i, one: __m512i) -> __m512i {
+        // Two cycles less than with a mask.
+        unsafe { _mm512_add_epi8(a, _mm512_subs_epu8(one, _mm512_xor_si512(b, c))) }
     }
     #[inline(always)]
     unsafe fn bits(m: __mmask64) -> u64 {
@@ -374,8 +375,8 @@ macro_rules! no_mask_registers {
                 unsafe { $and(m, a) }
             }
             #[inline(always)]
-            unsafe fn inc(m: $v, a: $v, _: $v) -> $v {
-                unsafe { $sub(a, m) }
+            unsafe fn inc_equal(a: $v, b: $v, c: $v, _: $v) -> $v {
+                unsafe { $sub(a, Self::eq(b, c)) }
             }
             #[inline(always)]
             unsafe fn bits(m: $v) -> u64 {

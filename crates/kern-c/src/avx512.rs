@@ -1,9 +1,10 @@
 //! AVX-512 with the byte permutations of VBMI and VBMI2 (Ice Lake, Zen 4).
-use crate::front::{AHEAD, BATCH_OF, Front, Group, List, Stream, mask};
+use crate::front::{AHEAD, BATCH_OF, Front, Group, List, ROOM, Stream, mask};
 use crate::lanes::{Decode, Lanes, MAX_COLS, MAX_ROWS};
 use crate::plan::Plan;
-use fzr_core::kernel::{LOWER, UPPER};
+use fzr_core::kernel::{Hit, LOWER, UPPER};
 use std::arch::x86_64::*;
+use std::mem::offset_of;
 
 /// 64 lanes, with truth values in mask registers.
 #[derive(Clone, Copy)]
@@ -58,8 +59,15 @@ impl Lanes for L64 {
         unsafe { _mm512_shuffle_epi8(table, i) }
     }
     #[inline(always)]
-    unsafe fn lookup64(table: &[u8; 64], _: usize, i: __m512i) -> __m512i {
-        unsafe { _mm512_permutexvar_epi8(i, Self::load(table.as_ptr())) }
+    unsafe fn lookup64(table: &[u8; 64], n: usize, i: __m512i) -> __m512i {
+        unsafe {
+            if n <= 16 {
+                // Has its result two cycles earlier.
+                let table = _mm_loadu_si128(table.as_ptr().cast());
+                return _mm512_shuffle_epi8(_mm512_broadcast_i32x4(table), i);
+            }
+            _mm512_permutexvar_epi8(i, Self::load(table.as_ptr()))
+        }
     }
     #[inline(always)]
     unsafe fn none() -> __mmask64 {
@@ -118,8 +126,12 @@ impl Lanes for L64 {
         unsafe { _mm512_mask_max_epu8(c, m, a, b) }
     }
     #[inline(always)]
-    unsafe fn count(a: __m512i, m: __mmask64) -> __m512i {
-        unsafe { _mm512_mask_sub_epi8(a, m, a, _mm512_set1_epi8(-1)) }
+    unsafe fn count(a: __m512i, x: __m512i, y: __m512i) -> __m512i {
+        // Going through a mask register would take longer.
+        unsafe {
+            let other = _mm512_xor_si512(x, y);
+            _mm512_add_epi8(a, _mm512_subs_epu8(_mm512_set1_epi8(1), other))
+        }
     }
     #[inline(always)]
     unsafe fn any(m: __mmask64) -> bool {
@@ -402,7 +414,6 @@ impl Front for Codes {
         let count = g.items.len();
         assert!(count <= 64);
         unsafe {
-            let set = |x: usize| _mm512_set1_epi32(x as i32);
             // Where each item starts, and the block and bit it ends at.
             let (mut offs, mut words, mut bits) = ([0u32; 64], [0u32; 64], [0u32; 64]);
             for i in (0..count).step_by(16) {
@@ -428,7 +439,8 @@ impl Front for Codes {
             let rank = |word: usize, bit: u32| {
                 // Volatile, or the compiler would vectorize this too.
                 let hits = s.hits.as_ptr().add(word).read_volatile();
-                (*s.ranks.as_ptr().add(word) + _bzhi_u64(hits, bit).count_ones(), hits)
+                let before = hits & !(!0 << bit);
+                (*s.ranks.as_ptr().add(word) + before.count_ones(), hits)
             };
             ends[0] = rank(offs[0] as usize / 64, offs[0] % 64).0;
             if g.layout.gap == 0 {
@@ -468,17 +480,21 @@ impl Front for Codes {
                     set(g.base + i),
                     _mm512_cvtepu8_epi32(_mm_loadu_si128(COUNT.as_ptr().cast())),
                 );
-                let put = |to: *mut u32, v| {
-                    _mm512_storeu_si512(to.cast(), _mm512_maskz_compress_epi32(fits, v))
-                };
-                put(list.ids.as_mut_ptr().add(n), id);
-                put(list.shapes.as_mut_ptr().add(n), shape);
-                put(list.starts.as_mut_ptr().add(n), start);
+                let [ids, shapes, starts] = [&mut list.ids, &mut list.shapes, &mut list.starts]
+                    .map(|to| to.as_mut_ptr().add(n).cast());
+                _mm512_storeu_si512(ids, _mm512_maskz_compress_epi32(fits, id));
+                _mm512_storeu_si512(shapes, _mm512_maskz_compress_epi32(fits, shape));
+                _mm512_storeu_si512(starts, _mm512_maskz_compress_epi32(fits, start));
                 n += fits.count_ones() as usize;
             }
             Some(n)
         }
     }
+}
+
+#[inline(always)]
+unsafe fn set(x: usize) -> __m512i {
+    unsafe { _mm512_set1_epi32(x as i32) }
 }
 
 static EVEN: [i32; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
@@ -493,6 +509,45 @@ static BATCH_OF_FOURS: [u16; 32] = {
     }
     t
 };
+
+/// See `Engine::hits`.
+///
+/// # Safety
+/// As there.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+#[inline]
+pub unsafe fn hits(scores: &[u16], base: usize, to: *mut Hit) -> usize {
+    const { assert!(size_of::<Hit>() == 8 && ROOM >= 8) };
+    let item_at = _mm_cvtsi32_si128(8 * offset_of!(Hit, item) as i32);
+    let score_at = _mm_cvtsi32_si128(8 * offset_of!(Hit, score) as i32);
+    let mut n = 0;
+    for (i, s) in scores.chunks(8).enumerate() {
+        let k = (0xFFu32 >> (8 - s.len())) as u8;
+        // SAFETY: reads only the `s.len()` elements whose mask bit is set, and
+        // writes 8 hits at most `8 * i` behind `to`.
+        unsafe {
+            // Masked loads of 16-bit elements need another extension.
+            let s = if k == 0xFF {
+                _mm_loadu_si128(s.as_ptr().cast())
+            } else {
+                let mut t = [0u16; 8];
+                t[..s.len()].copy_from_slice(s);
+                _mm_loadu_si128(t.as_ptr().cast())
+            };
+            let score = _mm512_cvtepu16_epi64(s);
+            let item = _mm512_cvtepu8_epi64(_mm_loadl_epi64(COUNT.as_ptr().cast()));
+            let item = _mm512_add_epi64(item, _mm512_set1_epi64((base + 8 * i) as i64));
+            let hit = _mm512_or_si512(
+                _mm512_sll_epi64(item, item_at),
+                _mm512_sll_epi64(score, score_at),
+            );
+            let some = _mm512_test_epi64_mask(score, score);
+            _mm512_storeu_si512(to.add(n).cast(), _mm512_maskz_compress_epi64(some, hit));
+            n += some.count_ones() as usize;
+        }
+    }
+    n
+}
 
 /// The items of a group of 64 whose signature has all of `sig`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]

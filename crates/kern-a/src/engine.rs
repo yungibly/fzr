@@ -327,18 +327,59 @@ unsafe fn folded<S: Simd>(p: &Plan, raw: S::V) -> S::V {
     }
 }
 
-/// The pattern character that follows `state` matched ones.
-#[inline(always)]
-unsafe fn next_char<S: Simd>(tables: &[[u8; 16]], state: S::V) -> S::V {
-    // SAFETY: the caller vouches for S.
-    unsafe {
-        let mut c = S::lut(S::table(&tables[0]), S::add(state, S::splat(S::INDEX_BIAS)));
-        for (k, t) in tables.iter().enumerate().skip(1) {
-            let first = 16 * k as u8;
-            let i = S::add(state, S::splat(S::INDEX_BIAS.wrapping_sub(first)));
-            c = S::select(S::gt(state, S::splat(first - 1)), S::lut(S::table(t), i), c);
+/// A walk along the text that takes each pattern character where it first can.
+/// Its state is the number of characters taken plus `Simd::INDEX_BIAS`. T is
+/// what [`tables`] gives for the pattern.
+struct Walk<'a, S: Simd, const T: usize> {
+    /// `Plan::forward` or `Plan::backward`.
+    tables: &'a [[u8; 16]],
+    one: S::V,
+}
+
+/// 1 or 2 if so many tables hold the pattern's characters and at least one
+/// byte that is not in the text, 3 for others. A pattern of 16 needs no such
+/// byte: `Simd::lut` gives 0 after the first table.
+fn tables(p: &Plan) -> usize {
+    match p.pattern.len() {
+        ..=16 => 1,
+        17..=31 => 2,
+        _ => 3,
+    }
+}
+
+impl<'a, S: Simd, const T: usize> Walk<'a, S, T> {
+    /// The walk and its first state.
+    #[inline(always)]
+    unsafe fn new(tables: &'a [[u8; 16]]) -> (Self, S::V) {
+        // SAFETY: the caller vouches for S.
+        unsafe { (Walk { tables, one: S::one() }, S::splat(S::INDEX_BIAS)) }
+    }
+    #[inline(always)]
+    unsafe fn next(&self, state: S::V, text: S::V) -> S::V {
+        // SAFETY: the caller vouches for S.
+        unsafe {
+            let mut c = S::lut(S::table(&self.tables[0]), state);
+            if T == 2 {
+                // From one table to the next, INDEX_BIAS makes bit 7 change.
+                let by = if S::INDEX_BIAS == 0 { 16 } else { 128 };
+                let i = S::sub(state, S::splat(by));
+                c = S::or(c, S::lut(S::table(&self.tables[1]), i));
+            } else if T > 2 {
+                let taken = Self::taken(state);
+                for (k, table) in self.tables.iter().enumerate().skip(1) {
+                    let first = 16 * k as u8;
+                    let i = S::sub(state, S::splat(first));
+                    let here = S::gt(taken, S::splat(first - 1));
+                    c = S::select(here, S::lut(S::table(table), i), c);
+                }
+            }
+            S::inc_equal(state, c, text, self.one)
         }
-        c
+    }
+    #[inline(always)]
+    unsafe fn taken(state: S::V) -> S::V {
+        // SAFETY: the caller vouches for S.
+        unsafe { S::sub(state, S::splat(S::INDEX_BIAS)) }
     }
 }
 
@@ -347,22 +388,38 @@ unsafe fn next_char<S: Simd>(tables: &[[u8; 16]], state: S::V) -> S::V {
 unsafe fn scan<S: Simd, const KEEP: bool>(i: &Input, c: Option<&Columns>) -> u64 {
     // SAFETY: the caller vouches for S and made `c` for this group.
     unsafe {
+        match tables(i.plan) {
+            1 => scan_with::<S, KEEP, 1>(i, c),
+            2 => scan_with::<S, KEEP, 2>(i, c),
+            _ => scan_with::<S, KEEP, 3>(i, c),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_with<S: Simd, const KEEP: bool, const T: usize>(
+    i: &Input,
+    c: Option<&Columns>,
+) -> u64 {
+    // SAFETY: as in `scan`.
+    unsafe {
         let p = i.plan;
-        let (mut state, one) = (S::splat(0), S::one());
+        let (walk, mut state) = Walk::<S, T>::new(&p.forward);
         for at in (0..i.group.longest).step_by(BLOCK) {
             let raw = i.block::<S>(at);
             for (k, &raw) in raw.iter().enumerate() {
                 let t = folded::<S>(p, raw);
-                state = S::inc(S::eq(t, next_char::<S>(&p.forward, state)), state, one);
+                state = walk.next(state, t);
                 if let (true, Some(c)) = (KEEP, c) {
                     let j = (at + k) * S::LANES;
                     S::store(c.raw.add(j), raw);
                     S::store(c.text.add(j), t);
-                    S::store(c.state.add(j), state);
+                    S::store(c.state.add(j), Walk::<S, T>::taken(state));
                 }
             }
         }
-        S::bits(S::eq(state, S::splat(p.pattern.len() as u8))) & i.lanes()
+        let taken = Walk::<S, T>::taken(state);
+        S::bits(S::eq(taken, S::splat(p.pattern.len() as u8))) & i.lanes()
     }
 }
 
@@ -376,6 +433,18 @@ struct Band {
 #[inline(always)]
 unsafe fn band<S: Simd>(i: &Input, c: &Columns, lanes: S::V) -> Band {
     // SAFETY: the caller vouches for S and `scan` filled `c`.
+    unsafe {
+        match tables(i.plan) {
+            1 => band_with::<S, 1>(i, c, lanes),
+            2 => band_with::<S, 2>(i, c, lanes),
+            _ => band_with::<S, 3>(i, c, lanes),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn band_with<S: Simd, const T: usize>(i: &Input, c: &Columns, lanes: S::V) -> Band {
+    // SAFETY: as in `band`.
     unsafe {
         let m = i.plan.pattern.len();
         let columns = i.group.longest.next_multiple_of(BLOCK);
@@ -393,16 +462,17 @@ unsafe fn band<S: Simd>(i: &Input, c: &Columns, lanes: S::V) -> Band {
         if m < BOUND_ABOVE {
             return band;
         }
-        let (mut state, one) = (S::splat(0), S::one());
+        let (walk, mut state) = Walk::<S, T>::new(&i.plan.backward);
         let mut left = 0;
         let mut j = columns;
         while left < m {
             for _ in 0..STEP {
                 j -= 1;
                 let t = S::load(c.text.add(j * S::LANES));
-                state = S::inc(S::eq(t, next_char::<S>(&i.plan.backward, state)), state, one);
+                state = walk.next(state, t);
             }
-            let most = S::largest(S::and(state, lanes)) as usize;
+            let taken = Walk::<S, T>::taken(state);
+            let most = S::largest(S::and(taken, lanes)) as usize;
             while left < most {
                 // The last `left + 1` characters fit in from some column in
                 // `j..j + STEP`. The row before those needs no column from

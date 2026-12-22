@@ -132,8 +132,8 @@ impl Lanes for L32 {
         unsafe { Self::select(m, Self::max(a, b), c) }
     }
     #[inline(always)]
-    unsafe fn count(a: __m256i, m: __m256i) -> __m256i {
-        unsafe { _mm256_sub_epi8(a, m) }
+    unsafe fn count(a: __m256i, x: __m256i, y: __m256i) -> __m256i {
+        unsafe { _mm256_sub_epi8(a, _mm256_cmpeq_epi8(x, y)) }
     }
     #[inline(always)]
     unsafe fn any(m: __m256i) -> bool {

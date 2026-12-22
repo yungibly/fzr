@@ -57,8 +57,6 @@ pub struct Tables {
     near: Aligned<64>,
     far: Aligned<64>,
     renew: Aligned<64>,
-    /// What scores in each row are short of, to fit into a byte.
-    base: [u16; MAX_ROWS],
 }
 
 impl Tables {
@@ -109,7 +107,6 @@ impl Tables {
             near: by_bonus(|b| 17 + b),
             fresh: by_bonus(|b| 17 + b.max(4)),
             renew: by_bonus(|b| 17 + if b == 7 { 0 } else { b }),
-            base: std::array::from_fn(|i| if m <= MAX_ROWS_WHOLE { 0 } else { BASE(i) }),
         })
     }
 }
@@ -120,6 +117,7 @@ impl Tables {
 const fn BASE(i: usize) -> u16 {
     (35 + 26 * i as u16).saturating_sub(228)
 }
+const _: () = assert!(BASE(MAX_ROWS_WHOLE - 1) == 0);
 /// Results up to this may be the outcome of falling short of `BASE`.
 const DOUBT: u8 = 24;
 
@@ -296,7 +294,7 @@ pub unsafe fn finish<S: Simd>(t: &Tables, buf: &mut Buffers, mut each: impl FnMu
         buf.first.push(buf.n as u32);
         // SAFETY: the events are complete now.
         unsafe { score::<S>(t, buf.added.len(), buf) };
-        let base = t.base[t.m - 1];
+        let base = BASE(t.m - 1);
         for (&id, &r) in buf.added.iter().zip(&buf.result) {
             each(id, (base == 0 || r > DOUBT).then_some(base + r as u16));
         }
@@ -334,13 +332,21 @@ unsafe fn score<S: Simd>(t: &Tables, count: usize, buf: &mut Buffers) {
             6 => walk::<S, 6>(t, count, buf),
             7 => walk::<S, 7>(t, count, buf),
             8 => walk::<S, 8>(t, count, buf),
-            _ => walk::<S, 0>(t, count, buf),
+            9 => walk::<S, 9>(t, count, buf),
+            10 => walk::<S, 10>(t, count, buf),
+            11 => walk::<S, 11>(t, count, buf),
+            12 => walk::<S, 12>(t, count, buf),
+            13 => walk::<S, 13>(t, count, buf),
+            14 => walk::<S, 14>(t, count, buf),
+            15 => walk::<S, 15>(t, count, buf),
+            16 => walk::<S, 16>(t, count, buf),
+            _ => unreachable!(),
         }
     }
 }
 
 /// Runs fzf's recurrence over the events, `S::N` stretches at a time. `M` is
-/// the number of rows, or 0 for any number above 8.
+/// the number of rows.
 ///
 /// Between events a score falls by one per position. What each row keeps is
 /// `z`, one less than the score where its character last matched, minus the
@@ -350,7 +356,6 @@ unsafe fn score<S: Simd>(t: &Tables, count: usize, buf: &mut Buffers) {
 /// last event is in `run`, plus the same constant as `near`.
 #[inline(always)]
 unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buffers) {
-    let m = if M == 0 { t.m } else { M };
     // SAFETY (of all below): a lane starts at `n` at most, so it reads less
     // than `columns + 64` elements behind that. `best` has a row per column,
     // `first` and `result` an element per item.
@@ -398,7 +403,7 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
             let char = S::high_nibble(code);
             let active = S::and(S::or(S::add(reached, reached), one), S::look_up(&t.rows[0], char));
             let mut active2 = zero;
-            if M == 0 {
+            if M > 8 {
                 reached2 = S::unless(start, reached2);
                 let carry = S::unless(S::eq(S::max(reached, S::splat(127)), S::splat(127)), one);
                 active2 = S::and(S::or(S::add(reached2, reached2), carry), S::look_up(&t.rows[1], char));
@@ -406,28 +411,42 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
             }
             reached = S::or(reached, active);
 
-            let mut left = S::sub(z[m - 1], d);
-            for i in (1..m).rev() {
-                let here = S::has(if i < 8 { active } else { active2 }, S::splat(1 << (i % 8)));
-                let up = S::sub(z[i - 1], d);
-                let follows = S::both(taken[i - 1], adjacent);
-                let mut new = S::add(up, S::pick_max(follows, near, run[i - 1], far));
-                if M == 0 {
-                    new = S::sub(new, S::splat((t.base[i] - t.base[i - 1]) as u8));
-                }
-                if i == m - 1 {
-                    // This is where it stops being one less.
-                    best = S::pick_max(here, best, S::add(new, one), best);
-                } else {
-                    // A match counts even if it is as good as the gap or one
-                    // less, and then starts a gap of its own.
-                    let take = S::ge(here, new, S::sub(left, two));
-                    z[i] = S::pick(take, new, left);
-                    run[i] = S::pick_max(follows, renew, run[i - 1], fresh);
-                    taken[i] = take;
-                }
-                left = up;
+            // What row i gets from the one before at a match.
+            macro_rules! step {
+                ($i:expr) => {{
+                    let up = S::sub(z[$i - 1], d);
+                    let follows = S::both(taken[$i - 1], adjacent);
+                    let new = S::add(up, S::pick_max(follows, near, run[$i - 1], far));
+                    let new = if $i < 8 { new } else { S::sub(new, S::splat((BASE($i) - BASE($i - 1)) as u8)) };
+                    (up, follows, new)
+                }};
             }
+            macro_rules! here {
+                ($i:expr) => {
+                    S::has(if $i < 8 { active } else { active2 }, S::splat(1 << ($i % 8)))
+                };
+            }
+            // The last row need not be kept. This is where the score stops
+            // being one less.
+            let (mut left, _, new) = step!(M - 1);
+            best = S::pick_max(here!(M - 1), best, S::add(new, one), best);
+            // A match counts even if it is as good as the gap or one less, and
+            // then starts a gap of its own.
+            macro_rules! row {
+                ($i:expr) => {
+                    let (up, follows, new) = step!($i);
+                    let take = S::ge(here!($i), new, S::sub(left, two));
+                    z[$i] = S::pick(take, new, left);
+                    run[$i] = S::pick_max(follows, renew, run[$i - 1], fresh);
+                    taken[$i] = take;
+                    left = up;
+                };
+            }
+            // Spelled out, lest the compiler make a loop of it.
+            macro_rules! rows {
+                ($($i:literal)*) => { $(if $i < M - 1 { row!($i); })* };
+            }
+            rows!(14 13 12 11 10 9 8 7 6 5 4 3 2 1);
             // The first row takes every match, however good the gap.
             let here = S::has(active, one);
             z[0] = S::pick(here, first, left);

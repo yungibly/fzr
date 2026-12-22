@@ -123,8 +123,8 @@ impl Lanes for L16 {
         unsafe { vbslq_u8(m, vmaxq_u8(a, b), c) }
     }
     #[inline(always)]
-    unsafe fn count(a: uint8x16_t, m: uint8x16_t) -> uint8x16_t {
-        unsafe { vsubq_u8(a, m) }
+    unsafe fn count(a: uint8x16_t, x: uint8x16_t, y: uint8x16_t) -> uint8x16_t {
+        unsafe { vsubq_u8(a, vceqq_u8(x, y)) }
     }
     #[inline(always)]
     unsafe fn any(m: uint8x16_t) -> bool {

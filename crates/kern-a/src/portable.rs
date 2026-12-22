@@ -134,8 +134,8 @@ impl Simd for Portable {
         unsafe { Self::and(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: A, a: A, _: A) -> A {
-        unsafe { Self::sub(a, m) }
+    unsafe fn inc_equal(a: A, b: A, c: A, _: A) -> A {
+        unsafe { Self::sub(a, Self::eq(b, c)) }
     }
     #[inline(always)]
     unsafe fn bits(m: A) -> u64 {

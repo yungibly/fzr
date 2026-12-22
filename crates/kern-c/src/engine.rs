@@ -6,10 +6,11 @@ use fzr_core::Chunk;
 use fzr_core::kernel::Hit;
 
 macro_rules! engine {
-    ($name:ident, $features:literal, $lanes:ty, $codes:ty, $new:expr, $with_signature:path) => {
+    ($name:ident, $features:literal, $lanes:ty, $codes:ty, $new:expr, $with_signature:path, $hits:expr) => {
         pub struct $name {
             codes: $codes,
             order: Order,
+            sieve: Sieve,
             pub rows: usize,
         }
 
@@ -26,7 +27,12 @@ macro_rules! engine {
                 }
                 // SAFETY: passed on.
                 let codes: $codes = unsafe { $new(p) }?;
-                Some($name { codes, order: Order::new::<$lanes, _>(&codes, rows), rows })
+                Some($name {
+                    codes,
+                    order: Order::new::<$lanes, _>(&codes, rows),
+                    sieve: Sieve::new(&p.pattern, p.case_sensitive),
+                    rows,
+                })
             }
             /// `FuzzyKernel::run`, except that `s.rows` must be prepared.
             ///
@@ -51,6 +57,10 @@ macro_rules! engine {
             #[target_feature(enable = $features)]
             unsafe fn short<const M: usize>(&self, x: Text, b: Batch, out: &mut [u8; 64]) {
                 unsafe { score_short::<$lanes, _, M>(&self.codes, x, b, out) }
+            }
+            #[target_feature(enable = $features)]
+            unsafe fn sift_batch(&self, text: *const u8, b: Batch) -> u64 {
+                unsafe { sift::<$lanes>(&self.sieve, text, b) }
             }
             #[target_feature(enable = $features)]
             unsafe fn match_long(&self, x: Text, b: Batch, t: &mut Columns) -> u64 {
@@ -99,8 +109,16 @@ macro_rules! engine {
                 unsafe { $with_signature(sigs, sig) }
             }
             #[inline(always)]
+            unsafe fn hits(&self, scores: &[u16], base: usize, to: *mut Hit) -> usize {
+                unsafe { $hits(scores, base, to) }
+            }
+            #[inline(always)]
             unsafe fn finish(&self, job: &Job<Self>, s: &mut Scratch, batch: usize) {
                 unsafe { self.finish_batch(job, s, batch) }
+            }
+            #[inline(always)]
+            unsafe fn sift(&self, text: *const u8, b: Batch) -> u64 {
+                unsafe { self.sift_batch(text, b) }
             }
             #[inline(always)]
             unsafe fn matching(&self, x: Text, b: Batch, t: &mut Columns) -> u64 {
@@ -133,7 +151,8 @@ engine!(
     crate::avx512::L64,
     crate::avx512::Codes,
     crate::avx512::Codes::new,
-    crate::avx512::with_signature
+    crate::avx512::with_signature,
+    crate::avx512::hits
 );
 #[cfg(target_arch = "x86_64")]
 engine!(
@@ -142,7 +161,8 @@ engine!(
     crate::avx2::L32,
     crate::nibble::Codes<crate::avx2::L32>,
     crate::nibble::Codes::<crate::avx2::L32>::new,
-    crate::avx2::with_signature
+    crate::avx2::with_signature,
+    front::hits
 );
 #[cfg(target_arch = "aarch64")]
 engine!(
@@ -151,5 +171,6 @@ engine!(
     crate::neon::L16,
     crate::nibble::Codes<crate::neon::L16>,
     crate::nibble::Codes::<crate::neon::L16>::new,
-    crate::neon::with_signature
+    crate::neon::with_signature,
+    front::hits
 );

@@ -131,8 +131,8 @@ impl Simd for Neon {
         unsafe { vandq_u8(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: V, a: V, _: V) -> V {
-        unsafe { vsubq_u8(a, m) }
+    unsafe fn inc_equal(a: V, b: V, c: V, _: V) -> V {
+        unsafe { vsubq_u8(a, vceqq_u8(b, c)) }
     }
     #[inline(always)]
     unsafe fn bits(m: V) -> u64 {

@@ -220,12 +220,13 @@ pub fn default_input(stdin_is_tty: bool, o: &Options) -> Input {
     }
 }
 
-/// Memory for file contents in `--grep`: a quarter of what the machine has.
+/// The most memory that `--grep` may use for file contents: an eighth of what
+/// the machine has, and no more than 2 GB. Larger trees are read from disk.
 pub fn grep_budget() -> usize {
     // SAFETY: sysconf has no preconditions.
     let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
     let total = (pages.max(0) as usize).saturating_mul(size.max(0) as usize);
-    (total / 4).clamp(256 << 20, 8 << 30)
+    (total / 8).clamp(256 << 20, 2 << 30)
 }
 
 #[cfg(test)]

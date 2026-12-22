@@ -64,8 +64,8 @@ pub trait Lanes: Copy {
     unsafe fn sub_or(m: Self::M, a: Self::V, b: Self::V, c: Self::V) -> Self::V;
     /// `max(a, b)` where the mask is set, else `c`.
     unsafe fn max_or(m: Self::M, a: Self::V, b: Self::V, c: Self::V) -> Self::V;
-    /// `a + 1` where the mask is set, else `a`.
-    unsafe fn count(a: Self::V, m: Self::M) -> Self::V;
+    /// `a + 1` where `x == y`, else `a`.
+    unsafe fn count(a: Self::V, x: Self::V, y: Self::V) -> Self::V;
     unsafe fn any(m: Self::M) -> bool;
     unsafe fn bits(m: Self::M) -> u64;
     /// Interleaves the low, and the high, 8 bytes of each 16.
@@ -440,6 +440,44 @@ impl Order {
     }
 }
 
+/// Finds items that match without reducing them first.
+pub struct Sieve {
+    rows: usize,
+    /// What to join upper and lower case with.
+    fold: u8,
+    /// The pattern's characters after that, then ones that do not exist.
+    want: [u8; 64],
+}
+impl Sieve {
+    pub fn new(pattern: &[u8], case_sensitive: bool) -> Sieve {
+        let fold = if case_sensitive { 0 } else { b'a' - b'A' };
+        let want = std::array::from_fn(|i| pattern.get(i).map_or(0xFF, |c| c | fold));
+        Sieve { rows: pattern.len(), fold, want }
+    }
+}
+/// Finds the lanes that have the pattern's characters in order, and maybe a
+/// few others, as `Sieve::fold` also joins some characters that are not
+/// letters. A batch here has all characters of the items as columns, and
+/// `Batch::starts` counts from `text`. For each item, up to `most` rounded up
+/// to 16 must be readable, if that is the most columns of any.
+#[inline(always)]
+pub unsafe fn sift<L: Lanes>(e: &Sieve, text: *const u8, b: Batch) -> u64 {
+    unsafe {
+        let w = Widths::<L>::new(b);
+        let fold = L::splat(e.fold);
+        let mut done = L::splat(0);
+        for part in 0..w.most.div_ceil(16) {
+            let n = (w.most - 16 * part).min(16);
+            let c = transpose::<L, 1, true>(text.add(16 * part), b.starts);
+            for x in 0..n {
+                let c = w.within(16 * part + x, L::or_v(c[x], fold));
+                done = L::count(done, c, L::lookup64(&e.want, e.rows + 1, done));
+            }
+        }
+        L::bits(L::ge(done, L::splat(e.rows as u8)))
+    }
+}
+
 /// Buffers for `match_long` and `score_long`: one vector per column.
 #[repr(C, align(64))]
 pub struct Columns {
@@ -510,7 +548,7 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
                 let at = 16 * part + x;
                 let c = w.within(at, d.code(cur[x]));
                 put::<L>(&mut t.code, at, c);
-                done = L::count(done, L::eq(c, L::lookup64(&o.forth, o.rows + 1, done)));
+                done = L::count(done, c, L::lookup64(&o.forth, o.rows + 1, done));
             }
         }
         L::bits(L::ge(done, L::splat(o.rows as u8)))
@@ -613,14 +651,14 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
         let (mut from, mut to) = ([0u8; 64], [0u8; 64]);
         let (mut n, mut done) = (L::splat(0), 0);
         for x in 0..w.most {
-            n = L::count(n, L::eq(get::<L>(&t.code, x), L::lookup64(&o.forth, m + 1, n)));
+            n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.forth, m + 1, n));
             from[done & 63] = x as u8;
             done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
         }
         debug_assert!(done == m);
         (n, done) = (L::splat(0), 0);
         for x in (0..w.most).rev() {
-            n = L::count(n, L::eq(get::<L>(&t.code, x), L::lookup64(&o.back, m + 1, n)));
+            n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.back, m + 1, n));
             to[(m + 63 - done) & 63] = x as u8 + 1;
             done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
         }
