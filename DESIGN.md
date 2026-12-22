@@ -30,6 +30,7 @@ run in-process.
   the terminal and of that size, not a split pane. Popups are placed as asked.
   `__fzfcmd` prints `fzr --fzf-tmux LAYOUT --`; what stands between the two is
   read as fzf-tmux would read it.
+- Previews show control characters, such as `^@` for NUL. fzf leaves them out.
 
 ## Crates
 
