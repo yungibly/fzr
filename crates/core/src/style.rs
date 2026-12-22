@@ -23,8 +23,20 @@ impl Attr {
     pub const BLINK: Attr = Attr(16);
     pub const REVERSE: Attr = Attr(32);
     pub const STRIKE: Attr = Attr(64);
+    /// Holds one of the four styles below, or none for a plain underline.
+    pub const UNDERLINE_STYLE: Attr = Attr(0b111 << 7);
+    pub const UNDERLINE_DOUBLE: Attr = Attr(1 << 7);
+    pub const UNDERLINE_CURLY: Attr = Attr(2 << 7);
+    pub const UNDERLINE_DOTTED: Attr = Attr(3 << 7);
+    pub const UNDERLINE_DASHED: Attr = Attr(4 << 7);
+    /// On a span without length: fill the line from there on with the span's
+    /// background. Never on others.
+    pub const FULL_BG: Attr = Attr(1 << 10);
     pub fn has(self, other: Attr) -> bool {
         self.0 & other.0 == other.0
+    }
+    pub fn without(self, other: Attr) -> Attr {
+        Attr(self.0 & !other.0)
     }
 }
 impl std::ops::BitOr for Attr {
