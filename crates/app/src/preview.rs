@@ -61,8 +61,8 @@ impl Run {
     /// drawing a frame does.
     fn start(shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, tabstop: usize, wake: Wake) -> Run {
         let run = Run::default();
-        let mut command = shell.background(line);
-        command.stdin(Stdio::null()).env_clear().envs(env);
+        let mut command = shell.background(line, env);
+        command.stdin(Stdio::null());
         let Run { output, child, stopped, ended } = run.clone();
         let work = move || {
             let mut slot = child.lock().unwrap();

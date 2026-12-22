@@ -58,10 +58,15 @@ impl Running {
 /// has started ends when it is stopped.
 pub fn run(shell: &Shell, job: Prepared, keep: Keep, group: bool, done: impl FnOnce(String) + Send + 'static) -> Running {
     let running = Running { child: Arc::default(), stopped: Arc::default(), group };
-    let mut command = if group { shell.background(&job.line) } else { shell.command(&job.line) };
+    let mut command = if group {
+        shell.background(&job.line, job.env)
+    } else {
+        let mut c = shell.command(&job.line);
+        c.env_clear().envs(job.env);
+        c
+    };
     command.stdin(Stdio::null()).stderr(Stdio::null());
     command.stdout(if keep == Keep::Nothing { Stdio::null() } else { Stdio::piped() });
-    command.env_clear().envs(job.env);
     let (slot, stopped) = (running.child.clone(), running.stopped.clone());
     let files = job.files;
     let work = move || {

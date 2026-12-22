@@ -247,3 +247,23 @@ fn a_terminal_with_a_name() {
         assert_ne!(name, "/dev/tty\n");
     }
 }
+
+/// Commands that may be ended at any time must not leave the index of git
+/// locked. Those that somebody waits for may do all they want.
+#[test]
+fn git_locks_nothing_in_the_background() {
+    let show = "echo \"<${GIT_OPTIONAL_LOCKS-unset}>\"";
+    let line = format!(
+        "$FZR --preview '{show}' --bind 'start:reload({show}),a:bg-transform-header({show}),\
+         b:execute({show} > foreground)'"
+    );
+    let count = |s: &Session, text: &str| s.term.text().concat().matches(text).count();
+    let mut s = Session::start(&format!("unset GIT_OPTIONAL_LOCKS; {line}"));
+    s.until("the list and the preview", |s| count(s, "<0>") == 2);
+    s.keys("a");
+    s.until("the header", |s| count(s, "<0>") == 3);
+    s.keys("b");
+    s.see_file("foreground", "<unset>\n");
+    let mut s = Session::start(&format!("export GIT_OPTIONAL_LOCKS=1; {line}"));
+    s.until("what was asked for", |s| count(s, "<1>") == 2);
+}
