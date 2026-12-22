@@ -32,7 +32,7 @@ pub enum Track {
     /// `--track`: the cursor stays on its item.
     All,
     /// Until the cursor moves.
-    Current(Option<u32>),
+    Current(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -253,20 +253,23 @@ impl State {
     pub fn matches(&self) -> Option<&Arc<Results>> {
         self.found.as_ref().map(|f| &f.matches)
     }
-    /// What the list shows, which in raw mode is every item.
-    pub fn listed(&self) -> Option<&Arc<Results>> {
-        let found = self.found.as_ref()?;
-        Some(if self.o.raw { &found.all } else { &found.matches })
-    }
+    // The list, which in raw mode is every item.
+
     pub fn len(&self) -> usize {
-        self.listed().map_or(0, |l| l.len())
+        self.found.as_ref().map_or(0, |f| if self.o.raw { f.all.len() } else { f.matches.len() })
     }
     pub fn matched(&self) -> usize {
         self.matches().map_or(0, |m| m.len())
     }
     /// Index of the item at a position of the list.
     pub fn at(&self, position: usize) -> Option<u32> {
-        self.listed()?.get(position)
+        let found = self.found.as_ref()?;
+        if self.o.raw { found.all.get(position) } else { found.matches.get(position) }
+    }
+    /// Position of an item in the list.
+    pub fn rank_of(&self, index: u32) -> Option<usize> {
+        let found = self.found.as_ref()?;
+        if self.o.raw { found.all.rank_of(index) } else { found.matches.rank_of(index) }
     }
     pub fn current(&self) -> Option<u32> {
         self.at(self.cursor)
@@ -537,7 +540,7 @@ impl State {
             self.drop_unmatched();
         }
         if let Some(index) = keep {
-            self.cursor = self.listed().and_then(|l| l.rank_of(index)).unwrap_or(0);
+            self.cursor = self.rank_of(index).unwrap_or(0);
             self.offset = (self.cursor as i64 - row).max(0) as usize;
         }
     }
@@ -644,7 +647,7 @@ impl State {
             self.find_followed();
         } else if let Some(index) = keep {
             let row = self.cursor as i64 - self.offset as i64;
-            if let Some(rank) = self.listed().and_then(|l| l.rank_of(index)) {
+            if let Some(rank) = self.rank_of(index) {
                 self.cursor = rank;
                 self.offset = (rank as i64 - row).max(0) as usize;
             } else if matches!(self.track, Track::Current(_)) {
@@ -685,7 +688,7 @@ impl State {
         if let Some(position) = position {
             self.cursor = position;
             if let Track::Current(_) = self.track {
-                self.track = Track::Current(self.at(position));
+                self.track = self.track_current();
             }
         }
         if position.is_some() || !self.reading {
@@ -708,6 +711,12 @@ impl State {
             self.following.blocked = true;
         }
     }
+    /// Tracks the current item. Without one, every item that comes to be under
+    /// the cursor, as in fzf.
+    pub fn track_current(&self) -> Track {
+        self.current().map_or(Track::All, Track::Current)
+    }
+
     pub fn unblock(&mut self) {
         if self.following.blocked {
             self.following.blocked = false;
@@ -842,11 +851,12 @@ impl State {
         // A command that shows the query runs without an item too.
         let current = current.map_or_else(Item::default, item);
         let mut matched = Vec::new();
-        if needs.matched
-            && let Some(listed) = self.listed()
-        {
-            matched.reserve(listed.len());
-            listed.write_sorted(&mut |i| matched.push(item(i)));
+        if needs.matched {
+            matched.reserve(self.len());
+            match self.matches() {
+                Some(m) if !self.o.raw => m.write_sorted(&mut |i| matched.push(item(i))),
+                _ => matched.extend((0..self.len()).filter_map(|p| self.at(p)).map(item)),
+            }
         }
         let selected = match self.selected.is_empty() {
             true => vec![current.clone()],

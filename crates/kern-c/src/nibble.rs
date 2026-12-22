@@ -2,7 +2,7 @@
 //! tables nor an instruction that moves selected bytes together, so classes
 //! come from pairs of 16-entry tables, one per half of a byte, and bytes are
 //! compacted 8 at a time by a shuffle that a table of 256 supplies.
-use crate::front::{Front, Stream};
+use crate::front::{AHEAD, Block, Front, Stream, mask};
 use crate::lanes::{Decode, Lanes, MAX_ROWS};
 use crate::plan::Plan;
 use fzr_core::kernel::*;
@@ -16,6 +16,7 @@ pub trait Bytes: Lanes {
     /// Which of 64 characters have a bit in common in `low[c & 15]` and
     /// `high[c >> 4]`, in the first or, if `both` is set, either pair.
     unsafe fn find(pairs: &[[Self::V; 2]; 2], both: bool, text: *const u8) -> u64;
+    unsafe fn prefetch(p: *const u8);
     /// Stores 8 bytes at `to` that are those at `from` in the order given.
     unsafe fn shuffle(from: *const u8, order: u64, to: *mut u8);
 }
@@ -149,6 +150,28 @@ impl<L: Bytes> Codes<L> {
     }
 }
 
+/// Whether each `v` is one of the `count` characters from `from` on.
+#[inline(always)]
+unsafe fn within<L: Lanes>(v: L::V, from: u8, count: u8) -> L::M {
+    unsafe { L::gt(L::splat(count), L::sub(v, L::splat(from))) }
+}
+
+impl<L: Bytes> Codes<L> {
+    /// Bonus of a character that is no letter, given that of a letter.
+    #[inline(always)]
+    unsafe fn bonus_of_other(&self, cur: L::V, prev: L::V, after: L::V) -> L::V {
+        unsafe {
+            let prev_letter = within::<L>(L::or_v(prev, L::splat(CASE_BIT)), b'a', 26);
+            let camel = L::splat(BONUS_CAMEL123 as u8);
+            let digit = L::max(after, L::keep(prev_letter, camel));
+            let symbol = L::max(after, L::splat(BONUS_NON_WORD as u8));
+            let white = L::or(L::eq(cur, L::splat(b' ')), within::<L>(cur, b'\t', 5));
+            let other = L::select(white, L::splat(self.white), symbol);
+            L::select(within::<L>(cur, b'0', 10), digit, other)
+        }
+    }
+}
+
 impl<L: Bytes> Decode<L> for Codes<L> {
     const PREV: bool = true;
     #[inline(always)]
@@ -162,31 +185,19 @@ impl<L: Bytes> Decode<L> for Codes<L> {
     #[inline(always)]
     unsafe fn bonus(&self, cur: L::V, prev: L::V) -> L::V {
         unsafe {
-            let s = |b: u8| L::splat(b);
-            let within = |v, from: u8, count: u8| L::gt(s(count), L::sub(v, s(from)));
-            // After white space, a delimiter or another symbol.
-            let set = L::and_v(
-                L::lookup(self.sets[0], L::low(prev)),
-                L::lookup(self.sets[1], L::high(prev)),
-            );
-            let after = L::sub(
-                L::lookup(self.bonus[0], L::low(set)),
-                L::lookup(self.bonus[1], L::high(set)),
-            );
-            let camel = s(BONUS_CAMEL123 as u8);
-            let upper = L::eq(L::and_v(cur, s(CASE_BIT)), s(0));
-            let hump = L::keep(L::and(upper, within(prev, b'a', 26)), camel);
-            let letter = L::max(after, hump);
+            // What a lowercase letter would get.
+            let low = L::lookup(self.sets[0], L::low(prev));
+            let set = L::and_v(low, L::lookup(self.sets[1], L::high(prev)));
+            let low = L::lookup(self.bonus[0], L::low(set));
+            let after = L::sub(low, L::lookup(self.bonus[1], L::high(set)));
+            let upper = L::eq(L::and_v(cur, L::splat(CASE_BIT)), L::splat(0));
+            let hump = L::and(upper, within::<L>(prev, b'a', 26));
+            let letter = L::max(after, L::keep(hump, L::splat(BONUS_CAMEL123 as u8)));
             if self.letters {
                 return letter;
             }
-            let is_letter = |v| within(L::or_v(v, s(CASE_BIT)), b'a', 26);
-            let digit = L::max(after, L::keep(is_letter(prev), camel));
-            let symbol = L::max(after, s(BONUS_NON_WORD as u8));
-            let white = L::or(L::eq(cur, s(b' ')), within(cur, b'\t', 5));
-            let other = L::select(white, s(self.white), symbol);
-            let other = L::select(within(cur, b'0', 10), digit, other);
-            L::select(is_letter(cur), letter, other)
+            let is_letter = within::<L>(L::or_v(cur, L::splat(CASE_BIT)), b'a', 26);
+            L::select(is_letter, letter, self.bonus_of_other(cur, prev, after))
         }
     }
     #[inline(always)]
@@ -227,32 +238,35 @@ const fn all(b: u8) -> u64 {
 }
 
 impl<L: Bytes> Codes<L> {
-    /// See `Front::block`; returns which characters were taken.
+    /// Puts the characters of the 64 at `text` that occur in the pattern and
+    /// are selected by `mask` into `s` at `n`; returns which they are. `first`
+    /// tells that nothing may be read before `text`.
     #[inline(always)]
     unsafe fn append(
         &self,
-        (text, at): (*const u8, usize),
+        text: *const u8,
+        first: bool,
         pos: u8,
         mask: u64,
         s: &mut Stream,
         n: usize,
     ) -> u64 {
         unsafe {
-            let mut copy = [0u8; 65];
-            let mut from = text.add(at);
-            let hits = L::find(&self.find, self.many, from) & mask;
-            if at == 0 {
-                // There may be nothing before the text to read.
-                std::ptr::copy_nonoverlapping(text, copy.as_mut_ptr().add(1), 64);
-                from = copy.as_ptr().add(1);
-            }
+            let hits = L::find(&self.find, self.many, text) & mask;
             // How many come before each group of 8.
             let before = running_count(hits) << 8;
+            let mut head = [0u8; 9];
             for k in 0..8 {
                 let n = n + (before >> (8 * k) & 255) as usize;
                 let order = ORDER[(hits >> (8 * k) & 255) as usize];
-                L::shuffle(from.add(8 * k), order, s.cur.as_mut_ptr().add(n));
-                L::shuffle(from.add(8 * k).sub(1), order, s.prev.as_mut_ptr().add(n));
+                let from = text.add(8 * k);
+                let mut prev = from.wrapping_sub(1);
+                if k == 0 && first {
+                    head[1..].copy_from_slice(&from.cast::<[u8; 8]>().read());
+                    prev = head.as_ptr();
+                }
+                L::shuffle(from, order, s.cur.as_mut_ptr().add(n));
+                L::shuffle(prev, order, s.prev.as_mut_ptr().add(n));
                 // Nothing carries over: `pos` is a multiple of 64.
                 let pos = order + all(pos + 8 * k as u8);
                 s.pos.as_mut_ptr().add(n).cast::<u64>().write_unaligned(pos.to_le());
@@ -268,23 +282,33 @@ impl<L: Bytes> Front for Codes<L> {
         unsafe {
             let mut n = 0;
             for b in 0..count {
-                let at = from + 64 * b;
-                let hits = self.append((text, at), (b % 4 * 64) as u8, !0, s, n);
-                s.hits.as_mut_ptr().add(b + 1).write(hits);
-                s.rank.as_mut_ptr().add(b + 1).write(n as u32);
+                let p = text.add(from + 64 * b);
+                L::prefetch(p.wrapping_add(AHEAD));
+                let hits = self.append(p, b == 0, (b % 4 * 64) as u8, !0, s, n);
+                s.blocks.as_mut_ptr().add(b + 1).write(Block { hits, rank: n as u64 });
                 n += hits.count_ones() as usize;
             }
         }
     }
     #[inline(always)]
-    unsafe fn block(
+    unsafe fn item(
         &self,
-        at: (*const u8, usize),
-        pos: u8,
-        mask: u64,
+        text: *const u8,
+        from: usize,
+        len: usize,
         s: &mut Stream,
         n: usize,
     ) -> usize {
-        unsafe { self.append(at, pos, mask, s, n).count_ones() as usize }
+        unsafe {
+            let (mut added, mut done) = (0, 0);
+            while done < len {
+                let p = text.add(from + done);
+                let mask = mask(len - done);
+                let hits = self.append(p, done == 0, done as u8, mask, s, n + added);
+                added += hits.count_ones() as usize;
+                done += 64;
+            }
+            added
+        }
     }
 }

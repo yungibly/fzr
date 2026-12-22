@@ -312,8 +312,11 @@ fn random_edits_between_runs() {
         };
         (0..60).for_each(|_| edit(&t, &mut rng));
         if rng.chance(50) {
-            // Ignored directories that hold tracked files.
-            t.run_git("", &["add", "-f", "."]);
+            // Ignored directories that hold tracked files. One by one, as git
+            // adds nothing at all if it cannot add some.
+            for file in run(&options(&t.root), &t.fresh()).0 {
+                t.run_git("", &["add", "-f", &file]);
+            }
             t.dir.file("t/.gitignore", rng.pick(&["*\n", "sub\na\n", "*\n!*/\n", "/*/\n"]));
         }
         for step in 0..12 {

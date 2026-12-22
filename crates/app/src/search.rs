@@ -34,6 +34,55 @@ pub struct Request {
 
 pub type HeaderLine = (Vec<u8>, Vec<Span>);
 
+/// All items in their original order, for raw mode. Those that the user
+/// excluded no longer match anything, but are still there.
+#[derive(Clone, Default)]
+pub struct Everything {
+    others: Option<Arc<Results>>,
+    /// Ranks and indexes of the excluded ones, in order.
+    excluded: Vec<(usize, u32)>,
+}
+
+impl Everything {
+    fn new(others: Arc<Results>, excluded: &[u32], tac: bool) -> Everything {
+        let mut excluded = excluded.to_vec();
+        excluded.sort_unstable();
+        if tac {
+            excluded.reverse();
+        }
+        let ranked = excluded.into_iter().enumerate().map(|(before, index)| {
+            let (mut low, mut high) = (0, others.len());
+            while low < high {
+                let middle = (low + high) / 2;
+                let found = others.get(middle).expect("it is in range");
+                if (found < index) != tac { low = middle + 1 } else { high = middle }
+            }
+            (low + before, index)
+        });
+        Everything { excluded: ranked.collect(), others: Some(others) }
+    }
+    pub fn len(&self) -> usize {
+        self.others.as_ref().map_or(0, |o| o.len()) + self.excluded.len()
+    }
+    pub fn get(&self, rank: usize) -> Option<u32> {
+        let before = self.excluded.partition_point(|e| e.0 < rank);
+        match self.excluded.get(before) {
+            Some(e) if e.0 == rank => Some(e.1),
+            _ => self.others.as_ref()?.get(rank - before),
+        }
+    }
+    pub fn rank_of(&self, index: u32) -> Option<usize> {
+        if let Some(e) = self.excluded.iter().find(|e| e.1 == index) {
+            return Some(e.0);
+        }
+        let mut rank = self.others.as_ref()?.rank_of(index)?;
+        for e in &self.excluded {
+            rank += (e.0 <= rank) as usize;
+        }
+        Some(rank)
+    }
+}
+
 /// The outcome of one search.
 #[derive(Clone)]
 pub struct Found {
@@ -43,8 +92,7 @@ pub struct Found {
     pub load: u64,
     pub items: Items,
     pub matches: Arc<Results>,
-    /// All items in their original order, for raw mode.
-    pub all: Arc<Results>,
+    pub all: Everything,
     pub header: Arc<Vec<HeaderLine>>,
     /// Number of items, without header lines.
     pub count: usize,
@@ -193,8 +241,8 @@ struct Worker {
     /// off the end of `--tail`.
     skipped: u32,
     excluded: usize,
-    /// Excluded items that were alive, which still count.
-    excluded_alive: usize,
+    /// Excluded items that would be there otherwise. They still count.
+    missing: Vec<u32>,
     /// Dead items of each raw chunk that are dead in the derived one too.
     mirrored: Vec<usize>,
     header: Arc<Vec<HeaderLine>>,
@@ -225,7 +273,7 @@ impl Worker {
             header_lines: 0,
             skipped: 0,
             excluded: 0,
-            excluded_alive: 0,
+            missing: Vec::new(),
             mirrored: Vec::new(),
             header: Arc::default(),
         }
@@ -244,7 +292,7 @@ impl Worker {
         self.replaced.clear();
         self.skipped = 0;
         self.excluded = 0;
-        self.excluded_alive = 0;
+        self.missing.clear();
         self.mirrored.clear();
         self.header = Arc::default();
     }
@@ -283,7 +331,8 @@ impl Worker {
         self.kill(r, load.id);
 
         let matches = self.searcher.search(&self.shown, &r.query, cancel)?;
-        let all = self.lister.search(&self.shown, "", cancel)?;
+        let others = self.lister.search(&self.shown, "", cancel)?;
+        let all = Everything::new(others, &self.missing, r.options.tac);
         // Ranks the best results here rather than while drawing.
         if r.rows > 0 {
             matches.get(r.rows - 1);
@@ -302,7 +351,7 @@ impl Worker {
             matches,
             all,
             header: self.header.clone(),
-            count: len - dead + self.excluded_alive,
+            count: len - dead + self.missing.len(),
             complete,
             limited: load.limited(),
             error: load.error().map(str::to_owned),
@@ -365,11 +414,12 @@ impl Worker {
                 let (chunk, i) = self.shown.locate(index);
                 if !chunk.is_dead(i) {
                     chunk.kill(i);
-                    self.excluded_alive += 1;
+                    self.missing.push(index);
                 }
             }
             self.excluded = r.excluded.1.len();
         }
+        self.missing.retain(|i| *i >= first);
         if r.tail > 0 {
             // The searcher does not have to know them.
             let gone = self.shown.chunks.partition_point(|c| c.base() + c.len() as u32 <= first);
@@ -407,7 +457,7 @@ impl Worker {
         self.replaced = new;
         self.skipped = 0;
         self.excluded = 0;
-        self.excluded_alive = 0;
+        self.missing.clear();
     }
 }
 
@@ -519,10 +569,23 @@ mod tests {
     #[test]
     fn raw_mode_lists_everything() {
         let b = Bench::new();
-        let mut r = b.request("seq 3");
+        let mut r = b.request("seq 6");
         r.query = "2".into();
+        let all = |f: &Found| (0..f.all.len()).map(|n| f.all.get(n).unwrap() + 1).collect::<Vec<_>>();
         let f = b.ask(&r);
-        assert_eq!((list(&f, &f.all).join(","), texts(&f).join(",")), ("1,2,3".into(), "2".into()));
+        assert_eq!((all(&f), texts(&f)), (vec![1, 2, 3, 4, 5, 6], vec!["2".into()]));
+        r.excluded = (r.load.id, Arc::new(vec![5, 1, 2]));
+        for tac in [false, true] {
+            r.options = Arc::new(Options { tac, ..Options::default() });
+            let f = b.ask(&r);
+            let mut expected = [1, 2, 3, 4, 5, 6];
+            if tac {
+                expected.reverse();
+            }
+            assert_eq!((all(&f), f.count, f.matches.len()), (expected.to_vec(), 6, 0));
+            assert!((0..6).all(|n| f.all.rank_of(f.all.get(n).unwrap()) == Some(n)));
+            assert_eq!((f.all.get(6), f.all.rank_of(6)), (None, None));
+        }
     }
 
     #[test]

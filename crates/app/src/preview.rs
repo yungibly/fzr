@@ -419,7 +419,8 @@ impl Preview {
                 let drawn = self.with_line(n, |l| draw_line(win, y, l, w, p, sign));
                 y += drawn.unwrap_or(1);
             }
-            full |= y > height;
+            // As fzf, which has nowhere to go after the last row.
+            full |= y >= height;
         }
         self.scrollable.set(full || self.offset > w.header_lines || total as i64 > height as i64);
         self.draw_status(win, w, p, total, waiting, now);

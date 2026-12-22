@@ -238,7 +238,7 @@ impl App {
             }
             Kind::Best => {
                 let best = s.matches().and_then(|m| m.get(0)).filter(|_| s.o.raw);
-                let rank = best.and_then(|i| s.listed()?.rank_of(i));
+                let rank = best.and_then(|i| s.rank_of(i));
                 s.move_to(rank.unwrap_or(0) as i64);
                 s.constrain();
             }
@@ -354,7 +354,7 @@ impl App {
             }
             Kind::ToggleTrackCurrent => {
                 s.track = match s.track {
-                    Track::Off => Track::Current(s.current()),
+                    Track::Off => s.track_current(),
                     Track::Current(_) => Track::Off,
                     all => all,
                 };
@@ -362,7 +362,7 @@ impl App {
             }
             Kind::TrackCurrent => {
                 if s.track != Track::All {
-                    s.track = Track::Current(s.current());
+                    s.track = s.track_current();
                 }
             }
             Kind::UntrackCurrent => {

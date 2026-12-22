@@ -1,7 +1,7 @@
 //! From chunks to batches: picks the items worth a look, reduces them to the
 //! characters that occur in the pattern, and sorts them into batches of
 //! similar width.
-use crate::lanes::{Batch, Bias, Columns, MAX_COLS, place};
+use crate::lanes::{Batch, Bias, Columns, MAX_COLS, ROW, Tag};
 use crate::plan::Plan;
 use crate::sparse::Rows;
 use fzr_core::chunk::ItemSpan;
@@ -14,55 +14,77 @@ pub struct Stream {
     pub cur: Vec<u8>,
     pub pos: Vec<u8>,
     pub prev: Vec<u8>,
-    /// For each block of 64 bytes, which of them are in the stream, and how
-    /// many come before it. Entry 0 is an empty block before the first.
-    pub hits: Vec<u64>,
-    pub rank: Vec<u32>,
+    /// Entry 0 is an empty block before the first.
+    pub blocks: Vec<Block>,
+}
+/// 64 bytes of text: which of them are in the stream, and how many come before
+/// it.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Block {
+    pub hits: u64,
+    pub rank: u64,
 }
 
 impl Stream {
     /// Makes room for the characters of `blocks` blocks, and all of the junk
     /// that may be written behind them or read by `Scratch::add`.
+    #[inline(always)]
     fn reserve(&mut self, blocks: usize) {
-        let bytes = 64 * blocks + 64 + MAX_COLS;
-        if self.cur.len() < bytes {
-            for v in [&mut self.cur, &mut self.prev, &mut self.pos] {
-                v.resize(bytes, 0);
-            }
-            self.hits.resize(blocks + 1, 0);
-            self.rank.resize(blocks + 1, 0);
+        if self.blocks.len() <= blocks {
+            self.grow(blocks);
         }
+    }
+    #[cold]
+    fn grow(&mut self, blocks: usize) {
+        for v in [&mut self.cur, &mut self.prev, &mut self.pos] {
+            v.resize(64 * blocks + 64 + MAX_COLS, 0);
+        }
+        self.blocks.resize(blocks + 1, Block::default());
     }
 }
 
 pub trait Front {
     /// Fills `s` from `count` blocks of text, the first at `from`. Positions
-    /// count from there.
+    /// count from there. Of the first character, what comes before may be
+    /// taken for anything.
     ///
     /// # Safety
     /// The CPU must have what the type needs, the blocks must be readable, and
     /// `s` have room for them.
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream);
-    /// Puts what `text[at..at + 64]` adds to the stream at `n`, but only the
-    /// characters selected by `mask`, and returns how many. Positions count
-    /// from `pos`, a multiple of 64.
+    /// Puts what `text[from..from + len]` adds to the stream at `n`, and
+    /// returns how many characters. The rest is as above.
     ///
     /// # Safety
-    /// As above.
-    unsafe fn block(
+    /// As above for all blocks begun.
+    unsafe fn item(
         &self,
-        at: (*const u8, usize),
-        pos: u8,
-        mask: u64,
+        text: *const u8,
+        from: usize,
+        len: usize,
         s: &mut Stream,
         n: usize,
     ) -> usize;
+}
+
+/// How far ahead of the text in use to fetch more, in bytes. The hardware does
+/// so only up to the end of a page.
+pub const AHEAD: usize = 4096;
+
+/// The characters of an item that a block has, given how many bytes of the
+/// item start with it.
+#[inline(always)]
+pub fn mask(left: usize) -> u64 {
+    !0 >> 64usize.saturating_sub(left)
 }
 
 /// What the vector code of one CPU and pattern provides.
 pub trait Engine: Front {
     /// Lanes of a batch.
     const N: usize;
+    /// Whether batches need `prev`.
+    const PREV: bool;
     unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64;
     /// Finds the lanes that match, if `score` does not do so itself.
     unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> Option<u64>;
@@ -106,8 +128,7 @@ struct Scores {
 }
 impl Default for Scratch {
     fn default() -> Self {
-        // `add` always writes two planes.
-        let batches = || WIDTHS.map(|w| Batch::new((w as usize).div_ceil(16).max(2)));
+        let batches = || WIDTHS.map(|w| Batch::new(w as usize));
         Scratch {
             stream: Stream::default(),
             batches: batches(),
@@ -247,33 +268,29 @@ impl Scratch {
             // SAFETY: each block starts before the end of an item, behind
             // which `PAD` bytes are readable.
             unsafe { job.e.blocks(text, from, blocks, &mut self.stream) };
-            let (hits, rank) = (self.stream.hits.as_ptr(), self.stream.rank.as_ptr());
+            let first = self.stream.blocks.as_ptr();
             // How much of the stream comes before and at position `q - 64`.
             // SAFETY: `q` lies in one of the blocks, or the one before.
             let rank = |q: usize| unsafe {
-                *rank.add(q / 64) + (*hits.add(q / 64) << (63 - q % 64)).count_ones()
+                let b = *first.add(q / 64);
+                b.rank as usize + (b.hits << (63 - q % 64)).count_ones() as usize
             };
             for i in ones(bits) {
                 let s = item(i);
                 let before = s.off as usize - from + 63;
                 let (a, b) = (rank(before), rank(before + s.len as usize));
                 // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, (before as u8).wrapping_sub(63), a as usize, (b - a) as usize) };
+                unsafe { self.add(job, base + i, (before as u8).wrapping_sub(63), a, b - a) };
             }
         } else {
             self.stream.reserve(bits.count_ones() as usize * MAX_LEN.div_ceil(64));
             let (mut n, mut ends) = (0, [0; 65]);
             for (k, i) in ones(bits).enumerate() {
                 let s = item(i);
-                let mut done = 0;
-                while done < s.len as usize {
-                    let mask = !0 >> 64usize.saturating_sub(s.len as usize - done);
-                    let at = (text, s.off as usize + done);
-                    // SAFETY: the block starts inside of the item, behind
-                    // which `PAD` bytes are readable.
-                    n += unsafe { job.e.block(at, done as u8, mask, &mut self.stream, n) };
-                    done += 64;
-                }
+                let (from, len) = (s.off as usize, s.len as usize);
+                // SAFETY: the blocks start inside of the item, behind which
+                // `PAD` bytes are readable.
+                n += unsafe { job.e.item(text, from, len, &mut self.stream, n) };
                 ends[k + 1] = n;
             }
             for (k, i) in ones(bits).enumerate() {
@@ -310,37 +327,29 @@ impl Scratch {
             (w, self.batches.get_unchecked_mut(w))
         };
         let lane = b.fill;
-        let to = place(lane, E::N);
         let st = &self.stream;
-        let planes = b.planes.as_mut_ptr();
-        // Copies junk if there are fewer than 16 or 32.
-        let copy = |plane: usize| {
-            // SAFETY: the stream has `MAX_COLS` more bytes than it can fill,
-            // the batch has the planes for `n` columns and at least two, and
-            // `lane < E::N` as full batches are emptied.
-            unsafe {
-                let p = planes.add(plane);
-                let put = |s: &Vec<u8>, t: *mut [u8; 1024]| {
-                    let s = s.as_ptr().add(start + 16 * plane);
-                    std::ptr::copy_nonoverlapping(s, t.cast::<u8>().add(to), 16);
-                };
-                put(&st.cur, &raw mut (*p).cur);
-                put(&st.pos, &raw mut (*p).pos);
-                put(&st.prev, &raw mut (*p).prev);
-            }
-        };
-        copy(0);
-        copy(1);
-        if n > 32 {
-            for plane in 2..n.div_ceil(16) {
-                copy(plane);
-            }
-        }
-        // SAFETY: `lane < E::N <= 64`.
+        // SAFETY: `lane < E::N` as full batches are emptied, and there are 64
+        // rows for every 32 columns. The stream has `MAX_COLS` more bytes than
+        // it can fill; what is copied beyond `n` is junk.
         unsafe {
-            *b.cols.get_unchecked_mut(lane) = n as u8;
-            *b.off.get_unchecked_mut(lane) = off;
-            *b.item.get_unchecked_mut(lane) = id as u32;
+            b.tags.get_unchecked_mut(lane).clone_from(&Tag::new(id, n, off));
+            let mut part = 0;
+            loop {
+                let (from, to) = (start + ROW * part, 64 * part + lane);
+                let row = b.rows.as_mut_ptr().add(to);
+                let copy = |from: *const u8, to: *mut [u8; ROW]| {
+                    to.cast::<u8>().copy_from_nonoverlapping(from, ROW)
+                };
+                copy(st.cur.as_ptr().add(from), &raw mut (*row).cur);
+                copy(st.pos.as_ptr().add(from), &raw mut (*row).pos);
+                if E::PREV {
+                    copy(st.prev.as_ptr().add(from), b.prev.as_mut_ptr().add(to));
+                }
+                part += 1;
+                if ROW * part >= n {
+                    break;
+                }
+            }
         }
         b.fill += 1;
         if b.fill == E::N {
@@ -357,7 +366,6 @@ impl Scratch {
         if b.fill == 0 {
             return;
         }
-        b.cols[b.fill..].fill(0);
         // SAFETY: passed on.
         let found = unsafe { job.e.matching(b, &mut self.columns) };
         let Some(found) = found.filter(|f| f.count_ones() as usize != b.fill) else {
@@ -369,11 +377,7 @@ impl Scratch {
         for lane in ones(found) {
             let b = &self.batches[w];
             let to = &mut self.matching[w];
-            match E::N {
-                64 => to.push_lane::<64>(b, lane),
-                32 => to.push_lane::<32>(b, lane),
-                _ => to.push_lane::<16>(b, lane),
-            }
+            to.push_lane(b, lane);
             if to.fill == E::N {
                 // SAFETY: passed on.
                 unsafe { self.finish_matching(job, w) };
@@ -386,7 +390,6 @@ impl Scratch {
     unsafe fn finish_matching<E: Engine>(&mut self, job: &Job<E>, w: usize) {
         let b = &mut self.matching[w];
         if b.fill > 0 {
-            b.cols[b.fill..].fill(0);
             // SAFETY: passed on.
             unsafe {
                 job.e.matching(b, &mut self.columns);
@@ -415,15 +418,15 @@ unsafe fn score<E: Engine>(
     unsafe { job.e.score(b, columns, &mut best) };
     let Bias { base, doubt } = Bias::new(job.p.pattern.len());
     if base == 0 {
-        for (&id, &score) in b.item[..b.fill].iter().zip(&best) {
-            out.scores[id as usize] = score as u16;
+        for (tag, &score) in b.tags[..b.fill].iter().zip(&best) {
+            out.scores[tag.item()] = score as u16;
         }
     } else {
-        for (&id, &score) in b.item[..b.fill].iter().zip(&best) {
+        for (tag, &score) in b.tags[..b.fill].iter().zip(&best) {
             if score > doubt {
-                out.scores[id as usize] = score as u16 + base;
+                out.scores[tag.item()] = score as u16 + base;
             } else {
-                out.slow(job, rows, id as usize);
+                out.slow(job, rows, tag.item());
             }
         }
     }

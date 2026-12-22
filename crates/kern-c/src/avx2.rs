@@ -23,6 +23,14 @@ impl Lanes for L32 {
         unsafe { _mm256_storeu_si256(p.cast(), v) }
     }
     #[inline(always)]
+    unsafe fn load_parts(p: *const u8, stride: usize) -> __m256i {
+        unsafe {
+            let low = _mm256_castsi128_si256(_mm_loadu_si128(p.cast()));
+            let high = _mm_loadu_si128(p.add(16 * stride).cast());
+            _mm256_inserti128_si256::<1>(low, high)
+        }
+    }
+    #[inline(always)]
     unsafe fn add(a: __m256i, b: __m256i) -> __m256i {
         unsafe { _mm256_add_epi8(a, b) }
     }
@@ -53,21 +61,17 @@ impl Lanes for L32 {
     #[inline(always)]
     unsafe fn lookup64(table: &[u8; 64], n: usize, i: __m256i) -> __m256i {
         unsafe {
-            let part = |k: usize| {
-                let t = _mm_loadu_si128(table.as_ptr().add(16 * k).cast());
-                _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(t), i)
-            };
-            if n <= 16 {
-                return part(0);
+            // The bits that select the parts, at the top of each byte.
+            let (bit4, bit5) = (_mm256_slli_epi16::<3>(i), _mm256_slli_epi16::<2>(i));
+            let mut found = lookup_part(table, 0, i);
+            if n > 16 {
+                found = _mm256_blendv_epi8(found, lookup_part(table, 1, i), bit4);
             }
-            // The selecting bit goes to the top of each byte.
-            let bit4 = _mm256_slli_epi16::<3>(i);
-            let low = _mm256_blendv_epi8(part(0), part(1), bit4);
-            if n <= 32 {
-                return low;
+            if n > 32 {
+                let (a, b) = (lookup_part(table, 2, i), lookup_part(table, 3, i));
+                found = _mm256_blendv_epi8(found, _mm256_blendv_epi8(a, b, bit4), bit5);
             }
-            let high = _mm256_blendv_epi8(part(2), part(3), bit4);
-            _mm256_blendv_epi8(low, high, _mm256_slli_epi16::<2>(i))
+            found
         }
     }
     #[inline(always)]
@@ -155,23 +159,11 @@ impl Bytes for L32 {
     }
     #[inline(always)]
     unsafe fn find(pairs: &[[__m256i; 2]; 2], both: bool, text: *const u8) -> u64 {
-        unsafe {
-            let half = |at: usize| {
-                let v = Self::load(text.add(at));
-                let high = Self::high(v);
-                let look = |[l, h]: [__m256i; 2]| {
-                    // Lookups by whole bytes use the lower half, and give zero
-                    // for what is not ASCII.
-                    _mm256_and_si256(_mm256_shuffle_epi8(l, v), _mm256_shuffle_epi8(h, high))
-                };
-                let mut found = look(pairs[0]);
-                if both {
-                    found = _mm256_or_si256(found, look(pairs[1]));
-                }
-                !Self::bits(_mm256_cmpeq_epi8(found, _mm256_setzero_si256())) as u32 as u64
-            };
-            half(0) | half(32) << 32
-        }
+        unsafe { find_32(pairs, both, text) | find_32(pairs, both, text.add(32)) << 32 }
+    }
+    #[inline(always)]
+    unsafe fn prefetch(p: *const u8) {
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(p.cast()) }
     }
     #[inline(always)]
     unsafe fn shuffle(from: *const u8, order: u64, to: *mut u8) {
@@ -180,6 +172,34 @@ impl Bytes for L32 {
             let v = _mm_shuffle_epi8(v, _mm_cvtsi64_si128(order as i64));
             _mm_storel_epi64(to.cast(), v);
         }
+    }
+}
+
+/// `Lanes::lookup` in one quarter of a table.
+#[inline(always)]
+unsafe fn lookup_part(table: &[u8; 64], part: usize, i: __m256i) -> __m256i {
+    unsafe {
+        let t = _mm_loadu_si128(table.as_ptr().add(16 * part).cast());
+        _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(t), i)
+    }
+}
+
+/// Half of `Bytes::find`.
+#[inline(always)]
+unsafe fn find_32(pairs: &[[__m256i; 2]; 2], both: bool, text: *const u8) -> u64 {
+    unsafe {
+        let v = L32::load(text);
+        let high = L32::high(v);
+        // Lookups by whole bytes use the lower half, and give zero for what is
+        // not ASCII.
+        let [l, h] = pairs[0];
+        let mut found = _mm256_and_si256(_mm256_shuffle_epi8(l, v), _mm256_shuffle_epi8(h, high));
+        if both {
+            let [l, h] = pairs[1];
+            let more = _mm256_and_si256(_mm256_shuffle_epi8(l, v), _mm256_shuffle_epi8(h, high));
+            found = _mm256_or_si256(found, more);
+        }
+        !L32::bits(_mm256_cmpeq_epi8(found, _mm256_setzero_si256())) as u32 as u64
     }
 }
 

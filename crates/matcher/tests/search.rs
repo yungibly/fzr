@@ -17,12 +17,13 @@ impl Rng {
     }
 }
 
-const PIECES: &[&str] = &["a", "b", "c", "ab", "foo", "Foo", "bar", "test", "/", "/", "_", "-", ".", " ", "1", "é", "日", "ⅳ", "Ⅳ"];
+const PIECES: &[&str] =
+    &["a", "b", "c", "ab", "foo", "Foo", "bar", "test", "/", "/", "\\", "_", "-", ".", " ", "1", "é", "日", "ⅳ", "Ⅳ"];
 
 fn line(r: &mut Rng) -> String {
     let n = r.below(12);
     // Mostly ASCII, as people's files are.
-    let pieces = if r.below(5) == 0 { PIECES } else { &PIECES[..15] };
+    let pieces = if r.below(5) == 0 { PIECES } else { &PIECES[..16] };
     (0..n).map(|_| r.pick(pieces)).collect()
 }
 

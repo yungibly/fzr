@@ -462,6 +462,27 @@ fn unmerged_files_are_listed_once() {
     }
 }
 
+/// The index names files outside a sparse checkout, or their directories.
+#[test]
+fn sparse_checkouts() {
+    for form in ["--no-sparse-index", "--sparse-index"] {
+        let t = tree("sparse");
+        t.git("", &["init", "-q"]);
+        for f in ["top", "in/a", "in/b.o", "in/sub/c", "out/d", "out/sub/e", "out/f.o"] {
+            t.dir.file(&format!("t/{f}"), "");
+        }
+        t.git("", &["add", "."]);
+        t.git("", &["commit", "-qm", "x"]);
+        t.git("", &["sparse-checkout", "set", "--cone", form, "in"]);
+        t.dir.file("t/.git/info/exclude", "*.o");
+        let setup = Setup { index_bytes: 1, ..setup(&t.dir.path().join("home")) };
+        let (paths, stats) = run(&t.git_options(""), &setup);
+        let want = ["in/a", "in/b.o", "in/sub/c", "top"].map(|f| t.root.join(f).display().to_string());
+        assert_eq!(paths, want, "{form}");
+        assert_eq!((stats.seeded, stats.added, stats.removed), (Some(SeedKind::GitIndex), 0, 0), "{form}");
+    }
+}
+
 #[test]
 fn work_trees_and_submodules_have_a_git_file() {
     let t = tree("worktree");

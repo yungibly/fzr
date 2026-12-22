@@ -1,8 +1,8 @@
 //! AVX-512 with the byte permutations of VBMI and VBMI2 (Ice Lake, Zen 4).
-use crate::front::{Front, Stream};
+use crate::front::{AHEAD, Block, Front, Stream, mask};
 use crate::lanes::{Decode, Lanes, MAX_ROWS};
 use crate::plan::Plan;
-use fzr_core::kernel::UPPER;
+use fzr_core::kernel::{LOWER, UPPER};
 use std::arch::x86_64::*;
 
 /// 64 lanes, with truth values in mask registers.
@@ -24,6 +24,16 @@ impl Lanes for L64 {
     #[inline(always)]
     unsafe fn store(p: *mut u8, v: __m512i) {
         unsafe { _mm512_storeu_si512(p.cast(), v) }
+    }
+    #[inline(always)]
+    unsafe fn load_parts(p: *const u8, stride: usize) -> __m512i {
+        unsafe {
+            let part = |i: usize| p.add(16 * i * stride).cast::<__m128i>();
+            let v = _mm512_castsi128_si512(part(0).read_unaligned());
+            let v = _mm512_inserti32x4::<1>(v, part(1).read_unaligned());
+            let v = _mm512_inserti32x4::<2>(v, part(2).read_unaligned());
+            _mm512_inserti32x4::<3>(v, part(3).read_unaligned())
+        }
     }
     #[inline(always)]
     unsafe fn add(a: __m512i, b: __m512i) -> __m512i {
@@ -136,9 +146,12 @@ impl Lanes for L64 {
 /// and the class of the character before it.
 #[derive(Clone, Copy)]
 pub struct Codes {
-    code: [__m512i; 2],
-    class: [__m512i; 2],
+    /// By character: its code, the upper bit, and its own class.
+    table: [__m512i; 2],
+    /// By the byte that a character is reduced to. If the pattern has only
+    /// letters, the lower half of that suffices.
     bonus: [__m512i; 4],
+    letters: bool,
     /// `bonus` with the class that is assumed before an item.
     bonus_at_start: __m512i,
     rows: [u8; MAX_ROWS + 1],
@@ -162,6 +175,11 @@ impl Decode<L64> for Codes {
     unsafe fn bonus(&self, cur: __m512i, _: __m512i) -> __m512i {
         unsafe {
             let [b0, b1, b2, b3] = self.bonus;
+            if self.letters {
+                // Those for code 1 are at 16.
+                let t = _mm512_shuffle_i32x4::<0x55>(b0, b0);
+                return _mm512_shuffle_epi8(t, _mm512_and_si512(cur, _mm512_set1_epi8(15)));
+            }
             let low = _mm512_permutex2var_epi8(b0, cur, b1);
             let high = _mm512_permutex2var_epi8(b2, cur, b3);
             _mm512_mask_blend_epi8(_mm512_movepi8_mask(cur), low, high)
@@ -196,18 +214,21 @@ impl Codes {
         if p.distinct.len() > 15 {
             return None;
         }
-        let code: [u8; 128] = std::array::from_fn(|b| {
-            let upper = p.tables.class[b] == UPPER;
-            if p.code[b] == 0 { 0 } else { p.code[b] << 4 | if upper { UPPER_BIT } else { 0 } }
+        let table: [u8; 128] = std::array::from_fn(|b| {
+            let class = p.tables.class[b];
+            let code = if class == UPPER { p.code[b] << 4 | UPPER_BIT } else { p.code[b] << 4 };
+            if p.code[b] == 0 { class } else { code | class }
         });
-        let class: [u8; 128] = std::array::from_fn(|b| p.tables.class[b]);
         let bonus_of = |i: usize, prev: usize| {
             let code = i >> 4;
             if code == 0 || code > p.distinct.len() || prev >= p.tables.bonus.len() {
                 return 0;
             }
-            let upper = i as u8 & UPPER_BIT != 0;
-            let class = if upper { UPPER } else { p.tables.class[p.distinct[code - 1] as usize] };
+            let class = match p.tables.class[p.distinct[code - 1] as usize] {
+                LOWER | UPPER if i as u8 & UPPER_BIT == 0 => LOWER,
+                LOWER | UPPER => UPPER,
+                other => other,
+            };
             p.tables.bonus[prev][class as usize] as u8
         };
         let bonus: [u8; 256] = std::array::from_fn(|i| bonus_of(i, i & 7));
@@ -219,29 +240,31 @@ impl Codes {
             unsafe { _mm512_loadu_si512(t.as_ptr().cast()) }
         };
         Some(Codes {
-            code: [part(&code, 0), part(&code, 1)],
-            class: [part(&class, 0), part(&class, 1)],
+            table: [part(&table, 0), part(&table, 1)],
             bonus: std::array::from_fn(|i| part(&bonus, i)),
+            letters: p.distinct.iter().all(|c| c.is_ascii_alphabetic()),
             bonus_at_start: part(&at_start, 0),
             rows: std::array::from_fn(|i| {
                 p.pattern.get(i).map_or(PAST_END, |&c| p.code[c as usize] << 4)
             }),
         })
     }
-    /// Appends the characters of `v` that occur in the pattern and are
-    /// selected by `mask` to `s` at `n`; returns which they are. `p` holds
-    /// the characters before them, and `pos` their positions.
+    /// Puts the characters of `v` that occur in the pattern and are selected by
+    /// `mask` into `s` at `n`; returns which they are. `last` holds the last
+    /// character of the block before, and then of this one, as `reduce` left
+    /// it. `pos` is the position of the first.
     #[inline(always)]
     unsafe fn append(
         &self,
-        [v, p, pos]: [__m512i; 3],
+        v: __m512i,
+        last: &mut __m512i,
+        pos: __m512i,
         mask: Option<u64>,
         s: &mut Stream,
         n: usize,
     ) -> u64 {
         unsafe {
-            let c = _mm512_permutex2var_epi8(self.code[0], v, self.code[1]);
-            let class = _mm512_permutex2var_epi8(self.class[0], p, self.class[1]);
+            let c = _mm512_permutex2var_epi8(self.table[0], v, self.table[1]);
             let high = _mm512_set1_epi8(-16);
             let hits = match mask {
                 Some(m) => _mm512_mask_test_epi8_mask(m, c, high),
@@ -249,21 +272,19 @@ impl Codes {
             };
             // Which characters go where; what follows them is junk.
             let from = _mm512_maskz_compress_epi8(hits, _mm512_loadu_si512(COUNT.as_ptr().cast()));
-            let cur = _mm512_permutexvar_epi8(from, _mm512_or_si512(c, class));
-            let pos = _mm512_add_epi8(from, pos);
+            // Each needs its own code and the class of the one before. That is
+            // number 63 for the first, taken from the block before; nothing
+            // else is one before that place.
+            let shifted = _mm512_mask_blend_epi8(1 << 63, c, *last);
+            let before = _mm512_add_epi8(from, _mm512_set1_epi8(-1));
+            let before = _mm512_permutexvar_epi8(before, shifted);
+            let own = _mm512_permutexvar_epi8(from, c);
+            // (own & !7) | (before & 7)
+            let cur = _mm512_ternarylogic_epi64::<0xCA>(_mm512_set1_epi8(7), before, own);
             _mm512_storeu_si512(s.cur.as_mut_ptr().add(n).cast(), cur);
-            _mm512_storeu_si512(s.pos.as_mut_ptr().add(n).cast(), pos);
+            _mm512_storeu_si512(s.pos.as_mut_ptr().add(n).cast(), _mm512_add_epi8(from, pos));
+            *last = c;
             hits
-        }
-    }
-    #[inline(always)]
-    unsafe fn before(text: *const u8, at: usize) -> __m512i {
-        unsafe {
-            if at == 0 {
-                _mm512_maskz_loadu_epi8(!1, text.wrapping_sub(1).cast())
-            } else {
-                _mm512_loadu_si512(text.add(at - 1).cast())
-            }
         }
     }
 }
@@ -274,31 +295,40 @@ impl Front for Codes {
         unsafe {
             let mut n = 0;
             let mut pos = _mm512_setzero_si512();
+            let mut last = pos;
             for b in 0..count {
-                let at = from + 64 * b;
-                let v = _mm512_loadu_si512(text.add(at).cast());
-                let hits = self.append([v, Self::before(text, at), pos], None, s, n);
-                s.hits.as_mut_ptr().add(b + 1).write(hits);
-                s.rank.as_mut_ptr().add(b + 1).write(n as u32);
+                let p = text.add(from + 64 * b);
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(AHEAD).cast());
+                let v = _mm512_loadu_si512(p.cast());
+                let hits = self.append(v, &mut last, pos, None, s, n);
+                s.blocks.as_mut_ptr().add(b + 1).write(Block { hits, rank: n as u64 });
                 n += hits.count_ones() as usize;
                 pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
             }
         }
     }
     #[inline(always)]
-    unsafe fn block(
+    unsafe fn item(
         &self,
-        (text, at): (*const u8, usize),
-        pos: u8,
-        mask: u64,
+        text: *const u8,
+        from: usize,
+        len: usize,
         s: &mut Stream,
         n: usize,
     ) -> usize {
         unsafe {
-            let v = _mm512_loadu_si512(text.add(at).cast());
-            let pos = _mm512_set1_epi8(pos as i8);
-            let hits = self.append([v, Self::before(text, at), pos], Some(mask), s, n);
-            hits.count_ones() as usize
+            let mut added = 0;
+            let mut pos = _mm512_setzero_si512();
+            let mut last = pos;
+            let mut done = 0;
+            while done < len {
+                let v = _mm512_loadu_si512(text.add(from + done).cast());
+                let hits = self.append(v, &mut last, pos, Some(mask(len - done)), s, n + added);
+                added += hits.count_ones() as usize;
+                pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
+                done += 64;
+            }
+            added
         }
     }
 }

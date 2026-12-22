@@ -68,20 +68,21 @@ macro_rules! engine {
                 unsafe { self.codes.blocks(text, from, count, s) }
             }
             #[inline(always)]
-            unsafe fn block(
+            unsafe fn item(
                 &self,
-                at: (*const u8, usize),
-                pos: u8,
-                mask: u64,
+                text: *const u8,
+                from: usize,
+                len: usize,
                 s: &mut Stream,
                 n: usize,
             ) -> usize {
-                unsafe { self.codes.block(at, pos, mask, s, n) }
+                unsafe { self.codes.item(text, from, len, s, n) }
             }
         }
 
         impl Engine for $name {
             const N: usize = <$lanes>::N;
+            const PREV: bool = <$codes as Decode<$lanes>>::PREV;
             #[inline(always)]
             unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64 {
                 #[allow(unused_unsafe)]

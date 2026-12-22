@@ -300,3 +300,61 @@ fn alive(chunk: &Chunk) -> Option<Arc<Part>> {
         ..Part::default()
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fzr_core::{ChunkBuilder, Store};
+
+    fn search(s: &mut Searcher, items: &Snapshot, query: &str) -> usize {
+        s.search(items, query, &Cancel::new()).unwrap().len()
+    }
+
+    fn store(chunks: usize) -> Arc<Store> {
+        let store = Store::new();
+        for c in 0..chunks {
+            let mut b = ChunkBuilder::new();
+            (0..100).for_each(|i| b.push(format!("{c}/{i}").as_bytes()));
+            store.push(b);
+        }
+        store
+    }
+
+    #[test]
+    fn forgets_old_queries() {
+        let items = store(2).snapshot();
+        let mut s = Searcher::new(Options::default(), Pool::new(1));
+        (0..500).for_each(|i| _ = search(&mut s, &items, &i.to_string()));
+        assert_eq!(s.seen.len(), SEEN_LIMIT);
+        assert_eq!(s.seen.last().unwrap().query.pattern, Query::new(&s.config, "499").pattern);
+    }
+
+    /// Items that go away at the front, or are killed, do not cause the rest
+    /// to be searched again.
+    #[test]
+    fn keeps_what_is_still_there() {
+        let store = store(4);
+        let mut items = store.snapshot();
+        let mut s = Searcher::new(Options::default(), Pool::new(2));
+        assert_eq!(search(&mut s, &items, "1"), 100 + 3 * 19);
+        let parts = s.seen[0].parts.clone();
+        let same = |s: &Searcher| -> Vec<bool> {
+            let now = &s.seen[0].parts;
+            now.iter().zip(&parts[4 - now.len()..]).map(|(a, b)| {
+                Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap())
+            }).collect()
+        };
+        items.chunks.remove(0);
+        items.chunks[1].kill(1);
+        assert_eq!(search(&mut s, &items, "1"), 100 + 19 + 18);
+        assert_eq!(same(&s), [true, false, true]);
+        items.chunks.drain(..2);
+        assert_eq!(search(&mut s, &items, "1"), 19);
+        assert_eq!(same(&s), [true]);
+        assert_eq!(s.views.len(), 1);
+        let kept: usize = s.views.iter().filter_map(|v| v.get()).map(|v| v.bytes()).sum();
+        assert_eq!(*s.views_size.get_mut(), kept);
+        items.chunks.clear();
+        assert_eq!((search(&mut s, &items, "1"), *s.views_size.get_mut()), (0, 0));
+    }
+}

@@ -367,7 +367,7 @@ impl Default for Options {
             ellipsis: None,
             gap: 0,
             gap_line: None,
-            jump_labels: "asdfghjkl;qwertyuiopzxcvbnm1234567890ASDFGHJKL:QWERTYUIOPZXCVBNM!@#$%^&*()'\"<>?,./`~-=_+[]\\{}|"
+            jump_labels: "asdfghjklqwertyuiopzxcvbnm1234567890ASDFGHJKLQWERTYUIOPZXCVBNM`~;:,<.>/?'\"!@#$%^&*()[{]}-_=+"
                 .into(),
             prompt: "> ".into(),
             gutter: None,
@@ -1318,6 +1318,8 @@ impl Options {
                 *b = default;
             }
         };
+        // Other items cannot have more than one line.
+        self.multi_line &= self.read0;
         self.has_border = self.border != Border::Undefined;
         or(&mut self.border, Border::None);
         or(&mut self.list_border, Border::None);

@@ -917,7 +917,7 @@ impl App {
             }
             self.arrange();
             if let Track::Current(index) = self.s.track
-                && index != self.s.current()
+                && Some(index) != self.s.current()
             {
                 self.s.track = Track::Off;
             }

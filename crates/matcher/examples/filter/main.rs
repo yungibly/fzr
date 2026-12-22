@@ -66,7 +66,12 @@ fn main() {
         let _ = std::io::stdout().write_all(&out);
         return;
     }
+    // What a screen shows is ranked by other code than what is sorted in full.
+    let top: Vec<_> = (0..600).map_while(|rank| results.get(rank)).collect();
+    let mut rank = 0;
     results.write_sorted(&mut |i| {
+        assert!(top.get(rank).is_none_or(|&t| t == i), "rank {rank} differs");
+        rank += 1;
         let line = items.output(i);
         match &accept_nth {
             Some(t) if with_nth.is_some() => t.accept(line, Some(i), &delimiter, &mut out),

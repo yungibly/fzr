@@ -30,6 +30,9 @@ pub trait Lanes: Copy {
     unsafe fn splat(b: u8) -> Self::V;
     unsafe fn load(p: *const u8) -> Self::V;
     unsafe fn store(p: *mut u8, v: Self::V);
+    /// Loads 16 bytes from every 16th of `N` lanes, the first at `p`; lanes are
+    /// `stride` bytes apart.
+    unsafe fn load_parts(p: *const u8, stride: usize) -> Self::V;
     unsafe fn add(a: Self::V, b: Self::V) -> Self::V;
     unsafe fn sub(a: Self::V, b: Self::V) -> Self::V;
     /// `a - b`, or zero if that is negative.
@@ -82,56 +85,110 @@ pub trait Decode<L: Lanes>: Copy {
     unsafe fn bonus_at_start(&self, cur: L::V) -> L::V;
 }
 
-/// 16 columns of a batch.
+/// Columns per `Row`.
+pub const ROW: usize = 32;
+
+/// 32 characters of an item. Together in a cache line, as storing to many
+/// lines per item is what would limit the filling of batches.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct Plane {
-    pub cur: [u8; 1024],
-    pub pos: [u8; 1024],
-    pub prev: [u8; 1024],
+pub struct Row {
+    pub cur: [u8; ROW],
+    pub pos: [u8; ROW],
 }
 
-#[repr(C, align(64))]
+/// What a batch knows of an item, in one word: its index in the chunk, its
+/// number of columns, and the position that a character would have if it were
+/// the item's first.
+#[derive(Clone, Copy, Default)]
+pub struct Tag(u64);
+impl Tag {
+    #[inline(always)]
+    pub fn new(item: usize, cols: usize, off: u8) -> Tag {
+        Tag(item as u64 | (cols as u64) << 32 | (off as u64) << 40)
+    }
+    #[inline(always)]
+    pub fn item(self) -> usize {
+        self.0 as u32 as usize
+    }
+    #[inline(always)]
+    pub fn cols(self) -> usize {
+        (self.0 >> 32) as u8 as usize
+    }
+}
+
 pub struct Batch {
-    /// Columns of each item.
-    pub cols: [u8; 64],
-    /// The position that a character would have in `pos` if it were the
-    /// first of its item.
-    pub off: [u8; 64],
-    pub item: [u32; 64],
-    /// Items in the batch.
     pub fill: usize,
-    pub planes: Vec<Plane>,
+    pub tags: [Tag; 64],
+    /// The first 32 columns of all lanes, then the next 32, and so on.
+    pub rows: Vec<Row>,
+    /// The characters before those in `rows`, if the decoder wants them.
+    pub prev: Vec<[u8; ROW]>,
 }
 
 impl Batch {
-    pub fn new(planes: usize) -> Batch {
-        let plane = Plane { cur: [0; 1024], prev: [0; 1024], pos: [0; 1024] };
-        Batch { cols: [0; 64], off: [0; 64], item: [0; 64], fill: 0, planes: vec![plane; planes] }
-    }
-    /// Appends a lane of another batch with no more planes.
-    #[inline(always)]
-    pub fn push_lane<const N: usize>(&mut self, from: &Batch, lane: usize) {
-        let (a, b) = (place(lane, N), place(self.fill, N));
-        for (from, to) in from.planes.iter().zip(&mut self.planes) {
-            to.cur[b..b + 16].copy_from_slice(&from.cur[a..a + 16]);
-            to.pos[b..b + 16].copy_from_slice(&from.pos[a..a + 16]);
-            to.prev[b..b + 16].copy_from_slice(&from.prev[a..a + 16]);
+    /// For items of up to `cols` columns.
+    pub fn new(cols: usize) -> Batch {
+        let rows = 64 * cols.div_ceil(ROW);
+        let row = Row { cur: [0; ROW], pos: [0; ROW] };
+        Batch {
+            fill: 0,
+            tags: [Tag::default(); 64],
+            rows: vec![row; rows],
+            prev: vec![[0; ROW]; rows],
         }
-        self.cols[self.fill] = from.cols[lane];
-        self.off[self.fill] = from.off[lane];
-        self.item[self.fill] = from.item[lane];
-        self.fill += 1;
     }
-    fn widest(&self) -> usize {
-        self.cols[..self.fill].iter().fold(0, |a, &c| a.max(c)) as usize
+    /// Appends a lane of another batch of the same size.
+    #[inline(always)]
+    pub fn push_lane(&mut self, from: &Batch, lane: usize) {
+        for i in 0..from.tags[lane].cols().div_ceil(ROW) {
+            self.rows[64 * i + self.fill] = from.rows[64 * i + lane];
+            self.prev[64 * i + self.fill] = from.prev[64 * i + lane];
+        }
+        self.tags[self.fill] = from.tags[lane];
+        self.fill += 1;
     }
 }
 
-/// Where the 16 columns of lane `i` lie in a plane, for vectors of `n` lanes:
-/// such that `transpose` puts the lanes in order.
-pub const fn place(i: usize, n: usize) -> usize {
-    i % 16 * n + i / 16 * 16
+/// The widths of a batch's items.
+struct Widths<L: Lanes> {
+    cols: L::V,
+    /// See `Tag`.
+    off: L::V,
+    /// The least and the most columns.
+    least: usize,
+    most: usize,
+}
+impl<L: Lanes> Widths<L> {
+    #[inline(always)]
+    unsafe fn new(b: &Batch) -> Self {
+        let (mut cols, mut off) = ([0u8; 64], [0u8; 64]);
+        for i in 0..64 {
+            cols[i] = (b.tags[i].0 >> 32) as u8;
+            off[i] = (b.tags[i].0 >> 40) as u8;
+        }
+        cols[b.fill..].fill(0);
+        let (mut least, mut most) = (255, 0);
+        for &c in &cols[..L::N] {
+            least = c.min(least);
+            most = c.max(most);
+        }
+        unsafe {
+            Widths {
+                cols: L::load(cols.as_ptr()),
+                off: L::load(off.as_ptr()),
+                least: least as usize,
+                most: most as usize,
+            }
+        }
+    }
+    /// `v`, or zero in lanes that do not have column `x`.
+    #[inline(always)]
+    unsafe fn within(&self, x: usize, v: L::V) -> L::V {
+        unsafe {
+            if x < self.least { v } else { L::keep(L::gt(self.cols, L::splat(x as u8)), v) }
+        }
+    }
 }
 
 /// Rows with the largest gain the scores of which always fit into a byte.
@@ -172,13 +229,14 @@ impl Bias {
 const RUN: u8 = SCORE_MATCH as u8 + 2;
 const CONSECUTIVE: u8 = BONUS_CONSECUTIVE as u8;
 
-/// Swaps rows and columns of each 16 by 16 square.
+/// One vector for each of 16 columns, from lanes `stride` bytes apart; the
+/// second 8 are junk if not `ALL`.
 #[inline(always)]
-unsafe fn transpose<L: Lanes>(p: *const u8) -> [L::V; 16] {
+unsafe fn transpose<L: Lanes, const ALL: bool>(p: *const u8, stride: usize) -> [L::V; 16] {
     unsafe {
         let mut v = [L::splat(0); 16];
         for i in 0..16 {
-            v[i] = L::load(p.add(i * L::N));
+            v[i] = L::load_parts(p.add(i * stride), stride);
         }
         // Four perfect shuffles of 256 bytes move the byte at (r, c) to (c, r).
         for _ in 0..4 {
@@ -188,7 +246,57 @@ unsafe fn transpose<L: Lanes>(p: *const u8) -> [L::V; 16] {
             }
             v = t;
         }
+        if !ALL {
+            // Spares the compiler half of the work above.
+            for i in 8..16 {
+                v[i] = v[0];
+            }
+        }
         v
+    }
+}
+
+/// 16 columns of a batch.
+struct Columns16<L: Lanes> {
+    cur: [L::V; 16],
+    pos: [L::V; 16],
+    prev: [L::V; 16],
+}
+impl<L: Lanes> Columns16<L> {
+    /// Those from `16 * part` on, of which `n` are of interest.
+    #[inline(always)]
+    unsafe fn new<D: Decode<L>>(b: &Batch, part: usize, n: usize) -> Self {
+        unsafe {
+            if n <= 8 {
+                Self::load::<D, false>(b, part)
+            } else {
+                Self::load::<D, true>(b, part)
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn load<D: Decode<L>, const ALL: bool>(b: &Batch, part: usize) -> Self {
+        unsafe {
+            let (from, half) = (part / 2 * 64, part % 2 * 16);
+            let rows = b.rows.as_ptr().add(from);
+            let cur = transpose::<L, ALL>((&raw const (*rows).cur).cast::<u8>().add(half), 64);
+            let pos = transpose::<L, ALL>((&raw const (*rows).pos).cast::<u8>().add(half), 64);
+            let prev = if D::PREV {
+                transpose::<L, ALL>(b.prev.as_ptr().add(from).cast::<u8>().add(half), ROW)
+            } else {
+                cur
+            };
+            Columns16 { cur, pos, prev }
+        }
+    }
+    /// Only `cur`.
+    #[inline(always)]
+    unsafe fn cur(b: &Batch, part: usize, n: usize) -> [L::V; 16] {
+        unsafe {
+            let rows = b.rows.as_ptr().add(part / 2 * 64);
+            let p = (&raw const (*rows).cur).cast::<u8>().add(part % 2 * 16);
+            if n <= 8 { transpose::<L, false>(p, 64) } else { transpose::<L, true>(p, 64) }
+        }
     }
 }
 
@@ -211,46 +319,38 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
 ) {
     const { assert!(M >= 2 && M <= FULL_ROWS) };
     unsafe {
-        let s = |b: u8| L::splat(b);
-        let widest = b.widest();
-        let cols = L::load(b.cols.as_ptr());
-        let mut code = [s(0); M];
+        let w = Widths::<L>::new(b);
+        let mut code = [L::splat(0); M];
         for i in 0..M {
-            code[i] = s(d.row(i));
+            code[i] = L::splat(d.row(i));
         }
-        let (one, two) = (s(1), s(2));
+        let (one, two) = (L::splat(1), L::splat(2));
         let strong_of = strong_table::<L>(RUN);
-        let mut gap = [s(0); M];
-        let mut first = [s(0); M];
+        let mut gap = [L::splat(0); M];
+        let mut first = [L::splat(0); M];
         // Whether the row's match is in the previous column.
         let mut ran = [L::none(); M];
         // Whether the row has matched somewhere.
         let mut open = [L::none(); M];
-        let mut best = s(0);
-        let mut before = L::load(b.off.as_ptr());
-        for (pi, plane) in b.planes.iter().enumerate() {
-            let left = widest.saturating_sub(16 * pi).min(16);
-            if left == 0 {
-                break;
-            }
-            let curs = transpose::<L>(plane.cur.as_ptr());
-            let poss = transpose::<L>(plane.pos.as_ptr());
-            let prevs = if D::PREV { transpose::<L>(plane.prev.as_ptr()) } else { curs };
-            for x in 0..left {
-                let alive = L::ge(cols, s((16 * pi + x + 1) as u8));
-                let c = L::keep(alive, d.code(curs[x]));
-                let cur = curs[x];
-                let mut bonus = d.bonus(cur, prevs[x]);
-                let dist = L::sub(poss[x], before);
-                if pi == 0 && x == 0 {
-                    bonus = L::select(L::eq(before, poss[0]), d.bonus_at_start(cur), bonus);
+        let mut best = L::splat(0);
+        let mut before = w.off;
+        for part in 0..w.most.div_ceil(16) {
+            let n = (w.most - 16 * part).min(16);
+            let t = Columns16::<L>::new::<D>(b, part, n);
+            for x in 0..n {
+                let c = w.within(16 * part + x, d.code(t.cur[x]));
+                let mut bonus = d.bonus(t.cur[x], t.prev[x]);
+                let dist = L::sub(t.pos[x], before);
+                if part + x == 0 {
+                    let start = L::eq(before, t.pos[0]);
+                    bonus = L::select(start, d.bonus_at_start(t.cur[0]), bonus);
                 }
-                before = poss[x];
+                before = t.pos[x];
                 let skipped = L::sub(dist, one);
                 let near = L::eq(dist, one);
-                let b16 = L::add(bonus, s(RUN - 2));
-                let b18 = L::add(bonus, s(RUN));
-                let start = L::max(b18, s(RUN + CONSECUTIVE));
+                let b16 = L::add(bonus, L::splat(RUN - 2));
+                let b18 = L::add(bonus, L::splat(RUN));
+                let start = L::max(b18, L::splat(RUN + CONSECUTIVE));
                 let strong = L::lookup(strong_of, bonus);
                 for i in (1..M).rev() {
                     let next = L::and(ran[i - 1], near);
@@ -270,7 +370,7 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
                     first[i] = L::max_or(next, first[i - 1], strong, start);
                 }
                 let hit = L::eq(c, code[0]);
-                let twice = L::add(L::add(bonus, bonus), s(RUN - 4));
+                let twice = L::add(L::add(bonus, bonus), L::splat(RUN - 4));
                 gap[0] = L::select(hit, twice, L::subs(gap[0], dist));
                 ran[0] = hit;
                 open[0] = L::or(open[0], hit);
@@ -356,24 +456,20 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
     t: &mut Columns,
 ) -> u64 {
     unsafe {
-        let widest = b.widest();
-        let cols = L::load(b.cols.as_ptr());
+        let w = Widths::<L>::new(b);
         // Characters matched so far.
-        let mut n = L::splat(0);
-        for (pi, plane) in b.planes.iter().enumerate() {
-            let left = widest.saturating_sub(16 * pi).min(16);
-            if left == 0 {
-                break;
-            }
-            let curs = transpose::<L>(plane.cur.as_ptr());
-            for x in 0..left {
-                let at = 16 * pi + x;
-                let c = L::keep(L::ge(cols, L::splat(at as u8 + 1)), d.code(curs[x]));
+        let mut done = L::splat(0);
+        for part in 0..w.most.div_ceil(16) {
+            let n = (w.most - 16 * part).min(16);
+            let cur = Columns16::<L>::cur(b, part, n);
+            for x in 0..n {
+                let at = 16 * part + x;
+                let c = w.within(at, d.code(cur[x]));
                 put::<L>(&mut t.code, at, c);
-                n = L::count(n, L::eq(c, L::lookup64(&o.forth, o.rows + 1, n)));
+                done = L::count(done, L::eq(c, L::lookup64(&o.forth, o.rows + 1, done)));
             }
         }
-        L::bits(L::ge(n, L::splat(o.rows as u8)))
+        L::bits(L::ge(done, L::splat(o.rows as u8)))
     }
 }
 
@@ -426,9 +522,8 @@ unsafe fn row<L: Lanes, const BASED: bool, const NEXT_BASED: bool>(
     w: Window,
 ) {
     unsafe {
-        let s = |b: u8| L::splat(b);
-        let (code, one, three) = (s(code), s(1), s(3));
-        let (mut diag, mut open) = (s(0), L::none());
+        let (code, one, three) = (L::splat(code), L::splat(1), L::splat(3));
+        let (mut diag, mut open) = (L::splat(0), L::none());
         let (mut score, mut first) = (get::<L>(&t.score, w.from), get::<L>(&t.first, w.from));
         for x in w.from..w.to {
             let own = L::subs(diag, one);
@@ -465,52 +560,47 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
     out: &mut [u8; 64],
 ) {
     unsafe {
-        let s = |b: u8| L::splat(b);
         let m = o.rows;
-        let widest = b.widest();
+        let w = Widths::<L>::new(b);
         // The first and last column where a lane can use each row: where the
         // row matches if all characters are matched as early, and as late, as
         // possible.
         let (mut from, mut to) = ([0u8; 64], [0u8; 64]);
-        let (mut n, mut done) = (s(0), 0);
-        for x in 0..widest {
+        let (mut n, mut done) = (L::splat(0), 0);
+        for x in 0..w.most {
             n = L::count(n, L::eq(get::<L>(&t.code, x), L::lookup64(&o.forth, m + 1, n)));
             from[done & 63] = x as u8;
-            done += L::any(L::ge(n, s(done as u8 + 1))) as usize;
+            done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
         }
         debug_assert!(done == m);
-        (n, done) = (s(0), 0);
-        for x in (0..widest).rev() {
+        (n, done) = (L::splat(0), 0);
+        for x in (0..w.most).rev() {
             n = L::count(n, L::eq(get::<L>(&t.code, x), L::lookup64(&o.back, m + 1, n)));
             to[(m + 63 - done) & 63] = x as u8 + 1;
-            done += L::any(L::ge(n, s(done as u8 + 1))) as usize;
+            done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
         }
 
-        let one = s(1);
+        let one = L::splat(1);
         let strong_of = strong_table::<L>(RUN1);
-        let mut before = L::load(b.off.as_ptr());
-        for (pi, plane) in b.planes.iter().enumerate() {
-            let left = widest.saturating_sub(16 * pi).min(16);
-            if left == 0 {
-                break;
-            }
-            let curs = transpose::<L>(plane.cur.as_ptr());
-            let poss = transpose::<L>(plane.pos.as_ptr());
-            let prevs = if D::PREV { transpose::<L>(plane.prev.as_ptr()) } else { curs };
-            for x in 0..left {
-                let at = 16 * pi + x;
-                let mut bonus = d.bonus(curs[x], prevs[x]);
+        let mut before = w.off;
+        for part in 0..w.most.div_ceil(16) {
+            let n = (w.most - 16 * part).min(16);
+            let c = Columns16::<L>::new::<D>(b, part, n);
+            for x in 0..n {
+                let at = 16 * part + x;
+                let mut bonus = d.bonus(c.cur[x], c.prev[x]);
                 if at == 0 {
-                    bonus = L::select(L::eq(before, poss[0]), d.bonus_at_start(curs[0]), bonus);
+                    let start = L::eq(before, c.pos[0]);
+                    bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
                 }
-                let skipped = L::sub(L::sub(poss[x], before), one);
-                before = poss[x];
-                let near = L::eq(skipped, s(0));
-                let gain = L::add(bonus, s(RUN1 - 2));
-                let gain_near = L::add(bonus, s(RUN1));
-                let start = L::max(gain_near, s(RUN1 + CONSECUTIVE));
+                let skipped = L::sub(L::sub(c.pos[x], before), one);
+                before = c.pos[x];
+                let near = L::eq(skipped, L::splat(0));
+                let gain = L::add(bonus, L::splat(RUN1 - 2));
+                let gain_near = L::add(bonus, L::splat(RUN1));
+                let start = L::max(gain_near, L::splat(RUN1 + CONSECUTIVE));
                 put::<L>(&mut t.skipped, at, skipped);
-                put::<L>(&mut t.near, at, L::keep(near, s(255)));
+                put::<L>(&mut t.near, at, L::keep(near, L::splat(255)));
                 put::<L>(&mut t.gain, at, gain);
                 put::<L>(&mut t.gain_near, at, L::select(near, gain_near, gain));
                 put::<L>(&mut t.start, at, start);
@@ -518,13 +608,13 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
             }
         }
 
-        let code = s(d.row(0));
-        let (mut diag, mut open) = (s(0), L::none());
+        let code = L::splat(d.row(0));
+        let (mut diag, mut open) = (L::splat(0), L::none());
         for x in from[0] as usize..to[1] as usize - 1 {
             let hit = L::eq(get::<L>(&t.code, x), code);
             let gain = get::<L>(&t.gain, x);
             // 16 + 2 * bonus - 2
-            let twice = L::sub(L::add(gain, gain), s(2 * (RUN1 - 2) - 14));
+            let twice = L::sub(L::add(gain, gain), L::splat(2 * (RUN1 - 2) - 14));
             let gap = L::select(hit, twice, L::subs(diag, one));
             open = L::or(open, hit);
             let first = get::<L>(&t.start, x);
@@ -541,8 +631,8 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
                 row::<L, true, true>(t, c, w);
             }
         }
-        let code = s(d.row(m - 1));
-        let mut best = s(0);
+        let code = L::splat(d.row(m - 1));
+        let mut best = L::splat(0);
         for x in from[m - 1] as usize..to[m - 1] as usize {
             let hit = L::eq(get::<L>(&t.code, x), code);
             best = L::max_or(hit, best, get::<L>(&t.score, x), best);
@@ -559,28 +649,22 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
 #[inline(always)]
 pub unsafe fn score_single<L: Lanes, D: Decode<L>>(d: &D, b: &Batch, out: &mut [u8; 64]) {
     unsafe {
-        let s = |b: u8| L::splat(b);
-        let widest = b.widest();
-        let cols = L::load(b.cols.as_ptr());
-        let mut best = s(0);
-        for (pi, plane) in b.planes.iter().enumerate() {
-            let left = widest.saturating_sub(16 * pi).min(16);
-            if left == 0 {
-                break;
-            }
-            let curs = transpose::<L>(plane.cur.as_ptr());
-            let prevs = if D::PREV { transpose::<L>(plane.prev.as_ptr()) } else { curs };
-            for x in 0..left {
-                let alive = L::ge(cols, s((16 * pi + x + 1) as u8));
-                let mut bonus = d.bonus(curs[x], prevs[x]);
-                if pi == 0 && x == 0 {
-                    let pos = transpose::<L>(plane.pos.as_ptr())[0];
-                    let start = L::eq(L::load(b.off.as_ptr()), pos);
-                    bonus = L::select(start, d.bonus_at_start(curs[0]), bonus);
+        let w = Widths::<L>::new(b);
+        let mut best = L::splat(0);
+        for part in 0..w.most.div_ceil(16) {
+            let n = (w.most - 16 * part).min(16);
+            let c = Columns16::<L>::new::<D>(b, part, n);
+            for x in 0..n {
+                let mut bonus = d.bonus(c.cur[x], c.prev[x]);
+                if part + x == 0 {
+                    let start = L::eq(w.off, c.pos[0]);
+                    bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
                 }
-                let score = L::add(L::add(bonus, bonus), s(16));
-                let settled = L::ge(best, s(32));
-                best = L::max_or(L::and_not(alive, settled), best, score, best);
+                let score = L::add(L::add(bonus, bonus), L::splat(SCORE_MATCH as u8));
+                let score = w.within(16 * part + x, score);
+                // Once the best is at a boundary it stays.
+                let settled = L::gt(best, L::splat(31));
+                best = L::select(settled, best, L::max(best, score));
             }
         }
         L::store(out.as_mut_ptr(), best);

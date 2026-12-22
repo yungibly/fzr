@@ -9,7 +9,6 @@ use crate::bits::Bits;
 use crate::plan::Plan;
 use crate::simd::Simd;
 use fzr_core::ItemSpan;
-use fzr_core::kernel::*;
 
 /// Items looked at together.
 pub const BATCH: usize = 8;
@@ -38,11 +37,19 @@ pub unsafe fn run<S: Simd, B: Bits>(
 ) {
     buf.sets.resize(plan.chars.len() * B::WORDS, [0; BATCH]);
     buf.rows.resize(MAX, 0);
-    buf.cells.each_mut().map(|c| c.resize(MAX, 0));
+    let all = cand;
+    for c in &mut buf.cells {
+        c.resize(MAX, 0);
+    }
     // SAFETY: the items are readable, with `PAD` more bytes, so every block of
     // 64 that starts within one is. `sets` has the size `find` needs.
     unsafe {
-        for cand in cand.chunks(BATCH) {
+        for (n, cand) in cand.chunks(BATCH).enumerate() {
+            for &i in all.get(n * BATCH + 24..).unwrap_or(&[]).iter().take(BATCH) {
+                let p = text.as_ptr().add(items.get_unchecked(i as usize).off as usize);
+                S::prefetch(p);
+                S::prefetch(p.add(64));
+            }
             let mut lens = [0; BATCH];
             for (k, &i) in cand.iter().enumerate() {
                 let span = *items.get_unchecked(i as usize);
