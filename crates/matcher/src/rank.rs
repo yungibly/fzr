@@ -1,7 +1,7 @@
 //! Orders matches: by score, then by the criteria of `--tiebreak`, then by
 //! position. Only as many are sorted as somebody asks for.
 use crate::algo::{Kind, Text};
-use crate::chunk::{Part, View};
+use crate::chunk::{Part, View, fits_v2, is_ascii};
 use crate::query::{ItemScratch, Query, Required};
 use crate::{Criterion, chars};
 use fzr_core::{Cancel, Chunk, Pool};
@@ -20,6 +20,7 @@ pub struct Matches<'a> {
 /// from high to low bits: 16, 48 and 32 bits.
 pub type Key = u128;
 const SCORE_SHIFT: u32 = 80;
+const CRITERIA: Key = 0xFFFF_FFFF_FFFF << 32;
 
 pub fn index(key: Key, tac: bool) -> u32 {
     if tac { !(key as u32) } else { key as u32 }
@@ -82,6 +83,21 @@ impl Query {
             };
             key << 16 | value as u64
         })
+    }
+
+    /// Whether the match has a higher score than one within the file name can
+    /// have, so does not lie there. Only knows about single fuzzy terms.
+    fn is_better_outside(&self, chunk: &Chunk, i: usize, score: u16, s: &mut ItemScratch) -> bool {
+        let (algo, text) = (&self.config.algo, chunk.text(i));
+        if !self.is_direct() || algo.v1 || !is_ascii(chunk, i) {
+            return false;
+        }
+        let Some(needle) = self.pattern.sets[0][0].needles().next() else { return false };
+        fits_v2(text.len(), needle.text.len())
+            && memchr::memrchr2(b'/', b'\\', text).is_some_and(|slash| {
+                let inside = algo.limit_from(text, slash, &needle, &mut s.algo);
+                inside.is_none_or(|most| most < score as i64)
+            })
     }
 
     /// A lower bound for what [`tiebreak`](Self::tiebreak) returns, found
@@ -165,8 +181,14 @@ impl Required {
         if self.case_sensitive { b } else { b.to_ascii_lowercase() }
     }
     /// Where the needle's first character occurs first, and where the shortest
-    /// beginning of `text` that contains all characters in order ends.
+    /// beginning of `text` that contains all characters in order ends. The
+    /// same for the whole needle if it is not fuzzy.
     fn within(&self, text: &[u8]) -> Option<(usize, usize)> {
+        if !self.fuzzy {
+            let is = |w: &[u8]| w.iter().zip(&self.text).all(|(&b, &c)| self.fold(b) == c);
+            let at = text.windows(self.text.len()).position(is)?;
+            return Some((at, at + self.text.len()));
+        }
         let mut bytes = text.iter().enumerate();
         let mut find = |c: u8| bytes.find(|(_, b)| self.fold(**b) == c).map(|(i, _)| i);
         let first = find(self.text[0])?;
@@ -178,10 +200,6 @@ impl Required {
         let last = self.text[self.text.len() - 1];
         text.iter().rposition(|&b| self.fold(b) == last).map_or(0, |i| i + 1)
     }
-}
-
-fn is_ascii(chunk: &Chunk, i: usize) -> bool {
-    chunk.meta().non_ascii[i / 64] >> (i % 64) & 1 == 0
 }
 
 fn end_value(end: usize, trim_len: u16) -> u16 {
@@ -242,29 +260,61 @@ impl Least {
 struct Best {
     keys: Vec<Key>,
     limit: usize,
+    /// How many more there may be before the highest are dropped.
+    spare: usize,
     /// Keys from here on are not among the lowest.
     bound: Key,
+    /// Matches whose keys are not known yet.
+    open: Vec<Open>,
+    scratch: ItemScratch,
+}
+
+struct Open {
+    /// The key is not lower than this.
+    floor: Key,
+    chunk: u32,
+    item: u32,
+    /// As in [`Query::tiebreak`].
+    outside: bool,
 }
 
 impl Best {
-    fn new(limit: usize) -> Best {
-        Best { keys: Vec::new(), limit, bound: Key::MAX }
+    fn new(limit: usize, spare: usize) -> Best {
+        let (keys, open, scratch) = Default::default();
+        Best { keys, limit, spare, bound: Key::MAX, open, scratch }
     }
     #[inline]
     fn push(&mut self, key: Key) {
         if key < self.bound {
             self.keys.push(key);
-            if self.keys.len() >= self.limit * 2 + 64 {
+            if self.keys.len() >= self.limit + self.spare {
                 self.trim();
             }
         }
     }
     fn trim(&mut self) {
-        if self.keys.len() > self.limit {
+        if self.keys.len() >= self.limit {
             self.keys.select_nth_unstable(self.limit - 1);
             self.keys.truncate(self.limit);
-            self.bound = self.keys[self.limit - 1];
+            self.bound = self.bound.min(self.keys[self.limit - 1]);
         }
+    }
+    /// Computes the keys of the open matches, the most promising ones first,
+    /// so that most of them turn out to be out of the question.
+    fn settle(&mut self, m: &Matches, cancel: &Cancel) {
+        let mut open = std::mem::take(&mut self.open);
+        open.sort_unstable_by_key(|o| o.floor);
+        for o in open.drain(..) {
+            if o.floor >= self.bound || cancel.is_cancelled() {
+                break;
+            }
+            let (chunk, item) = (&m.chunks[o.chunk as usize], o.item as usize);
+            let score = u16::MAX - (o.floor >> SCORE_SHIFT) as u16;
+            let outside = o.outside || m.query.is_better_outside(chunk, item, score, &mut self.scratch);
+            let criteria = m.query.tiebreak(chunk, item, outside, &mut self.scratch);
+            self.push(o.floor & !CRITERIA | (criteria as Key) << 32);
+        }
+        self.open = open;
     }
 }
 
@@ -331,25 +381,29 @@ pub fn best(
     let cutoff = scores.cutoff(limit);
     let todo: Vec<usize> =
         (0..m.parts.len()).filter(|&c| m.parts[c].count > 0 && m.parts[c].best >= cutoff && !done(c)).collect();
-    let workers: Vec<Mutex<(Best, ItemScratch)>> =
-        (0..pool.threads()).map(|_| Mutex::new((Best::new(limit), ItemScratch::default()))).collect();
-    let bound = if head.len() >= limit { head[limit - 1] } else { Key::MAX };
     let tac = m.query.config.opts.tac;
     // Whether it takes more than a look at the item to rank it.
     let aligns = m.query.criteria().any(|c| c != Criterion::Length);
     let by_name = m.query.sig != 0 && m.query.criteria().any(|c| c == Criterion::Pathname);
     let least = m.query.least();
+    let spare = if aligns { 32 } else { limit };
+    let workers: Vec<Mutex<Best>> =
+        (0..pool.threads()).map(|_| Mutex::new(Best::new(limit, spare))).collect();
+    // The lowest bound that any worker has found.
+    let bound = Mutex::new(if head.len() >= limit { head[limit - 1] } else { Key::MAX });
     const GROUP: usize = 4;
     pool.run(todo.len().div_ceil(GROUP), |w, g| {
-        let (best, scratch) = &mut *workers[w].lock().unwrap();
-        best.bound = best.bound.min(bound);
+        let best = &mut *workers[w].lock().unwrap();
+        best.bound = best.bound.min(*bound.lock().unwrap());
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
+            if cancel.is_cancelled() {
+                return;
+            }
             let chunk = &m.chunks[c];
             let view = m.views.get(c).filter(|_| by_name).and_then(|v| v.get());
             let names = view.map(|v| v.names());
-            let mut stopped = false;
             m.parts[c].for_each(|item, score| {
-                if score < cutoff || score_key(score) >= best.bound || stopped {
+                if score < cutoff || score_key(score) >= best.bound {
                     return;
                 }
                 let index = chunk.base() + item as u32;
@@ -363,23 +417,23 @@ pub fn best(
                     return;
                 }
                 let outside = names.is_some_and(|n| n.lacks(m.query.sig, chunk, item));
-                if key(m.query.tiebreak_floor(chunk, item, outside)) >= best.bound {
-                    return;
+                let floor = key(m.query.tiebreak_floor(chunk, item, outside));
+                if floor < best.bound {
+                    best.open.push(Open { floor, chunk: c as u32, item: item as u32, outside });
                 }
-                best.push(key(m.query.tiebreak(chunk, item, outside, scratch)));
-                stopped = cancel.is_cancelled();
             });
-            if cancel.is_cancelled() {
-                return;
-            }
+            best.settle(m, cancel);
         }
+        best.trim();
+        let mut bound = bound.lock().unwrap();
+        *bound = best.bound.min(*bound);
     });
     if cancel.is_cancelled() {
         return None;
     }
     let mut all = head.to_vec();
     for w in workers {
-        all.append(&mut w.into_inner().unwrap().0.keys);
+        all.append(&mut w.into_inner().unwrap().keys);
     }
     all.sort_unstable();
     all.truncate(limit);

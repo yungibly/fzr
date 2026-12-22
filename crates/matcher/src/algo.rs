@@ -64,6 +64,9 @@ impl Needle<'_> {
     /// alone what has a lowercase form but is not a capital letter, like U+2163.
     #[inline(always)]
     fn fold_v2(&self, c: u32, class: u8) -> u32 {
+        if c < 128 {
+            return self.fold(c);
+        }
         let c = if !self.case_sensitive && class == UPPER { chars::to_lower(c) } else { c };
         if self.normalize { chars::normalize(c) } else { c }
     }
@@ -88,6 +91,7 @@ pub struct Scratch {
     score: Vec<i16>,
     /// Length of the consecutive run that ends at a cell.
     run: Vec<i16>,
+    limit: Vec<(i32, i32)>,
     /// Matched characters of one term.
     pub matched: Vec<u32>,
 }
@@ -96,6 +100,8 @@ pub struct Algo {
     pub tables: Tables,
     /// Bonus for the start of the text or a character after whitespace.
     pub white: i16,
+    /// The highest bonus there is.
+    top: i16,
     /// Prefer the first or the last of equally good matches.
     pub forward: bool,
     pub v1: bool,
@@ -105,7 +111,8 @@ impl Algo {
     pub fn new(scheme: Scheme, forward: bool, v1: bool) -> Algo {
         let tables = Tables::new(scheme);
         let white = tables.bonus[WHITE as usize][LOWER as usize];
-        Algo { tables, white, forward, v1 }
+        let top = tables.bonus.iter().flatten().fold(0, |a, &b| a.max(b));
+        Algo { tables, white, top, forward, v1 }
     }
 
     #[inline(always)]
@@ -187,23 +194,81 @@ impl Algo {
         if s.first.len() < m {
             return None;
         }
-        Some(self.align(needle.text, last, pos, s))
+        Some(self.align(pat, last, pos, s))
+    }
+
+    /// The most that a match which begins at `from` or later can score with
+    /// `fuzzy_v2`, or `None` if there is none.
+    ///
+    /// Matching the rest of the text on its own would not do: `align` gives up
+    /// a consecutive run for a gap that scores more at that point, so what
+    /// comes before can change the score of a match that it is no part of. But
+    /// it never scores more than it would if gaps cost nothing and each
+    /// character got the best bonus of the run that it may be in.
+    pub fn limit_from<T: Text>(
+        &self,
+        text: T,
+        from: usize,
+        needle: &Needle,
+        s: &mut Scratch,
+    ) -> Option<i64> {
+        const NONE: i32 = i32::MIN / 2;
+        let m = needle.text.len();
+        // By row: the highest score so far, and the best bonus of a run that
+        // ends at the current column.
+        s.limit.clear();
+        s.limit.resize(m, (NONE, 0));
+        let mut prev = self.class_before(text, from);
+        for i in from..text.len() {
+            let c = text.at(i);
+            let class = self.class(c);
+            let c = needle.fold_v2(c, class);
+            let own = self.bonus(prev, class) as i32;
+            prev = class;
+            for row in (0..m).rev() {
+                if c != needle.text[row] {
+                    s.limit[row].1 = 0;
+                    continue;
+                }
+                let (score, run) = if row == 0 {
+                    (own * FIRST_CHAR_MULTIPLIER as i32, own)
+                } else {
+                    let (before, run) = s.limit[row - 1];
+                    let bonus = own.max(run);
+                    (before + bonus.max(BONUS_CONSECUTIVE as i32), bonus)
+                };
+                s.limit[row] = (s.limit[row].0.max(score + SCORE_MATCH as i32), run);
+            }
+        }
+        Some(s.limit[m - 1].0 as i64).filter(|&limit| limit > 0)
+    }
+
+    /// The class assumed or found before a character.
+    #[inline(always)]
+    fn class_before<T: Text>(&self, text: T, i: usize) -> u8 {
+        if i == 0 { self.tables.initial } else { self.class(text.at(i - 1)) }
     }
 
     /// The best occurrence of a single character.
-    fn single<T: Text>(&self, text: T, needle: &Needle, pos: Option<&mut Vec<u32>>) -> Option<Match> {
+    fn single<T: Text>(
+        &self,
+        text: T,
+        needle: &Needle,
+        pos: Option<&mut Vec<u32>>,
+    ) -> Option<Match> {
         let mut best = None;
-        for i in 0..text.len() {
+        // Forwards, the first one at a boundary is good enough.
+        let enough = if self.forward { BONUS_BOUNDARY } else { self.top };
+        for k in 0..text.len() {
+            let i = if self.forward { k } else { text.len() - 1 - k };
             let c = text.at(i);
-            let class = self.class(c);
-            if needle.fold_v2(c, class) != needle.text[0] {
+            if needle.fold_v2(c, self.class(c)) != needle.text[0] {
                 continue;
             }
-            let prev = if i == 0 { self.tables.initial } else { self.class(text.at(i - 1)) };
-            let bonus = self.bonus(prev, class);
-            if best.is_none_or(|(b, _)| bonus > b || !self.forward && bonus == b) {
+            let bonus = self.bonus(self.class_before(text, i), self.class(c));
+            if best.is_none_or(|(b, _)| bonus > b) {
                 best = Some((bonus, i));
-                if self.forward && bonus >= BONUS_BOUNDARY {
+                if bonus >= enough {
                     break;
                 }
             }
@@ -319,8 +384,7 @@ impl Algo {
         end: usize,
         mut pos: Option<&mut Vec<u32>>,
     ) -> i64 {
-        let mut prev =
-            if start == 0 { self.tables.initial } else { self.class(text.at(start - 1)) };
+        let mut prev = self.class_before(text, start);
         let (mut p, mut score, mut in_gap, mut run, mut first) = (0, 0i64, false, 0, 0i16);
         for i in start..end {
             let c = text.at(i);
