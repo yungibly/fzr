@@ -14,15 +14,24 @@ It runs on Linux and macOS, on x86-64 and ARM.
 
 ## Install
 
-With [Rust](https://rustup.rs) 1.89 or newer:
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew install yungibly/tap/fzr
+```
+
+Or with [Rust](https://rustup.rs) 1.89 or newer, which puts `fzr` into
+`~/.cargo/bin`:
 
 ```sh
 cargo install --locked --git https://github.com/yungibly/fzr fzr-app
 ```
 
-This puts `fzr` into `~/.cargo/bin`. For ctrl-t (files), ctrl-r (history),
-alt-c (directories) and `**<tab>` completion, add one line to the
-configuration of your shell:
+The [releases](https://github.com/yungibly/fzr/releases) have the program by
+itself.
+
+For ctrl-t (files), ctrl-r (history), alt-c (directories) and `**<tab>`
+completion, add one line to the configuration of your shell:
 
 ```sh
 eval "$(fzr --bash)"        # ~/.bashrc
