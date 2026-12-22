@@ -108,12 +108,13 @@ impl<L: Bytes> Codes<L> {
         let mut sets: Vec<(u8, u16)> = Vec::new();
         let mut values = Vec::new();
         for high in 0..8u8 {
-            for value in 0..=255 {
-                let has = |l: &u8| bonus(class(high << 4 | l), LOWER) == value;
-                let low = (0..16).filter(has).fold(0u16, |s, l| s | 1 << l);
-                if low == 0 || value == other {
+            let after: [u8; 16] =
+                std::array::from_fn(|l| bonus(class(high << 4 | l as u8), LOWER));
+            for (i, &value) in after.iter().enumerate() {
+                if value == other || after[..i].contains(&value) {
                     continue;
                 }
+                let low = (0..16).filter(|&l| after[l] == value).fold(0u16, |s, l| s | 1 << l);
                 let same = |i: &usize| sets[*i].1 == low && values[*i] == value;
                 match (0..sets.len()).find(same) {
                     Some(i) => sets[i].0 |= 1 << high,

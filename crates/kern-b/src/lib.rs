@@ -5,6 +5,11 @@
 //! - `filter` finds out which items match, and `lanes` scores these; if most
 //!   of a chunk will match, `lanes` alone looks at all of it.
 //! - `long` is for the rare items and patterns too long for these.
+//!
+//! Closures with vector operations must not go to library functions such as
+//! `array::map`: these are compiled for the baseline, and then nothing of a
+//! better instruction set gets inlined.
+#![allow(clippy::needless_range_loop)]
 mod baseline;
 mod cell;
 mod filter;
