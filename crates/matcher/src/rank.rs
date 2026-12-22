@@ -346,7 +346,7 @@ pub fn best(
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
             let chunk = &m.chunks[c];
             let view = m.views.get(c).filter(|_| by_name).and_then(|v| v.get());
-            let names = view.map_or(&[][..], |v| v.names(chunk));
+            let names = view.map(|v| v.names());
             let mut stopped = false;
             m.parts[c].for_each(|item, score| {
                 if score < cutoff || score_key(score) >= best.bound || stopped {
@@ -362,7 +362,7 @@ pub fn best(
                 if floor >= best.bound {
                     return;
                 }
-                let outside = names.get(item).is_some_and(|name| m.query.sig & !name != 0);
+                let outside = names.is_some_and(|n| n.lacks(m.query.sig, chunk, item));
                 if key(m.query.tiebreak_floor(chunk, item, outside)) >= best.bound {
                     return;
                 }

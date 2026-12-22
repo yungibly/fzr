@@ -115,6 +115,29 @@ fn links_are_looked_at_again() {
     }
 }
 
+/// Of an ignored directory, only what git tracks is listed. That must not be
+/// forgotten while the directory above it stays the same.
+#[test]
+fn ignored_directories_stay_ignored() {
+    let t = saved_tree("ignored");
+    t.run_git("", &["init", "-q"]);
+    t.run_git("", &["add", "-f", "d3"]);
+    t.dir.file("t/.gitignore", "d3\nd4\n");
+    settle();
+    let opts = WalkOptions { ignore_files: true, ..caching_options(&t.root) };
+    let (first, _) = run(&opts, &t.caching());
+    let (second, stats) = run(&opts, &t.caching());
+    assert_eq!((&second, stats.dirs_read), (&first, 0));
+    for new in ["d3/untracked", "d3/s3/untracked", "d3/new/untracked", "d4/untracked"] {
+        t.dir.file(&format!("t/{new}"), "");
+    }
+    settle();
+    for _ in 0..2 {
+        assert_eq!(run(&opts, &t.caching()).0, first);
+    }
+    assert_eq!(run(&opts, &t.caching()).1.dirs_read, 0);
+}
+
 #[test]
 fn only_the_user_may_read_saved_lists() {
     let t = saved_tree("mode");
@@ -262,6 +285,13 @@ fn edit(t: &Tree, rng: &mut Rng) {
     }
 }
 
+fn dirs_with_links(dir: &Path) -> usize {
+    let entries: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
+    let is_link = |e: &fs::DirEntry| e.file_type().unwrap().is_symlink();
+    let dirs = entries.iter().filter(|e| e.file_type().unwrap().is_dir());
+    entries.iter().any(is_link) as usize + dirs.map(|e| dirs_with_links(&e.path())).sum::<usize>()
+}
+
 #[test]
 fn random_edits_between_runs() {
     let mut total = WalkStats::default();
@@ -280,9 +310,15 @@ fn random_edits_between_runs() {
             ..caching_options(&t.root)
         };
         (0..60).for_each(|_| edit(&t, &mut rng));
+        if rng.chance(50) {
+            // Ignored directories that hold tracked files.
+            t.run_git("", &["add", "-f", "."]);
+            t.dir.file("t/.gitignore", rng.pick(&["*\n", "sub\na\n", "*\n!*/\n", "/*/\n"]));
+        }
         for step in 0..12 {
             // Without the pause, directories are too fresh to be relied on.
-            if rng.chance(80) {
+            let settled = rng.chance(80);
+            if settled {
                 settle();
             }
             let (got, stats) = run(&opts, &t.caching());
@@ -291,6 +327,12 @@ fn random_edits_between_runs() {
             total.dirs_read += stats.dirs_read;
             total.dirs_reused += stats.dirs_reused;
             total.removed += stats.removed;
+            if settled && !opts.follow {
+                // What stayed the same is known to be the same.
+                let (again, stats) = run(&opts, &t.caching());
+                assert_eq!(again, got, "seed {seed}, step {step}, {opts:?}, {stats:?}");
+                assert!(stats.dirs_read <= dirs_with_links(&t.root), "seed {seed}, step {step}, {opts:?}, {stats:?}");
+            }
             (0..rng.below(4)).for_each(|_| edit(&t, &mut rng));
         }
     }

@@ -168,7 +168,7 @@ pub(super) fn yaml(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
             b'|' | b'>' if fresh && depth == 0 => {
                 let end = i + 1 + run(&s[i + 1..], |b| matches!(b, b'-' | b'+' | b'0'..=b'9'));
                 p.put(i, end, Class::Marker);
-                *ctx = Ctx { kind: BLOCK, n: 0, tag: parent as u32 };
+                *ctx = Ctx::new(BLOCK, 0, parent as u32);
                 i = end;
                 fresh = false;
             }

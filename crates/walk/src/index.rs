@@ -354,6 +354,20 @@ mod tests {
     }
 
     #[test]
+    fn split_indexes_are_put_together() {
+        let base = index(&["a", "b", "c", "d"]);
+        let mut split = index(&["", "bb", "e"]);
+        split.entries[0] = Entry::new(0, 0, EntryKind::Symlink);
+        let (deleted, replaced) = ([0b0001], [0b0100]);
+        let whole = split.merge(&base, &deleted, &replaced).unwrap();
+        let got: Vec<_> = (0..whole.entries.len()).map(|i| whole.get(i)).collect();
+        let file = |name: &'static str| (name.as_bytes(), EntryKind::File);
+        assert_eq!(got, [file("b"), file("bb"), (b"c", EntryKind::Symlink), file("d"), file("e")]);
+        // More replaced entries than there are replacements.
+        assert!(index(&["bb"]).merge(&base, &deleted, &replaced).is_none());
+    }
+
+    #[test]
     fn listing_id_sees_direct_changes_only() {
         let id = |names: &[&str]| {
             let ix = index(names);

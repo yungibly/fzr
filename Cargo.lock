@@ -39,6 +39,7 @@ dependencies = [
  "fzr-walk",
  "libc",
  "memchr",
+ "unicode-width",
 ]
 
 [[package]]

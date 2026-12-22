@@ -35,9 +35,10 @@ pub struct WalkOptions {
     /// Enter directories through symbolic links. Without this, links to
     /// directories are not listed.
     pub follow: bool,
-    /// Leave out what `.gitignore` and `.ignore` files, `.git/info/exclude`
-    /// and the user's global excludes file say, unless git tracks it. Also
-    /// leaves out everything called `.git`.
+    /// Leave out what `.gitignore` files, `.git/info/exclude` and the user's
+    /// global excludes file say in a git repository, unless it is tracked, and
+    /// what `.ignore` files say anywhere. Also leaves out everything called
+    /// `.git`.
     pub ignore_files: bool,
     /// Directories not to enter: names, or paths with a slash inside that
     /// match the end of a directory's path.

@@ -20,6 +20,8 @@ pub struct Plan {
     pub sig: u64,
     /// `class * 8` of each byte.
     pub class8: [u8; 256],
+    /// `class * 8` of what is assumed before an item.
+    pub initial8: u8,
     /// `pair[class8[previous] + class]`: the bonus.
     pub pair: [u8; 64],
 }
@@ -43,6 +45,7 @@ impl Plan {
             chars: chars.iter().map(|&b| Splat([b; 64])).collect(),
             sig: p.bytes.iter().fold(0, |a, &b| a | signature_bit(b)),
             class8: p.tables.class.map(|c| c * 8),
+            initial8: p.tables.initial * 8,
             pair,
             pattern: p.clone(),
         }

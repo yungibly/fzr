@@ -137,7 +137,7 @@ match = re.‹f:match›(p)
 ‹k:end›
 ‹k:when› ‹s:?"› ‹k:then› x.‹f:split›(‹s:/=/›, ‹n:2›); re = ‹s:/›
 ‹s:  ['"] # x›
-‹s:/›x; [‹C::+›, ‹C::/›, ‹C::[]=]›; ‹s:"a"› =~ ‹s://›; ‹v:$'›
+‹s:/x›; [‹C::+›, ‹C::/›, ‹C::[]=]›; ‹s:"a"› =~ ‹s://›; ‹v:$'›
 ==> a.pl
 ‹c:#!/usr/bin/perl -w›
 ‹k:use› strict; ‹k:use› Foo::Bar;
@@ -230,7 +230,7 @@ f <- ‹k:function›(x, ...) { ‹k:if› (‹f:is.null›(x)) ‹C:TRUE› ‹
 ‹s:	raw $x›
 	‹e:END›
 ‹k:}›
-‹k:case› ‹s:"›‹v:$1›‹s:"› ‹k:in› ‹a:-h›|--help) ‹f:usage›;; *) ‹k:exit› ‹n:1›;; ‹k:esac› ‹c:# end›
+‹k:case› ‹s:"›‹v:$1›‹s:"› ‹k:in› -h|--help) ‹f:usage›;; *) ‹k:exit› ‹n:1›;; ‹k:esac› ‹c:# end›
 ‹f:curl› ‹a:-sSL› \
   ‹a:--fail› ‹s:"https://x"› && ‹v:FOO›=1 ‹f:make› ‹a:-j4›
 ‹f:echo› ‹s:'multi›
@@ -486,3 +486,31 @@ Text ‹`:``code``› ‹E:*em*› ‹S:**b**› ‹k::ref:›‹L:`x`› ‹L:`
 ‹-:-old›
 ‹+:+new›
 ‹c:\ No newline at end of file›
+==> b.js
+‹k:const› list = ‹s:`<ul>›‹e:${›items.‹f:map›((i) => {
+  ‹k:if› (i > ‹n:1›) { ‹k:return› ‹s:`<li>›‹e:${i}›‹s:</li>`›; } ‹c:// it's›
+  ‹k:return› ‹s:`<li class="›‹e:${›
+    ‹f:odd›(i) ? ‹s:'o'› : ‹s:"e"›‹e:}›‹s:">›‹e:${i}›
+‹s:  </li>`›;
+}).‹f:join›(‹s:''›)‹e:}›‹s:</ul>`›;
+‹k:let› a = s.‹f:replace›(‹s:/ +$/g›, ‹s:' '›), b = x++ / ‹n:2›, c = ‹s:`›‹e:${a}›‹s:`›;
+done / ‹n:2›;
+==> b.sh
+‹v:name›=‹s:"›‹v:$(›
+  ‹f:printf› ‹s:'%s"'› ‹s:"›‹v:$(basename "$0")›‹s:"› ‹c:# it's›
+  ‹k:case› ‹v:$1› ‹k:in› a) (‹f:echo› ‹s:"b"›) ;; ‹k:esac›
+  ‹f:sort›‹v:)›‹s:"› && ‹f:run› ‹s:"›‹v:$name›‹s:"›
+‹f:git› commit ‹a:-m› ‹s:"›‹v:$(›‹f:cat› ‹e:<<'EOF'›
+‹s:It's "done"›
+‹e:EOF›
+‹v:)›‹s:"› ‹a:--quiet› ‹s:"x ›‹v:$((1 + 2))›‹s:"›
+‹k:exit›
+==> b.rb
+puts text.match ‹s:/a b/i›, a / ‹n:2›
+wide = ‹s:/ \A(\d+)›
+‹s:  "\/" #{'/'} /mx›.freeze
+all = ‹s:%r%a/b%i›.‹f:match?›(x), [‹s:?a›, ‹s:?\n›, y ? ‹n:1› : ‹n:2›]
+io.puts ‹e:<<EOS›, ‹s:%x{ls}›
+‹s:it's›
+‹e:EOS›
+‹k:def› /(other) = ‹k:self›

@@ -1,6 +1,8 @@
 //! The operations the kernel needs from an instruction set, and a version of
 //! them in plain Rust.
+use crate::bits::Bits;
 use crate::plan::{Plan, Splat};
+use crate::sparse::{BATCH, follow};
 
 /// Where in a block of 64 bytes each bonus or more is given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,6 +26,17 @@ pub trait Simd: Copy + 'static {
     /// # Safety
     /// 64 bytes at `p` must be readable, and `p[-1]` unless `first`.
     unsafe fn levels(p: *const u8, plan: &Plan, first: bool) -> Levels;
+
+    /// Which items of a batch have an occurrence of every row's character,
+    /// each behind the last row's. `sets` has `B::WORDS` arrays for each
+    /// character, and `lens` the lengths, up to `64 * B::WORDS`.
+    ///
+    /// # Safety
+    /// `rows` must be numbers of characters in `sets`.
+    #[inline(always)]
+    unsafe fn follow<B: Bits>(rows: &[u8], sets: &[[u64; BATCH]], lens: &[u64; BATCH]) -> u32 {
+        follow::<B>(rows, sets, lens)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -48,7 +61,7 @@ impl Simd for Portable {
     unsafe fn levels(p: *const u8, plan: &Plan, first: bool) -> Levels {
         let mut l = Levels::default();
         // SAFETY: readable unless `first`, by contract.
-        let mut prev = if first { plan.pattern.tables.initial * 8 } else { plan.class8[unsafe { *p.sub(1) } as usize] };
+        let mut prev = if first { plan.initial8 } else { plan.class8[unsafe { *p.sub(1) } as usize] };
         for i in 0..64 {
             // SAFETY: the caller promises 64 readable bytes.
             let class8 = plan.class8[unsafe { *p.add(i) } as usize];

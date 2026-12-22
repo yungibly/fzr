@@ -20,7 +20,7 @@ pub(super) fn markdown(s: &[u8], state: &mut State, p: &mut Paint) {
             if body == b"---" || body == b"+++" {
                 p.put(0, s.len(), Class::Marker);
                 embed(langs::named(if body[0] == b'-' { "YAML" } else { "TOML" }), state);
-                state.outer = Ctx { kind: FRONT, n: 0, tag: body[0] as u32 };
+                state.outer = Ctx::new(FRONT, 0, body[0] as u32);
                 return;
             }
         }
@@ -71,7 +71,7 @@ pub(super) fn markdown(s: &[u8], state: &mut State, p: &mut Paint) {
             let word = word.strip_prefix(b".").unwrap_or(word);
             let word = &word[..run(word, |b| is_word(b) || matches!(b, b'+' | b'#' | b'-'))];
             embed(detect::by_word(word), state);
-            state.outer = Ctx { kind: FENCE, n: n.min(255) as u8, tag: b as u32 };
+            state.outer = Ctx::new(FENCE, n.min(255) as u8, b as u32);
         }
         b'#' if after(run(body, |b| b == b'#')) && run(body, |b| b == b'#') <= 6 => {
             p.put(lead, s.len(), Class::Heading);
@@ -247,7 +247,7 @@ pub(super) fn rst(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
             p.put(at, s.len(), Class::Link);
         } else {
             p.put(at, s.len(), Class::Comment);
-            *ctx = Ctx { kind: COMMENT, n: 0, tag: lead as u32 + 1 };
+            *ctx = Ctx::new(COMMENT, 0, lead as u32 + 1);
         }
         return;
     }

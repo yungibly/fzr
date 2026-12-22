@@ -138,8 +138,10 @@ impl Session {
         // SAFETY: both were just opened and belong to nobody else.
         let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
         // Children must not keep the terminal open.
-        // SAFETY: no pointers involved.
-        [master.as_raw_fd(), slave.as_raw_fd()].map(|fd| check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }));
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: no pointers involved.
+            check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) });
+        }
         let mut c = command(line, &dir);
         c.stdin(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap()).stdout(Stdio::piped());
         // SAFETY: only makes system calls between fork and exec.

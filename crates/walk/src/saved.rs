@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime};
 
 const MAGIC: u64 = u64::from_ne_bytes(*b"fzrlist\n");
 /// Changes with the format, `hash`, and the meaning of any stored value.
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 const HEADER: usize = 16;
 const PREFIX: &str = "list-";
 const TEMPORARY: &str = "new-";

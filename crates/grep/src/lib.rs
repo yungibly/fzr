@@ -4,8 +4,8 @@
 //! its budget allows. A search goes through that memory in the order of the
 //! file list. When the query extends an earlier one, only the lines that
 //! matched before are looked at. Results are shown before anything touches
-//! the disk; the same call then looks for files that have changed since they
-//! were read and corrects the results.
+//! the disk; the same call then looks for files that are new, gone or changed
+//! and corrects the results.
 mod cells;
 mod files;
 mod items;

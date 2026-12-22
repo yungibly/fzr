@@ -7,7 +7,8 @@ use crate::query::{Fast, FastSet, FastTerm, ItemScratch, Query, select};
 use fzr_core::chunk::signature_bit;
 use fzr_core::kernel::*;
 use fzr_core::{Cancel, Chunk, ChunkBuilder, Store};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// The matches of one chunk.
 #[derive(Default)]
@@ -109,8 +110,7 @@ pub struct View {
     /// With `--nth`, one chunk per range, with the same items reduced to what
     /// that range selects.
     fields: Vec<Arc<Chunk>>,
-    /// See `names`.
-    names: OnceLock<Box<[u64]>>,
+    names: OnceLock<Names>,
 }
 
 impl View {
@@ -150,22 +150,9 @@ impl View {
         size_of::<View>() + self.folds.len() * (8 + 64 * 8) + fields
     }
 
-    /// The characters of each item from its last slash on, as in `Meta::sig`;
-    /// all ones if it has no slash or is not ASCII.
-    pub fn names(&self, chunk: &Chunk) -> &[u64] {
-        self.names.get_or_init(|| {
-            let non_ascii = &chunk.meta().non_ascii;
-            let name = |i: usize| {
-                let text = chunk.text(i);
-                match memchr::memrchr2(b'/', b'\\', text) {
-                    Some(slash) if non_ascii[i / 64] >> (i % 64) & 1 == 0 => {
-                        text[slash..].iter().fold(0, |sig, &b| sig | signature_bit(b))
-                    }
-                    _ => !0,
-                }
-            };
-            (0..chunk.len()).map(name).collect()
-        })
+    pub fn names(&self) -> &Names {
+        let items = self.folds.len() * 64;
+        self.names.get_or_init(|| Names((0..items).map(|_| AtomicU64::new(0)).collect()))
     }
 
     /// Whether a kernel can deal with every item of the chunk.
@@ -173,6 +160,34 @@ impl View {
         self.fields.is_empty()
             && fits_v2(self.longest, needle)
             && chunk.meta().non_ascii.iter().all(|&w| w == 0)
+    }
+}
+
+/// The characters in the file name of each item, as in `Meta::sig`, for items
+/// that somebody has asked about; zero for the others.
+pub struct Names(Box<[AtomicU64]>);
+
+static SIGNATURE_BITS: LazyLock<[u64; 256]> =
+    LazyLock::new(|| std::array::from_fn(|b| signature_bit(b as u8)));
+
+impl Names {
+    /// Whether an item has a slash and lacks one of the characters in `sig`
+    /// from its last slash on.
+    pub fn lacks(&self, sig: u64, chunk: &Chunk, i: usize) -> bool {
+        let known = &self.0[i];
+        let mut name = known.load(Ordering::Relaxed);
+        if name == 0 {
+            let text = chunk.text(i);
+            name = match memchr::memrchr2(b'/', b'\\', text) {
+                Some(slash) if text.is_ascii() => {
+                    let bits = &*SIGNATURE_BITS;
+                    text[slash..].iter().fold(0, |sig, &b| sig | bits[b as usize])
+                }
+                _ => !0,
+            };
+            known.store(name, Ordering::Relaxed);
+        }
+        sig & !name != 0
     }
 }
 

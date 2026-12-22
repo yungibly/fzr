@@ -46,6 +46,11 @@ impl Scope {
         let id = rules.id();
         Arc::new(Scope { root, rules, id })
     }
+
+    /// The scope inside a subdirectory that git ignores.
+    pub fn excluded(&self) -> Arc<Scope> {
+        Scope::new(self.root, Rules { excluded: true, ..self.rules.clone() })
+    }
 }
 
 /// Repositories met so far, by their work tree's absolute path.

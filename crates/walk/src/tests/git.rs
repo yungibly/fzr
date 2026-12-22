@@ -378,6 +378,33 @@ fn index_formats() {
     }
 }
 
+/// During a merge conflict the index has the file up to three times.
+#[test]
+fn unmerged_files_are_listed_once() {
+    for version in ["2", "4"] {
+        let t = tree("unmerged");
+        t.git("", &["init", "-q", "-b", "one"]);
+        t.dir.file("t/d/both.o", "base");
+        t.dir.file("t/z", "");
+        t.git("", &["add", "."]);
+        t.git("", &["commit", "-qm", "x"]);
+        t.git("", &["branch", "two"]);
+        t.dir.file("t/d/both.o", "one");
+        t.git("", &["commit", "-qam", "x"]);
+        t.git("", &["checkout", "-q", "two"]);
+        t.dir.file("t/d/both.o", "two");
+        t.git("", &["commit", "-qam", "x"]);
+        t.git("", &["-c", "alias.conflict=!git merge one || true", "conflict"]);
+        t.git("", &["update-index", "--index-version", version]);
+        assert_eq!(t.git("", &["ls-files", "-u"]).split(|&b| b == b'\n').count(), 3 + 1);
+        t.dir.file("t/.git/info/exclude", "*.o");
+        let setup = Setup { index_bytes: 1, ..setup(&t.dir.path().join("home")) };
+        let (paths, stats) = run(&t.git_options(""), &setup);
+        assert_eq!((paths.len(), stats.seeded), (2, Some(SeedKind::GitIndex)));
+        assert_eq!((stats.added, stats.removed), (0, 0));
+    }
+}
+
 #[test]
 fn work_trees_and_submodules_have_a_git_file() {
     let t = tree("worktree");

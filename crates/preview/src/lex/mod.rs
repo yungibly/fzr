@@ -25,6 +25,65 @@ pub(crate) struct Ctx {
     pub n: u8,
     /// Hash of a user-chosen terminator, or an indentation.
     pub tag: u32,
+    pub nest: Nest,
+}
+
+impl Ctx {
+    pub fn new(kind: u8, n: u8, tag: u32) -> Self {
+        Ctx { kind, n, tag, nest: Nest::default() }
+    }
+}
+
+/// Code inside strings inside code, over several lines: `${..}` in
+/// JavaScript, `$(..)` in shells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Nest {
+    level: u8,
+    /// Open brackets in the code at each level.
+    depths: [u8; 4],
+}
+
+impl Nest {
+    /// Enters code within a string. False if there are too many levels.
+    fn enter(&mut self) -> bool {
+        let Some(depth) = self.depths.get_mut(self.level as usize) else { return false };
+        *depth = 0;
+        self.level += 1;
+        true
+    }
+
+    /// Whether this is code within a string.
+    fn inside(&self) -> bool {
+        self.level > 0
+    }
+
+    /// Open brackets in the innermost code.
+    fn depth(&self) -> u8 {
+        if self.level > 0 { self.depths[self.level as usize - 1] } else { 0 }
+    }
+
+    /// Counts an opening bracket.
+    fn open(&mut self) {
+        if self.level > 0 {
+            let depth = &mut self.depths[self.level as usize - 1];
+            *depth = depth.saturating_add(1);
+        }
+    }
+
+    /// Counts a closing bracket. True if it is the one that ends the code, so
+    /// that the string around it goes on.
+    fn close(&mut self) -> bool {
+        if self.level == 0 {
+            return false;
+        }
+        let depth = &mut self.depths[self.level as usize - 1];
+        if *depth > 0 {
+            *depth -= 1;
+            return false;
+        }
+        self.level -= 1;
+        true
+    }
 }
 
 /// Everything the lexer carries from one line to the next.

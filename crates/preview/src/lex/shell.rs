@@ -1,6 +1,6 @@
 //! Shell scripts, and the files that hold shell commands: makefiles and
 //! Dockerfiles.
-use super::{Ctx, Paint, State, ahead, blank, escape_len, hash, indent, is_word, run, string_body, trimmed};
+use super::{Ctx, Nest, Paint, State, ahead, blank, escape_len, hash, indent, is_word, run, string_body, trimmed};
 use crate::theme::Class;
 use memchr::{memchr, memmem};
 
@@ -41,16 +41,23 @@ const FISH_KEYWORDS: &[&[u8]] =
     &[b"end", b"for", b"in", b"switch", b"case", b"return", b"break", b"continue", b"exit", b"set", b"source"];
 
 pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
+    let mut nest = ctx.nest;
+    tokens(s, ctx, &mut nest, dialect, p);
+    ctx.nest = nest;
+}
+
+/// `nest` is that of `ctx`, which is overwritten a few times on the way.
+fn tokens(s: &[u8], ctx: &mut Ctx, nest: &mut Nest, dialect: Dialect, p: &mut Paint) {
     let mut i = 0;
-    let mut command = true;
+    let mut command = ctx.kind == 0;
     let fish = dialect == Dialect::Fish;
     match ctx.kind {
         SINGLE => match string_body(s, 0, 0, b'\'', fish, Class::String, p) {
             Some(end) => i = end,
             None => return,
         },
-        DOUBLE => match double(s, 0, 0, dialect, p) {
-            Some(end) => i = end,
+        DOUBLE => match double(s, 0, 0, dialect, Some(nest), p) {
+            Some((end, inside)) => (i, command) = (end, inside),
             None => return,
         },
         HERE => {
@@ -65,12 +72,10 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
         }
         _ => {}
     }
-    if ctx.kind != 0 {
-        command = false;
-    }
     let mut pending = None;
     // Whether `in` is a keyword here, and the next word a function's name.
     let mut looping = false;
+    let mut casing = false;
     let mut naming = false;
     // Until its closing parenthesis, `name=(..)` holds no commands.
     let mut array = ctx.kind == ARRAY;
@@ -98,10 +103,17 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     }
                 }
             }
-            b'"' => {
-                command = false;
-                match double(s, i, i + 1, dialect, p) {
-                    Some(end) => i = end,
+            b'"' => match double(s, i, i + 1, dialect, Some(nest), p) {
+                Some((end, inside)) => (i, command) = (end, inside),
+                None => {
+                    ctx.kind = DOUBLE;
+                    return;
+                }
+            },
+            b')' if nest.close() => {
+                p.put(i, i + 1, Class::Variable);
+                match double(s, i + 1, i + 1, dialect, Some(nest), p) {
+                    Some((end, inside)) => (i, command) = (end, inside),
                     None => {
                         ctx.kind = DOUBLE;
                         return;
@@ -123,10 +135,12 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                 command = s.get(i + 2) != Some(&b'(');
                 let n = if command { 1 } else { 2 };
                 parens += n;
+                (0..n).for_each(|_| nest.open());
                 i += 1 + n as usize;
             }
             b'(' if next == b'(' => {
                 parens += 2;
+                (0..2).for_each(|_| nest.open());
                 command = false;
                 i += 2;
             }
@@ -167,7 +181,7 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                 let end = at + word + quote.is_some_and(|q| s.get(at + word) == Some(&q)) as usize;
                 p.put(i, end, Class::Escape);
                 let n = if tabs { TABS } else { 0 } | if quote.is_some() { LITERAL } else { 0 };
-                pending.get_or_insert(Ctx { kind: HERE, n, tag: hash(&s[at..at + word]) });
+                pending.get_or_insert(Ctx::new(HERE, n, hash(&s[at..at + word])));
                 i = end;
             }
             b'>' | b'<' => {
@@ -176,7 +190,10 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
             }
             b'|' | b'&' | b';' | b'(' | b')' | b'`' => {
                 match b {
-                    b'(' => parens += 1,
+                    b'(' => {
+                        parens += 1;
+                        nest.open();
+                    }
                     b')' => parens = (parens - 1).max(0),
                     b';' => test = false,
                     _ => {}
@@ -212,6 +229,7 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     if s.get(i) == Some(&b'(') {
                         array = true;
                         parens += 1;
+                        nest.open();
                         command = false;
                         i += 1;
                         continue;
@@ -236,12 +254,16 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     } else if keywords.contains(&w) {
                         p.put(i, end, Class::Keyword);
                         looping = matches!(w, b"for" | b"case" | b"select");
+                        casing = w == b"case";
                         test = w == b"[[";
                         command = w == b"in";
                     } else {
                         command = false;
+                        // In `"$(..)"`, a parenthesis with more after it ends
+                        // the command rather than a pattern.
+                        let ends = |n: usize| nest.inside() && nest.depth() == 0 && !matches!(s.get(i + n), None | Some(b' '));
                         if parens == 0
-                            && let Some(n) = pattern_len(&s[i..])
+                            && let Some(n) = pattern_len(&s[i..]).filter(|&n| !ends(n))
                         {
                             i += n;
                             command = true;
@@ -251,6 +273,13 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     }
                 } else if looping && w == b"in" {
                     p.put(i, end, Class::Keyword);
+                    looping = false;
+                    let pattern = end + indent(&s[end..]);
+                    if casing && let Some(n) = pattern_len(&s[pattern..]) {
+                        i = pattern + n;
+                        command = true;
+                        continue;
+                    }
                 } else if test && w == b"]]" {
                     p.put(i, end, Class::Keyword);
                     test = false;
@@ -292,12 +321,30 @@ fn pattern_len(s: &[u8]) -> Option<usize> {
 }
 
 /// The inside of a double-quoted string from `i`, painted from `from`.
-fn double(s: &[u8], mut from: usize, mut i: usize, dialect: Dialect, p: &mut Paint) -> Option<usize> {
+/// Returns where to go on and whether that is after a `$(` which does not
+/// end on this line: `nest` has been told. None if the string goes on.
+fn double(
+    s: &[u8],
+    mut from: usize,
+    mut i: usize,
+    dialect: Dialect,
+    mut nest: Option<&mut Nest>,
+    p: &mut Paint,
+) -> Option<(usize, bool)> {
     while i < s.len() {
         let (n, class) = match s[i] {
             b'"' => {
                 p.put(from, i + 1, Class::String);
-                return Some(i + 1);
+                return Some((i + 1, false));
+            }
+            b'$' if dialect != Dialect::Make
+                && s[i..].starts_with(b"$(")
+                && balanced(&s[i..], b'(', b')').is_none()
+                && nest.as_mut().is_some_and(|nest| nest.enter()) =>
+            {
+                p.put(from, i, Class::String);
+                p.put(i, i + 2, Class::Variable);
+                return Some((i + 2, true));
             }
             b'\\' => (escape_len(&s[i..]).min(2), Class::Escape),
             b'$' => (variable_len(&s[i..], dialect), Class::Variable),
@@ -333,8 +380,8 @@ fn here(s: &[u8], literal: bool, dialect: Dialect, p: &mut Paint) {
 fn variable_len(s: &[u8], dialect: Dialect) -> usize {
     let make = dialect == Dialect::Make;
     match s.get(1) {
-        Some(b'{') => bracketed(s, b'{', b'}'),
-        Some(b'(') => bracketed(s, b'(', b')'),
+        Some(b'{') => balanced(s, b'{', b'}').unwrap_or(s.len()),
+        Some(b'(') => balanced(s, b'(', b')').unwrap_or(s.len()),
         Some(b'$') if make => 1 + variable_len(&s[1..], Dialect::Shell),
         Some(b'@' | b'<' | b'^' | b'*' | b'?' | b'%' | b'+' | b'|') if make => 2,
         Some(b'@' | b'#' | b'?' | b'$' | b'!' | b'*' | b'-' | b'0'..=b'9') => 2,
@@ -343,8 +390,8 @@ fn variable_len(s: &[u8], dialect: Dialect) -> usize {
     }
 }
 
-/// Length of `$(..)` or `${..}` at `s[0]`, minding nesting.
-fn bracketed(s: &[u8], open: u8, close: u8) -> usize {
+/// Length of `$(..)` or `${..}` at `s[0]`, if it ends on this line.
+fn balanced(s: &[u8], open: u8, close: u8) -> Option<usize> {
     let mut depth = 0;
     for (i, &b) in s.iter().enumerate().skip(1) {
         if b == open {
@@ -352,11 +399,11 @@ fn bracketed(s: &[u8], open: u8, close: u8) -> usize {
         } else if b == close {
             depth -= 1;
             if depth == 0 {
-                return i + 1;
+                return Some(i + 1);
             }
         }
     }
-    s.len()
+    None
 }
 
 // `State::outer.kind` in makefiles.
@@ -532,6 +579,9 @@ pub(super) fn docker(s: &[u8], state: &mut State, p: &mut Paint) {
     }
     let goes_on = (s.ends_with(b"\\") && !s.ends_with(b"\\\\")) || state.inner.kind != 0;
     state.outer.kind = if goes_on { kind } else { 0 };
+    if !goes_on {
+        state.inner = Ctx::default();
+    }
 }
 
 /// Arguments of an instruction that is not a command.
@@ -539,7 +589,7 @@ fn arguments(s: &[u8], p: &mut Paint) {
     let mut i = 0;
     while i < s.len() {
         match s[i] {
-            b'"' => i = double(s, i, i + 1, Dialect::Shell, p).unwrap_or(s.len()),
+            b'"' => i = double(s, i, i + 1, Dialect::Shell, None, p).map_or(s.len(), |(end, _)| end),
             b'\'' if memchr(b'\'', &s[i + 1..]).is_some() => i = super::string(s, i, false, Class::String, p),
             b'$' => {
                 let n = variable_len(&s[i..], Dialect::Shell);

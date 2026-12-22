@@ -1,9 +1,11 @@
 //! AVX-512 with the byte permutations of VBMI and VBMI2 (Ice Lake, Zen 4).
 use crate::front::{Front, Stream};
-use crate::lanes::{Decode, Lanes};
+use crate::lanes::{Decode, Lanes, MAX_ROWS};
 use crate::plan::Plan;
+use fzr_core::kernel::UPPER;
 use std::arch::x86_64::*;
 
+/// 64 lanes, with truth values in mask registers.
 #[derive(Clone, Copy)]
 pub struct L64;
 
@@ -40,8 +42,16 @@ impl Lanes for L64 {
         unsafe { _mm512_max_epu8(a, b) }
     }
     #[inline(always)]
+    unsafe fn and_v(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_and_si512(a, b) }
+    }
+    #[inline(always)]
     unsafe fn lookup(table: __m512i, i: __m512i) -> __m512i {
         unsafe { _mm512_shuffle_epi8(table, i) }
+    }
+    #[inline(always)]
+    unsafe fn lookup64(table: &[u8; 64], _: usize, i: __m512i) -> __m512i {
+        unsafe { _mm512_permutexvar_epi8(i, Self::load(table.as_ptr())) }
     }
     #[inline(always)]
     unsafe fn none() -> __mmask64 {
@@ -52,16 +62,8 @@ impl Lanes for L64 {
         unsafe { _mm512_cmpeq_epi8_mask(a, b) }
     }
     #[inline(always)]
-    unsafe fn eq_and(m: __mmask64, a: __m512i, b: __m512i) -> __mmask64 {
-        unsafe { _mm512_mask_cmpeq_epi8_mask(m, a, b) }
-    }
-    #[inline(always)]
     unsafe fn ge(a: __m512i, b: __m512i) -> __mmask64 {
         unsafe { _mm512_cmpge_epu8_mask(a, b) }
-    }
-    #[inline(always)]
-    unsafe fn ge_and(m: __mmask64, a: __m512i, b: __m512i) -> __mmask64 {
-        unsafe { _mm512_mask_cmpge_epu8_mask(m, a, b) }
     }
     #[inline(always)]
     unsafe fn and(a: __mmask64, b: __mmask64) -> __mmask64 {
@@ -74,6 +76,18 @@ impl Lanes for L64 {
     #[inline(always)]
     unsafe fn and_not(a: __mmask64, b: __mmask64) -> __mmask64 {
         unsafe { _kandn_mask64(b, a) }
+    }
+    #[inline(always)]
+    unsafe fn eq_and(m: __mmask64, a: __m512i, b: __m512i) -> __mmask64 {
+        unsafe { _mm512_mask_cmpeq_epi8_mask(m, a, b) }
+    }
+    #[inline(always)]
+    unsafe fn ge_and(m: __mmask64, a: __m512i, b: __m512i) -> __mmask64 {
+        unsafe { _mm512_mask_cmpge_epu8_mask(m, a, b) }
+    }
+    #[inline(always)]
+    unsafe fn gt_and(m: __mmask64, a: __m512i, b: __m512i) -> __mmask64 {
+        unsafe { _mm512_mask_cmpgt_epu8_mask(m, a, b) }
     }
     #[inline(always)]
     unsafe fn keep(m: __mmask64, a: __m512i) -> __m512i {
@@ -92,6 +106,14 @@ impl Lanes for L64 {
         unsafe { _mm512_mask_max_epu8(c, m, a, b) }
     }
     #[inline(always)]
+    unsafe fn count(a: __m512i, m: __mmask64) -> __m512i {
+        unsafe { _mm512_mask_sub_epi8(a, m, a, _mm512_set1_epi8(-1)) }
+    }
+    #[inline(always)]
+    unsafe fn any(m: __mmask64) -> bool {
+        unsafe { _kortestz_mask64_u8(m, m) == 0 }
+    }
+    #[inline(always)]
     unsafe fn bits(m: __mmask64) -> u64 {
         m
     }
@@ -101,74 +123,82 @@ impl Lanes for L64 {
     }
 }
 
-/// One byte per character: its code in the upper half, whether it is an
-/// uppercase letter in bit 3, and the class of the character before it.
+/// Reduces each character to one byte: a code for each of the pattern's
+/// characters in the upper half, whether it is an uppercase letter in bit 3,
+/// and the class of the character before it.
 #[derive(Clone, Copy)]
 pub struct Codes {
     code: [__m512i; 2],
     class: [__m512i; 2],
     bonus: [__m512i; 4],
-    initial: u8,
-    rows: [u8; crate::lanes::MAX_ROWS],
+    /// `bonus` with the class that is assumed before an item.
+    bonus_at_start: __m512i,
+    rows: [u8; MAX_ROWS + 1],
 }
 
 const UPPER_BIT: u8 = 8;
+/// In no code.
+const PAST_END: u8 = 1;
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
-pub fn tables(p: &Plan) -> Codes {
-    use fzr_core::kernel::*;
+pub fn codes(p: &Plan) -> Codes {
     let code: [u8; 128] = std::array::from_fn(|b| {
         let upper = p.tables.class[b] == UPPER;
         if p.code[b] == 0 { 0 } else { p.code[b] << 4 | if upper { UPPER_BIT } else { 0 } }
     });
     let class: [u8; 128] = std::array::from_fn(|b| p.tables.class[b]);
-    let bonus: [u8; 256] = std::array::from_fn(|i| {
-        let (code, prev) = (i >> 4, i & 7);
-        if code == 0 || code > p.distinct.len() || prev == 7 {
+    let bonus_of = |i: usize, prev: usize| {
+        let code = i >> 4;
+        if code == 0 || code > p.distinct.len() || prev >= p.tables.bonus.len() {
             return 0;
         }
         let upper = i as u8 & UPPER_BIT != 0;
         let class = if upper { UPPER } else { p.tables.class[p.distinct[code - 1] as usize] };
         p.tables.bonus[prev][class as usize] as u8
-    });
-    let half = |t: &[u8], i: usize| {
+    };
+    let bonus: [u8; 256] = std::array::from_fn(|i| bonus_of(i, i & 7));
+    // By code and upper bit alone.
+    let at_start: [u8; 64] = std::array::from_fn(|i| bonus_of(i << 3, p.tables.initial as usize));
+    let part = |t: &[u8], i: usize| {
         let t: &[u8; 64] = t[64 * i..][..64].try_into().unwrap();
         // SAFETY: 64 bytes are readable.
         unsafe { _mm512_loadu_si512(t.as_ptr().cast()) }
     };
     Codes {
-        code: [half(&code, 0), half(&code, 1)],
-        class: [half(&class, 0), half(&class, 1)],
-        bonus: std::array::from_fn(|i| half(&bonus, i)),
-        initial: p.tables.initial,
-        rows: std::array::from_fn(|i| p.pattern.get(i).map_or(0, |&c| p.code[c as usize] << 4)),
+        code: [part(&code, 0), part(&code, 1)],
+        class: [part(&class, 0), part(&class, 1)],
+        bonus: std::array::from_fn(|i| part(&bonus, i)),
+        bonus_at_start: part(&at_start, 0),
+        rows: std::array::from_fn(|i| {
+            p.pattern.get(i).map_or(PAST_END, |&c| p.code[c as usize] << 4)
+        }),
     }
 }
 
 impl Decode<L64> for Codes {
     const PREV: bool = false;
     #[inline(always)]
-    fn code(&self, row: usize) -> u8 {
+    fn row(&self, row: usize) -> u8 {
         self.rows[row]
     }
     #[inline(always)]
-    unsafe fn decode(&self, cur: __m512i, _: __m512i) -> (__m512i, __m512i) {
+    unsafe fn code(&self, cur: __m512i) -> __m512i {
+        unsafe { _mm512_and_si512(cur, _mm512_set1_epi8(-16)) }
+    }
+    #[inline(always)]
+    unsafe fn bonus(&self, cur: __m512i, _: __m512i) -> __m512i {
         unsafe {
             let [b0, b1, b2, b3] = self.bonus;
             let low = _mm512_permutex2var_epi8(b0, cur, b1);
             let high = _mm512_permutex2var_epi8(b2, cur, b3);
-            let bonus = _mm512_mask_blend_epi8(_mm512_movepi8_mask(cur), low, high);
-            (_mm512_and_si512(cur, _mm512_set1_epi8(-16)), bonus)
+            _mm512_mask_blend_epi8(_mm512_movepi8_mask(cur), low, high)
         }
     }
     #[inline(always)]
-    unsafe fn at_start(&self, m: u64, cur: __m512i, prev: __m512i) -> (__m512i, __m512i) {
+    unsafe fn bonus_at_start(&self, cur: __m512i) -> __m512i {
         unsafe {
-            let first = _mm512_or_si512(
-                _mm512_and_si512(cur, _mm512_set1_epi8(-8)),
-                _mm512_set1_epi8(self.initial as i8),
-            );
-            (_mm512_mask_blend_epi8(m, cur, first), prev)
+            let i = _mm512_and_si512(_mm512_srli_epi16::<3>(cur), _mm512_set1_epi8(31));
+            _mm512_permutexvar_epi8(i, self.bonus_at_start)
         }
     }
 }
@@ -183,41 +213,81 @@ static COUNT: [u8; 64] = {
     t
 };
 
-impl Front for Codes {
+impl Codes {
+    /// Appends the characters of `v` that occur in the pattern and are
+    /// selected by `mask` to `s` at `n`; returns which they are. `p` holds
+    /// the characters before them, and `pos` their positions.
     #[inline(always)]
-    unsafe fn block(
+    unsafe fn append(
         &self,
-        text: *const u8,
-        at: usize,
-        mask: u64,
+        [v, p, pos]: [__m512i; 3],
+        mask: Option<u64>,
         s: &mut Stream,
         n: usize,
     ) -> u64 {
         unsafe {
-            let v = _mm512_loadu_si512(text.add(at).cast());
-            // Bytes before the text are masked out, so they are not read.
-            let p = _mm512_maskz_loadu_epi8(
-                if at == 0 { !1 } else { !0 },
-                text.wrapping_add(at).wrapping_sub(1).cast(),
-            );
             let c = _mm512_permutex2var_epi8(self.code[0], v, self.code[1]);
             let class = _mm512_permutex2var_epi8(self.class[0], p, self.class[1]);
-            let hits = _mm512_mask_test_epi8_mask(mask, c, _mm512_set1_epi8(-16));
-            let pos = _mm512_add_epi8(
-                _mm512_loadu_si512(COUNT.as_ptr().cast()),
-                _mm512_set1_epi8(at as i8),
-            );
-            let c = _mm512_or_si512(c, class);
-            let (cur, at) = (s.cur.as_mut_ptr().add(n), s.pos.as_mut_ptr().add(n));
-            _mm512_storeu_si512(cur.cast(), _mm512_maskz_compress_epi8(hits, c));
-            _mm512_storeu_si512(at.cast(), _mm512_maskz_compress_epi8(hits, pos));
+            let high = _mm512_set1_epi8(-16);
+            let hits = match mask {
+                Some(m) => _mm512_mask_test_epi8_mask(m, c, high),
+                None => _mm512_test_epi8_mask(c, high),
+            };
+            // Which characters go where; what follows them is junk.
+            let from = _mm512_maskz_compress_epi8(hits, _mm512_loadu_si512(COUNT.as_ptr().cast()));
+            let cur = _mm512_permutexvar_epi8(from, _mm512_or_si512(c, class));
+            let pos = _mm512_add_epi8(from, pos);
+            _mm512_storeu_si512(s.cur.as_mut_ptr().add(n).cast(), cur);
+            _mm512_storeu_si512(s.pos.as_mut_ptr().add(n).cast(), pos);
             hits
+        }
+    }
+    #[inline(always)]
+    unsafe fn before(text: *const u8, at: usize) -> __m512i {
+        unsafe {
+            if at == 0 {
+                _mm512_maskz_loadu_epi8(!1, text.wrapping_sub(1).cast())
+            } else {
+                _mm512_loadu_si512(text.add(at - 1).cast())
+            }
+        }
+    }
+}
+
+impl Front for Codes {
+    #[inline(always)]
+    unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
+        unsafe {
+            let (hits, rank) = (s.hits.as_mut_ptr(), s.rank.as_mut_ptr());
+            hits.write(0);
+            rank.write(0);
+            let mut n = 0;
+            let mut pos = _mm512_set1_epi8(from as i8);
+            for b in 0..count {
+                let at = from + 64 * b;
+                let v = _mm512_loadu_si512(text.add(at).cast());
+                let h = self.append([v, Self::before(text, at), pos], None, s, n);
+                hits.add(b + 1).write(h);
+                rank.add(b + 1).write(n as u32);
+                n += h.count_ones() as usize;
+                pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn block(&self, text: *const u8, at: usize, mask: u64, s: &mut Stream, n: usize) -> usize {
+        unsafe {
+            let v = _mm512_loadu_si512(text.add(at).cast());
+            let pos = _mm512_set1_epi8(at as i8);
+            let h = self.append([v, Self::before(text, at), pos], Some(mask), s, n);
+            h.count_ones() as usize
         }
     }
 }
 
 /// The items of a group of 64 whose signature has all of `sig`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+#[inline]
 pub fn with_signature(sigs: &[u64], sig: u64) -> u64 {
     let want = _mm512_set1_epi64(sig as i64);
     let mut all = 0;

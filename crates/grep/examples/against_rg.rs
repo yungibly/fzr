@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const QUERIES: &[&str] = &["funcmap", "unsafe fn", "error message", "zzyzx", "e", "Self::new("];
 const REGEXES: &[&str] =
-    &[r"fn \w+_to_\w+\(", r"impl.*for\s+Vec", "foo|barrier", r"^\s*return$", r"\d{4}-\d\d"];
+    &[r"fn \w+_to_\w+\(", r"impl.*for\s+Vec", "foo|barrier", r"^\s*return$", r"\d{4}-\d\d", r"e\d"];
 
 struct Timing {
     first: Option<Duration>,

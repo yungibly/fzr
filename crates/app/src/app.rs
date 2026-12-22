@@ -32,6 +32,8 @@ const HEIGHT_PATIENCE: Duration = Duration::from_millis(30);
 /// How long a command that everything waits for may take before the screen is
 /// updated without its result.
 const COMMAND_PATIENCE: Duration = Duration::from_millis(20);
+/// How long a key that uses the current item waits for results of the query.
+const SEARCH_PATIENCE: Duration = Duration::from_secs(1);
 /// Rounds of events that cause events, in case they never end. As fzf.
 const MAX_ROUNDS: usize = 10_000;
 /// Files next to the cursor that the in-process previewer reads ahead.
@@ -93,6 +95,9 @@ impl Inbox {
         let mut news = self.news.lock().unwrap();
         let waker = news.waker.clone();
         std::mem::replace(&mut *news, News { waker, ..News::default() })
+    }
+    fn has_news(&self) -> bool {
+        self.news.lock().unwrap().any
     }
     /// Waits for news. Returns whether there are any.
     fn wait(&self, until: Option<Instant>) -> bool {
@@ -177,6 +182,8 @@ pub struct App {
     submitted: u64,
     /// The query of that request.
     query: String,
+    /// The first request with that query.
+    query_since: u64,
     pub options: Arc<fzr_matcher::Options>,
     pub view: Option<Arc<View>>,
     /// Items taken out by `exclude`, and the load they are from.
@@ -359,6 +366,7 @@ impl App {
             load,
             submitted: 0,
             query: String::new(),
+            query_since: 0,
             options,
             view,
             excluded: Default::default(),
@@ -385,10 +393,14 @@ impl App {
     /// Asks for new results.
     pub fn submit(&mut self) {
         let s = &self.s;
-        if let Some(query) = &s.query_override {
-            self.query = query.clone();
-        } else if !s.paused {
-            self.query = s.line.as_str().to_owned();
+        let query = match &s.query_override {
+            Some(query) => query,
+            None if s.paused => &self.query,
+            None => s.line.as_str(),
+        };
+        let changed = *query != self.query;
+        if changed {
+            self.query = query.to_owned();
         }
         let live = self.grep.as_ref().is_some_and(|g| g.live);
         self.submitted = self.search.submit(Request {
@@ -401,6 +413,29 @@ impl App {
             excluded: self.excluded.clone(),
             rows: s.offset + s.rows() + 1,
         });
+        if changed {
+            self.query_since = self.submitted;
+        }
+    }
+
+    /// Enter right after the last letter means the results for all that was
+    /// typed, not those that happen to be on the screen.
+    fn catch_up(&mut self, key: Trigger) {
+        use Kind::{Accept, AcceptNonEmpty, AcceptOrPrintQuery, Become, Execute, ExecuteSilent};
+        let uses_item =
+            |a: &Rc<Action>| matches!(a.kind, Accept | AcceptNonEmpty | AcceptOrPrintQuery | Become | Execute | ExecuteSilent);
+        let expected = self.s.o.expect.iter().any(|e| e.0 == key);
+        if !expected && !self.keymap.get(key).is_some_and(|list| list.iter().any(uses_item)) {
+            return;
+        }
+        let until = Instant::now() + SEARCH_PATIENCE;
+        while self.exit.is_none()
+            && self.s.found.as_ref().is_none_or(|f| f.request < self.query_since)
+            && self.inbox.wait(Some(until))
+        {
+            self.read_inbox();
+            self.settle();
+        }
     }
 
     fn start_load(&mut self, input: Input, sync: bool) {
@@ -1112,7 +1147,12 @@ impl App {
 
     pub fn on_event(&mut self, e: tui::Event) {
         match e {
-            tui::Event::Key(k) => self.turn(Cause::Trigger(Trigger::Key(k))),
+            tui::Event::Key(k) => {
+                self.catch_up(Trigger::Key(k));
+                if self.exit.is_none() {
+                    self.turn(Cause::Trigger(Trigger::Key(k)));
+                }
+            }
             tui::Event::Mouse(m) => {
                 self.s.last_key = m.name();
                 self.s.last_active = Instant::now();
@@ -1171,7 +1211,8 @@ impl App {
                     events.extend(self.early.drain(..));
                     return Ok(());
                 }
-                let deadline = self.deadline();
+                // `capture` leaves news here whose wake-up it has used up.
+                let deadline = if self.inbox.has_news() { Some(Instant::now()) } else { self.deadline() };
                 self.term.as_mut().expect("it is open").events(deadline, &mut events)
             });
             if let Err(e) = result {
@@ -1195,29 +1236,6 @@ impl App {
                 self.on_timers();
                 self.settle();
             }
-        }
-    }
-
-    /// Handles everything until results for the last request are there, for
-    /// tests.
-    #[cfg(test)]
-    pub fn finish_search(&mut self) {
-        let end = Instant::now() + Duration::from_secs(10);
-        self.settle();
-        while self.s.reading || self.s.found.as_ref().is_none_or(|f| f.request != self.submitted || !f.complete) {
-            assert!(self.inbox.wait(Some(end)), "timed out");
-            self.read_inbox();
-            self.settle();
-        }
-    }
-    #[cfg(test)]
-    pub fn wait_for(&mut self, what: impl Fn(&App) -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !what(self) {
-            assert!(self.inbox.wait(Some(end)), "timed out");
-            self.read_inbox();
-            self.settle();
-            let _ = self.draw();
         }
     }
 }

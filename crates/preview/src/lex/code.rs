@@ -1,5 +1,5 @@
 //! The lexer for programming languages, driven by a table per language.
-use super::{Ctx, Paint, ahead, char_len, escape_len, hash, is_word, number_len, run};
+use super::{Ctx, Nest, Paint, ahead, char_len, escape_len, hash, is_word, number_len, run};
 use crate::theme::Class;
 use memchr::memmem;
 use std::sync::OnceLock;
@@ -217,13 +217,6 @@ const HERE: u8 = 204;
 /// The byte `Ctx::tag` ends it, after `Ctx::n` more of them.
 const DELIMITED: u8 = 205;
 
-/// Code within `${..}`, nothing special.
-const INSERT: u8 = 206;
-
-// With `TEMPLATES`, `Ctx::n` and `Ctx::tag` hold `Lexer::inserts` and
-// `Lexer::braces` instead.
-/// `Lexer::braces` has room for no more.
-const MAX_INSERTS: u8 = 4;
 
 // Flags in `Ctx::n` for the rules that make strings.
 const RAW: u8 = 1;
@@ -376,7 +369,7 @@ impl Table {
 pub(crate) fn line(table: &'static Table, s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
     let code = &table.code;
     let table = table.compiled.get_or_init(|| Compiled::new(code));
-    Lexer { code, table, s, ctx, p, misses: 0, inserts: 0, braces: 0 }.run();
+    Lexer { code, table, s, ctx, p, misses: 0, nest: Nest::default() }.run();
 }
 
 struct Lexer<'a, 'p> {
@@ -387,10 +380,8 @@ struct Lexer<'a, 'p> {
     p: &'a mut Paint<'p>,
     /// Slashes on this line that turned out to open no regular expression.
     misses: usize,
-    /// How many `${` around this place are still open.
-    inserts: u8,
-    /// A byte for each of them, the innermost lowest: open braces inside.
-    braces: u32,
+    /// Kept here while `ctx` changes, and put back at the end.
+    nest: Nest,
 }
 
 /// Regular expressions can be long, so each search for the end of one goes to
@@ -420,17 +411,9 @@ impl Lexer<'_, '_> {
     }
 
     fn run(&mut self) {
-        if !self.has(TEMPLATES) {
-            return self.tokens();
-        }
-        (self.inserts, self.braces) = (self.ctx.n, self.ctx.tag);
-        let kind = if self.ctx.kind == INSERT { 0 } else { self.ctx.kind };
-        *self.ctx = Ctx { kind, n: 0, tag: 0 };
+        self.nest = self.ctx.nest;
         self.tokens();
-        if self.inserts > 0 {
-            let kind = if self.ctx.kind == 0 { INSERT } else { self.ctx.kind };
-            *self.ctx = Ctx { kind, n: self.inserts, tag: self.braces };
-        }
+        self.ctx.nest = self.nest;
     }
 
     fn tokens(&mut self) {
@@ -457,7 +440,7 @@ impl Lexer<'_, '_> {
                 i += 1;
                 continue;
             }
-            if self.inserts > 0 && matches!(b, b'{' | b'}') {
+            if self.nest.inside() && matches!(b, b'{' | b'}') {
                 i = self.brace(i);
                 prev = if b == b'{' { Prev::Open } else { Prev::Value };
                 if self.ctx.kind != 0 {
@@ -510,28 +493,24 @@ impl Lexer<'_, '_> {
             i += 1;
         }
         if let Some(tag) = here {
-            *self.ctx = Ctx { kind: HERE, n: 0, tag };
+            *self.ctx = Ctx::new(HERE, 0, tag);
         }
     }
 
     /// Counts the brace at `i`. The one that closes a `${` takes the rest of
     /// the string along.
     fn brace(&mut self, i: usize) -> usize {
-        let depth = self.braces & 0xff;
         if self.s[i] == b'{' {
-            self.braces += (depth < 0xff) as u32;
+            self.nest.open();
             return i + 1;
         }
-        if depth > 0 {
-            self.braces -= 1;
+        if !self.nest.close() {
             return i + 1;
         }
         self.p.put(i, i + 1, Class::Escape);
-        self.inserts -= 1;
-        self.braces >>= 8;
         let rules = self.code.rules;
         let Some(index) = rules.iter().position(|r| r.how & DOLLARS != 0) else { return i + 1 };
-        *self.ctx = Ctx { kind: index as u8 + 1, n: 0, tag: 0 };
+        *self.ctx = Ctx::new(index as u8 + 1, 0, 0);
         let end = self.quoted(&rules[index], i + 1, i + 1);
         if end.is_some() {
             *self.ctx = Ctx::default();
@@ -661,7 +640,7 @@ impl Lexer<'_, '_> {
             let tag = &s[end + 1..];
             let n = run(&tag[..tag.len().min(17)], |b| b != b'(' && b != b'"');
             if self.at(end + 1 + n) == b'(' {
-                *self.ctx = Ctx { kind: CPP, n: n as u8, tag: hash(&tag[..n]) };
+                *self.ctx = Ctx::new(CPP, n as u8, hash(&tag[..n]));
                 return Some(self.cpp_raw(i, end + n + 2));
             }
         }
@@ -699,7 +678,7 @@ impl Lexer<'_, '_> {
                 self.p.put(from, s.len(), r.class);
                 return Some(s.len());
             }
-            *self.ctx = Ctx { kind: index as u8 + 1, n: flags, tag: 0 };
+            *self.ctx = Ctx::new(index as u8 + 1, flags, 0);
             let end = if r.class == Class::Comment {
                 self.comment(r, from, after)
             } else {
@@ -830,15 +809,13 @@ impl Lexer<'_, '_> {
                 };
             } else if inserts != 0 {
                 if self.has(TEMPLATES)
-                    && self.inserts < MAX_INSERTS
                     && s[i..].starts_with(b"${")
                     && balanced(&s[i + 1..], b'{', b'}').is_none()
+                    && self.nest.enter()
                 {
                     // What follows is code, until `brace` finds the end.
                     self.p.put(from, i, r.class);
                     self.p.put(i, i + 2, Class::Escape);
-                    self.inserts += 1;
-                    self.braces <<= 8;
                     return Some(i + 2);
                 }
                 special = insert_len(&s[i..], inserts);
@@ -864,7 +841,7 @@ impl Lexer<'_, '_> {
         self.p.put(from, end.unwrap_or(s.len()), Class::String);
         *self.ctx = match end {
             Some(_) => Ctx::default(),
-            None => Ctx { kind: HASHED, n: hashes.min(255) as u8, tag: 0 },
+            None => Ctx::new(HASHED, hashes.min(255) as u8, 0),
         };
         end.unwrap_or(s.len())
     }
@@ -908,6 +885,8 @@ impl Lexer<'_, '_> {
             let b = s[i];
             if b == b'\\' {
                 i += 1;
+            } else if b == b'#' && self.at(i + 1) == b'{' && self.has(PERCENT | SIGILS) {
+                i += balanced(ahead(&s[i + 1..]), b'{', b'}').unwrap_or(0);
             } else if b == close {
                 if self.ctx.n == 0 {
                     self.p.put(from, i + 1, Class::String);
@@ -946,7 +925,7 @@ impl Lexer<'_, '_> {
         if close == open && !closes_with(&self.s[at + 1..], close) {
             return None;
         }
-        *self.ctx = Ctx { kind: DELIMITED, n: 0, tag: close as u32 };
+        *self.ctx = Ctx::new(DELIMITED, 0, close as u32);
         Some(self.delimited(from, at + 1))
     }
 
@@ -971,7 +950,7 @@ impl Lexer<'_, '_> {
                     stop = self.delimiter(stop, stop)?;
                 }
             } else if closes_with(&self.s[stop..], open) {
-                *self.ctx = Ctx { kind: DELIMITED, n: 0, tag: open as u32 };
+                *self.ctx = Ctx::new(DELIMITED, 0, open as u32);
                 stop = self.delimited(stop, stop);
             }
         }
@@ -1197,7 +1176,7 @@ impl Lexer<'_, '_> {
                     if !bold || argument || divides {
                         return None;
                     }
-                    *self.ctx = Ctx { kind: DELIMITED, n: 0, tag: b'/' as u32 };
+                    *self.ctx = Ctx::new(DELIMITED, 0, b'/' as u32);
                     return Some(self.delimited(i, i + 1));
                 };
                 self.p.put(i, end, Class::String);
@@ -1254,7 +1233,7 @@ impl Lexer<'_, '_> {
                     return None;
                 }
                 let kind = if open == i { LONG } else { LONG_COMMENT };
-                *self.ctx = Ctx { kind, n: level.min(255) as u8, tag: 0 };
+                *self.ctx = Ctx::new(kind, level.min(255) as u8, 0);
                 *prev = Prev::Value;
                 Some(self.long(i, open + level + 2))
             }

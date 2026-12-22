@@ -731,7 +731,7 @@ COFFEE = Code {
         Rule::block("###", "###"), Rule::line("#"), Rule::text("\"\"\"").hashes(), Rule::text("'''"),
         Rule::text("\"").hashes(), Rule::text("'"),
     ],
-    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT | TEMPLATES, ..BASE
+    ident: "$", flags: CALLS | CAPS | UPPER | REGEX | AT, ..BASE
 };
 IGNORE = Code {
     words: "", rules: &[Rule::line("#").first(), Rule::line("!").first().of(Class::Keyword)], ..BASE

@@ -372,6 +372,48 @@ fn unusual_letters_fold() {
     assert_eq!(lines("^s.a$", &regex()), [1, 2, 3]);
 }
 
+/// Whichever way a regex is searched for, it finds what it matches in each
+/// line by itself.
+#[test]
+fn regexes_match_line_by_line() {
+    let mut rng = Rng(0xacce55);
+    let mut t = Tree::new();
+    // With and without other letters than ASCII, for which engines differ.
+    (0..40).for_each(|i| t.write(&format!("a{i:02}"), &rng.text(400)));
+    (0..40).for_each(|i| {
+        let text = String::from_utf8(rng.text(400)).unwrap().replace('ö', "b");
+        t.write(&format!("b{i:02}"), text.as_bytes());
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    for budget in [PLENTY, 0] {
+        let s = t.session(budget);
+        for query in [
+            r"^\s*a", r"^\s*A\w", "a$", "a +b", r"\ba", r"b\b", r"\bab\b", "b.*ö", "ö?a$", "aa|ö",
+            "ba|", r"\Ba\B", "a{2}", r"^$",
+        ] {
+            for word in [false, true] {
+                let whole = if word {
+                    format!(r"\b{{start-half}}(?:{query})\b{{end-half}}")
+                } else {
+                    query.to_string()
+                };
+                let fold = if query.contains('A') { "" } else { "(?i)" };
+                let r = regex_automata::meta::Regex::new(&format!("{fold}{whole}")).unwrap();
+                let mut want = Vec::new();
+                for (name, text) in &t.files {
+                    for (i, line) in std::str::from_utf8(text).unwrap().lines().enumerate() {
+                        if let Some(m) = r.find(line) {
+                            want.push(format!("{name}:{}:{}:{line}", i + 1, m.start() + 1));
+                        }
+                    }
+                }
+                let (store, _) = run(&s, query, &GrepOptions { word, ..regex() });
+                assert!(t.found(&store) == want, "{query} word {word} budget {budget}");
+            }
+        }
+    }
+}
+
 #[test]
 fn per_file_limit_covers_pieces_of_large_files() {
     let line = format!("needle {}\n", "x".repeat(200));

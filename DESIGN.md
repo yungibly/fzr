@@ -19,6 +19,13 @@ run in-process.
 | query `chrbrowsui` (5% match) | 126 ms |
 | query `webkitlayouttest` (20% match) | 899 ms |
 
+## Deliberate differences from fzf
+
+- Output keeps the original bytes of items that are not valid UTF-8. fzf
+  prints U+FFFD in their place, which breaks file names.
+- With `--ansi`, text keeps its colour when a sequence without effect ends the
+  line. fzf drops the colour. Matching and output are the same.
+
 ## Crates
 
 Data flows left to right: a source (`core::ingest`, `walk`, `grep`) appends
@@ -52,6 +59,13 @@ pub type Transform = Arc<dyn Fn(&[u8], &mut Vec<u8>) -> bool + Send + Sync>;
 pub fn read_fd(fd: BorrowedFd, store: &Store, opts: &IngestOptions, pool: &Pool,
                cancel: &Cancel, progress: &(dyn Fn() + Sync)) -> io::Result<()>;
 ```
+
+A pipe that trickles for a long time gets a longer wait, up to 50 ms, so that
+it does not fill the store with tiny chunks.
+
+- For callers that poll or fan out: `Store::refresh` updates a snapshot for the
+  cost of the new chunks, `Pool::scope` runs tasks that turn up bit by bit, and
+  `Cancel::fd` becomes readable on cancellation.
 
 ### matcher
 ```rust

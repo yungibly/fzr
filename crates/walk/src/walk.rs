@@ -1,13 +1,13 @@
 //! The walk: a queue of directories, and workers that read them or find that
 //! they have not changed.
 //!
-//! What fzf lists, and which links it follows, is ported from fzf's reader and
-//! the fastwalk package it uses (see NOTICE).
+//! What is listed follows fzf's reader (see NOTICE); which links are entered
+//! follows what its fastwalk package does.
 use crate::hash::mix;
 use crate::ignore::{RuleSet, Verdict};
 use crate::index::Tracked;
 use crate::roots::{Repos, Root, Scope};
-use crate::seed::{ASKED_GIT, CHUNK_TEXT, HAS_ANY, HAS_GIT, HAS_GITIGNORE, HAS_IGNORE};
+use crate::seed::{ASKED_GIT, CHUNK_TEXT, EXCLUDED, HAS_ANY, HAS_GIT, HAS_GITIGNORE, HAS_IGNORE};
 use crate::seed::{Names, Publisher, Seed, SeedDir, Text};
 use crate::sys::{self, Dir, Entries, Id, Kind, Stamp};
 use crate::{Filter, WalkOptions, WalkStats, git};
@@ -378,12 +378,31 @@ impl<'a> Worker<'a> {
                                 _ => self.record.reused.push(n..n + 1),
                             }
                         }
-                        self.push_known(inner.as_ref().unwrap_or(&scope), dir.child_range());
+                        self.push_children(inner.as_ref().unwrap_or(&scope), dir);
                     } else {
                         self.read(buf, &scope, seed.path(dir), Some(dir), n);
                     }
                 }
             }
+        }
+    }
+
+    /// Queues the subdirectories of an unchanged directory, whose entries have
+    /// this scope.
+    fn push_children(&mut self, scope: &Arc<Scope>, dir: &SeedDir) {
+        let mut rest = dir.child_range();
+        if scope.rules.repo.is_none() || scope.rules.excluded {
+            return self.push_known(scope, rest);
+        }
+        let dirs = &self.walk.input.seed.dirs;
+        let is_excluded = |n: u32| dirs[n as usize].flags & EXCLUDED != 0;
+        let mut excluded = None;
+        while !rest.is_empty() {
+            let out = is_excluded(rest.start);
+            let end = rest.clone().find(|&n| is_excluded(n) != out).unwrap_or(rest.end);
+            let scope = if out { excluded.get_or_insert_with(|| scope.excluded()) } else { scope };
+            self.push_known(scope, rest.start..end);
+            rest.start = end;
         }
     }
 
@@ -513,7 +532,8 @@ impl<'a> Worker<'a> {
         if walk.input.opts.dirs && !path.is_empty() {
             self.item(&mut here, b"");
         }
-        let mut done = ReadDir { node, path: None, key: 0, tracked: 0, flags: 0, runs: 0..0, children: 0..0 };
+        let flags = if scope.rules.excluded { EXCLUDED } else { 0 };
+        let mut done = ReadDir { node, path: None, key: 0, tracked: 0, flags, runs: 0..0, children: 0..0 };
         let (base, at) = locate(root, rel, &mut self.path);
         if let Ok(mut dir) = Dir::open(base, at, walk.input.opts.follow) {
             // Taken before reading: later changes then show.
@@ -523,9 +543,10 @@ impl<'a> Worker<'a> {
             buf.clear();
             let mut more = fill(buf, &mut dir);
             if ignoring {
-                done.flags = if more == Ok(true) { HAS_ANY } else { special_names(buf) };
-                if done.flags != 0 {
-                    inner = self.enter(scope, root, rel, done.flags, dir.as_fd(), b"");
+                let has = if more == Ok(true) { HAS_ANY } else { special_names(buf) };
+                done.flags |= has;
+                if has != 0 {
+                    inner = self.enter(scope, root, rel, has, dir.as_fd(), b"");
                     here.scope = inner.as_ref().unwrap_or(scope);
                 }
                 self.abs.clear();
@@ -706,10 +727,7 @@ impl<'a> Worker<'a> {
     /// Queues the subdirectory `name`.
     fn child(&mut self, here: &mut Here, name: &[u8], excluded: bool) {
         let scope = if excluded && !here.scope.rules.excluded {
-            here.excluded.get_or_insert_with(|| {
-                let rules = here.scope.rules.clone();
-                Scope::new(here.scope.root, crate::ignore::Rules { excluded: true, ..rules })
-            })
+            here.excluded.get_or_insert_with(|| here.scope.excluded())
         } else {
             here.scope
         };

@@ -37,8 +37,12 @@ pub const HAS_GIT: u32 = 1;
 pub const HAS_GITIGNORE: u32 = 2;
 pub const HAS_IGNORE: u32 = 4;
 pub const HAS_ANY: u32 = 7;
-/// ...and whether its listing depends on what git tracks.
+/// ...whether its listing depends on what git tracks...
 pub const ASKED_GIT: u32 = 8;
+/// ...and whether git ignores the directory itself ([`Rules::excluded`]).
+///
+/// [`Rules::excluded`]: crate::ignore::Rules::excluded
+pub const EXCLUDED: u32 = 16;
 
 impl SeedDir {
     pub fn item_range(&self) -> Range<u32> {

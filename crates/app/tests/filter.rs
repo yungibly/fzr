@@ -13,7 +13,7 @@ fn out(line: &str, input: &str) -> String {
 #[test]
 fn matches_come_best_first() {
     let input = "foo/barbaz\nxbxaxr\nbar\nnothing\nfoo-bar\n";
-    assert_eq!(out("$FZR -f bar", input), "bar\nfoo-bar\nfoo/barbaz\nxbxaxr\n");
+    assert_eq!(out("$FZR -f bar", input), "bar\nfoo/barbaz\nfoo-bar\nxbxaxr\n");
     assert_eq!(out("$FZR +s -f bar", input), "foo/barbaz\nxbxaxr\nbar\nfoo-bar\n");
     assert_eq!(out("$FZR --tac +s -f bar", input), "foo-bar\nbar\nxbxaxr\nfoo/barbaz\n");
     assert_eq!(out("$FZR -e -f 'bar | ^x !baz'", input), "bar\nfoo-bar\nxbxaxr\n");

@@ -4,6 +4,10 @@ use std::ops::Range;
 use crate::query::{Cache, Plan};
 use crate::text::{Part, Unit};
 
+/// Running the regex on one line costs about as much as letting it search this
+/// many bytes.
+const LINE_COST: usize = 100;
+
 /// A matching line, as remembered for later queries.
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
@@ -44,8 +48,13 @@ impl Scan<'_> {
         for &(start, end) in ranges {
             if literal {
                 self.by_literal(start, end, &mut f);
-            } else {
-                self.by_regex(start, end, &mut f);
+                continue;
+            }
+            for (i, part) in self.unit.parts.iter().enumerate().skip(self.unit.part_at(start)) {
+                if part.start as usize >= end {
+                    break;
+                }
+                self.by_regex(i, part.start as usize, &mut LineCount::new(part), &mut f);
             }
         }
     }
@@ -69,15 +78,31 @@ impl Scan<'_> {
         let mut part = self.unit.part_at(start);
         let mut count = LineCount::new(&self.unit.parts[part]);
         let mut pos = start;
+        // A literal that is on most lines, of which few match, does not help.
+        // Then the regex searches whole files instead.
+        let (mut failed, mut searched) = (0, 0);
+        let mut suits_regex = None;
         while let Some(found) = needle.find(text, pos, end) {
             let next = self.advance(part, found);
             if next != part {
                 part = next;
                 count = LineCount::new(&self.unit.parts[part]);
+                suits_regex = None;
             }
             let from = pos.max(count.upto);
+            let part_end = self.unit.parts[part].end();
+            if failed >= 16
+                && failed * LINE_COST > searched
+                && *suits_regex
+                    .get_or_insert_with(|| !plan.word_boundaries || text[from..part_end].is_ascii())
+            {
+                self.by_regex(part, from, &mut count, f);
+                pos = part_end;
+                continue;
+            }
             let line = memchr::memrchr(b'\n', &text[from..found]).map_or(from, |p| from + p + 1);
             let line_end = self.line_end(found);
+            searched += line_end + 1 - pos;
             pos = line_end + 1;
             let at = if plan.verify {
                 self.regex_find(part, line..line_end)
@@ -87,31 +112,31 @@ impl Scan<'_> {
             if let Some(at) = at {
                 let hit = Hit { start: line as u32, number: count.number(text, line) };
                 f(self, Line { hit, part, end: line_end, at });
+            } else {
+                failed += 1;
             }
         }
     }
 
-    fn by_regex(&mut self, start: usize, end: usize, f: &mut impl FnMut(&mut Self, Line)) {
-        let text = self.text;
-        for part in self.unit.part_at(start)..self.unit.parts.len() {
-            let Part { start: pos, .. } = self.unit.parts[part];
-            let (mut pos, part_end) = (pos as usize, self.unit.parts[part].end());
-            if pos >= end {
-                break;
-            }
-            let mut count = LineCount::new(&self.unit.parts[part]);
-            // An empty match after the last newline is on no line.
-            while pos < part_end
-                && let Some(at) = self.regex_find(part, pos..part_end)
-                && at.start < part_end
-            {
-                let line =
-                    memchr::memrchr(b'\n', &text[pos..at.start]).map_or(pos, |p| pos + p + 1);
-                let line_end = self.line_end(at.start);
-                pos = line_end + 1;
-                let hit = Hit { start: line as u32, number: count.number(text, line) };
-                f(self, Line { hit, part, end: line_end, at });
-            }
+    /// Searches `part` from the line at `pos` on.
+    fn by_regex(
+        &mut self,
+        part: usize,
+        mut pos: usize,
+        count: &mut LineCount,
+        f: &mut impl FnMut(&mut Self, Line),
+    ) {
+        let (text, end) = (self.text, self.unit.parts[part].end());
+        // An empty match after the last newline is on no line.
+        while pos < end
+            && let Some(at) = self.regex_find(part, pos..end)
+            && at.start < end
+        {
+            let line = memchr::memrchr(b'\n', &text[pos..at.start]).map_or(pos, |p| pos + p + 1);
+            let line_end = self.line_end(at.start);
+            pos = line_end + 1;
+            let hit = Hit { start: line as u32, number: count.number(text, line) };
+            f(self, Line { hit, part, end: line_end, at });
         }
     }
 

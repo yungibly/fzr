@@ -33,6 +33,9 @@ pub struct Plan {
     pub verify: bool,
     /// The literal has an `s` or `k`, for which it misses an exotic case.
     pub folds_oddly: bool,
+    /// The regex looks for word boundaries, which its fast engines can do only
+    /// in ASCII text.
+    pub word_boundaries: bool,
     /// The regex, compiled when first needed.
     hir: Hir,
     regex: OnceLock<Regex>,
@@ -74,12 +77,14 @@ impl Plan {
         }
         let folds_oddly = ignore_case
             && literal.as_ref().is_some_and(|l| l.bytes().iter().any(|b| matches!(b, b's' | b'k')));
+        let word_boundaries = hir.properties().look_set().contains_word_unicode();
         let key = Key { query: query.into(), regex: opts.regex, word: opts.word, ignore_case };
         let plan = Plan {
             key,
             literal,
             verify: !complete || opts.word,
             folds_oddly,
+            word_boundaries,
             hir,
             regex: OnceLock::new(),
         };
