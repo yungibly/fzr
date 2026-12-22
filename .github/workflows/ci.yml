@@ -25,4 +25,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - run: cargo test --workspace --locked --profile bench
+      - run: cargo test --workspace --locked --profile bench --no-fail-fast
