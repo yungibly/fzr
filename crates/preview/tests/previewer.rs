@@ -172,7 +172,10 @@ fn nothing_that_is_no_file_can_block() {
     let path = |name: &str| rig.dir.join(name);
     let fifo = path("fifo");
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let _socket = std::os::unix::net::UnixListener::bind(path("socket")).unwrap();
+    // Sockets need a short path, which the target directory may not have.
+    let socket = std::env::temp_dir().join(format!("fzr-{}", std::process::id()));
+    let _ = fs::remove_file(&socket);
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     symlink("nowhere", path("broken")).unwrap();
     symlink("loop", path("loop")).unwrap();
     symlink("fifo", path("to-fifo")).unwrap();
@@ -181,7 +184,7 @@ fn nothing_that_is_no_file_can_block() {
     let cases = [
         (fifo.clone(), Kind::Special, "named pipe"),
         (path("to-fifo"), Kind::Special, "named pipe"),
-        (path("socket"), Kind::Special, "socket"),
+        (socket.clone(), Kind::Special, "socket"),
         ("/dev/zero".into(), Kind::Special, "character device"),
         ("/dev/tty".into(), Kind::Special, "character device"),
         (path("broken"), Kind::Error, "broken link to nowhere"),
@@ -200,6 +203,7 @@ fn nothing_that_is_no_file_can_block() {
         assert_eq!((doc.lines.len(), doc.focus, doc.truncated), (1, None, false), "{path:?}");
         assert!(doc.lines[0].text.starts_with(text), "{path:?}: {:?}", doc.lines[0].text);
     }
+    let _ = fs::remove_file(&socket);
 }
 
 #[test]
@@ -311,7 +315,7 @@ fn a_long_line_does_not_disturb_the_next() {
     for len in [15_000, 30_000, 60_000, 2_000_000] {
         // The string closes after what is read of the line.
         let text = format!("let a = \"{}\"; /* b */\nlet c = 1;\n/* d\n{}\nstill */ let e;\n", "x".repeat(len), "y".repeat(len));
-        let doc = rig.show(&rig.file("a.rs", text));
+        let doc = rig.show(&rig.file(&format!("{len}.rs"), text));
         let theme = Theme::default();
         assert_eq!(doc.lines.len(), 5, "{len}");
         assert!(doc.lines[0].text.ends_with(" more"));

@@ -223,16 +223,19 @@ impl ChunkBuilder {
         s.push(ItemSpan { off: t.len() as u32, len: output.len() as u32 });
         t.extend_from_slice(output);
     }
-    pub(crate) fn build(self) -> Chunk {
+    /// Gives memory back if most of it is unused; shrinking may copy.
+    fn release_spare(&mut self) {
+        if self.text.capacity() / 4 > self.text.len() + PAD {
+            self.text.shrink_to(self.text.len() + PAD);
+        }
+    }
+    pub(crate) fn build(mut self) -> Chunk {
+        self.release_spare();
         let ChunkBuilder { mut text, items, orig, colors } = self;
         assert!(text.len() < u32::MAX as usize, "too much text for one chunk");
         if let Some((t, s)) = &orig {
             assert_eq!(s.len(), items.len(), "push and push_transformed mixed in one chunk");
             assert!(t.len() < u32::MAX as usize, "too much text for one chunk");
-        }
-        // Give memory back only if most of it is unused: shrinking may copy.
-        if text.capacity() / 4 > text.len() + PAD {
-            text.shrink_to(text.len() + PAD);
         }
         text.resize(text.len() + PAD, 0);
         Chunk { orig, colors, ..Chunk::new(text.into(), items.into(), None) }
@@ -296,7 +299,7 @@ mod tests {
 
     #[test]
     fn blocks_keep_their_memory_and_get_padding() {
-        let mut text = Vec::with_capacity(1000);
+        let mut text = Vec::with_capacity(8 + PAD);
         text.extend(b"one\ntwo\n");
         let p = text.as_ptr();
         let items = vec![ItemSpan { off: 0, len: 3 }, ItemSpan { off: 4, len: 3 }];
@@ -306,6 +309,16 @@ mod tests {
         assert!(c.raw().ends_with(&[0; PAD]));
         assert_eq!((c.text(0), c.text(1)), (&b"one"[..], &b"two"[..]));
         assert_eq!(&*c.meta().trim_len, [3, 3]);
+    }
+
+    #[test]
+    fn mostly_empty_blocks_give_memory_back() {
+        let mut text = Vec::with_capacity(1 << 20);
+        text.extend(b"one");
+        let mut b = ChunkBuilder::from_block(text, vec![ItemSpan { off: 0, len: 3 }]);
+        b.release_spare();
+        assert!((3 + PAD..1 << 10).contains(&b.text.capacity()));
+        assert_eq!(b.build().text(0), b"one");
     }
 
     #[test]

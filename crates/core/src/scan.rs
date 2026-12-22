@@ -444,7 +444,7 @@ mod tests {
     /// Expected values follow from fzf's Chars.TrimLength.
     #[test]
     fn trim_len_is_that_of_fzf() {
-        let long = [b' '].into_iter().chain([b'x'; 70_000]).collect::<Vec<_>>();
+        let long = [&b" "[..], &[b'x'; 70_000]].concat();
         let cases: &[(&[u8], u16)] = &[
             (b"", 0),
             (b" ", 0),

@@ -240,7 +240,8 @@ impl Query {
     }
 
     /// The matched bytes of `text`, sorted and disjoint. Characters that are
-    /// drawn as one are highlighted as one.
+    /// drawn as one are highlighted as one, except that fzf does not do so for
+    /// a query that is a single exact string.
     pub fn positions(&self, text: &[u8]) -> Vec<(u32, u32)> {
         let mut pos = Vec::new();
         self.find(text, &mut Vec::new(), Some(&mut pos), &mut ItemScratch::default());
@@ -263,9 +264,11 @@ impl Query {
             at += chars::decode_one(&text[at..]).1;
         }
         starts.push(at);
+        let clusters = self.config.opts.extended || !self.config.opts.exact;
         for p in pos {
             let p = p as usize;
-            push(starts[p], starts[p + chars::cluster_len(&runes[p..])]);
+            let n = if clusters { chars::cluster_len(&runes[p..]) } else { 1 };
+            push(starts[p], starts[p + n]);
         }
         out
     }
@@ -304,16 +307,22 @@ impl Fast {
         }
         let bytes: Vec<u8> = term.text.iter().map(|&c| c as u8).collect();
         let scan = AsciiTerm::new(term.kind, &bytes, term.case_sensitive);
+        let kernel = |bytes| {
+            Fast::Kernel(Kernel::new(&FuzzyPattern {
+                bytes,
+                case_sensitive: term.case_sensitive,
+                tables: algo.tables.clone(),
+            }))
+        };
         match term.kind {
             Kind::Fuzzy if algo.v1 => Fast::Single,
             // Searching backwards, a later occurrence can win over one that is
             // good enough to stop at when searching forwards.
             Kind::Fuzzy if !algo.forward && bytes.len() == 1 => Fast::Scan(scan),
-            Kind::Fuzzy => Fast::Kernel(Kernel::new(&FuzzyPattern {
-                bytes,
-                case_sensitive: term.case_sensitive,
-                tables: algo.tables.clone(),
-            })),
+            Kind::Fuzzy => kernel(bytes),
+            // Forwards, the same rules decide which occurrence of a single
+            // character counts, and what it scores.
+            Kind::Exact if algo.forward && bytes.len() == 1 && !term.inverse => kernel(bytes),
             _ => Fast::Scan(scan),
         }
     }

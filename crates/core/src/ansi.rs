@@ -91,10 +91,10 @@ fn find_control(s: &[u8]) -> Option<usize> {
     for (i, w) in words.iter().enumerate() {
         let w = u64::from_le_bytes(*w);
         // Exact for the lowest byte below 0x20; bytes above it are looked at.
-        if w.wrapping_sub(ONES * 0x20) & !w & (ONES * 0x80) != 0 {
-            if let Some(k) = words[i].iter().position(|&b| hit(b)) {
-                return Some(i * 8 + k);
-            }
+        if w.wrapping_sub(ONES * 0x20) & !w & (ONES * 0x80) != 0
+            && let Some(k) = words[i].iter().position(|&b| hit(b))
+        {
+            return Some(i * 8 + k);
         }
     }
     rest.iter().position(|&b| hit(b)).map(|k| words.len() * 8 + k)
@@ -132,10 +132,13 @@ fn sequence_len(s: &[u8]) -> Option<usize> {
     }
     if s.len() > 5 && s[1] == b']' {
         let n = 2 + s[2..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if n > 2 && n + 1 < s.len() && matches!(s[n], b';' | b':') && s[n + 1] >= b' ' {
-            if let Some(end) = osc_end(s, n + 2) {
-                return Some(end);
-            }
+        if n > 2
+            && n + 1 < s.len()
+            && matches!(s[n], b';' | b':')
+            && s[n + 1] >= b' '
+            && let Some(end) = osc_end(s, n + 2)
+        {
+            return Some(end);
         }
     }
     match s.get(1) {

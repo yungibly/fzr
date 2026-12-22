@@ -39,7 +39,8 @@ impl Region {
             )
         };
         let map = map.unwrap_or_else(|_| {
-            std::alloc::handle_alloc_error(std::alloc::Layout::new::<[u8; HUGE]>())
+            let layout = std::alloc::Layout::array::<u8>(map_len);
+            std::alloc::handle_alloc_error(layout.unwrap_or(std::alloc::Layout::new::<u8>()))
         }) as *mut u8;
         let skip = if huge { map.align_offset(HUGE) } else { 0 };
         // SAFETY: `skip < HUGE`, which is how much longer the mapping is.

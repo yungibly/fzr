@@ -442,8 +442,9 @@ impl Output<'_> {
     }
 
     /// Makes a chunk of whole lines, given as a range of `part` that holds
-    /// text without the last delimiter and `PAD` zeros behind it. At the end of the input the last line does
-    /// not count if it is empty, for then there was a delimiter before it.
+    /// text without the last delimiter and `PAD` zeros behind it. At the end
+    /// of the input the last line does not count if it is empty, for then
+    /// there was a delimiter before it.
     fn build(&self, w: &mut Worker, lines: (Part, Range<usize>), at_end: bool) -> Option<Built> {
         let (mut part, range) = lines;
         let text = &part.get::<u8>()[range.clone()];

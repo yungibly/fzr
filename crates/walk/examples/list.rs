@@ -4,12 +4,13 @@
 //! `--walker-skip=NAMES` mean the same here. `--git` heeds ignore files,
 //! `--cache` keeps the list for the next run, `--threads=N` sets the number of
 //! threads, `--print0` ends paths with a zero byte, `--quiet` prints no paths,
-//! `--stats` tells what was done and when the first items came.
+//! `--stats` tells what was done and when the first and last items came.
 use fzr_core::{Cancel, Store};
 use fzr_walk::{WalkOptions, list};
 use std::io::Write;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 fn main() {
     let start = Instant::now();
@@ -38,9 +39,11 @@ fn main() {
     }
 
     let store = Store::new();
-    let first = OnceLock::new();
+    let (first, last) = (OnceLock::new(), AtomicU64::new(0));
     let result = list(&opts, &store, &Cancel::new(), &|| {
-        first.get_or_init(|| start.elapsed());
+        let now = start.elapsed();
+        first.get_or_init(|| now);
+        last.fetch_max(now.as_micros() as u64, Ordering::Relaxed);
     });
     let done = start.elapsed();
     let (snapshot, mut count) = (store.snapshot(), 0);
@@ -61,7 +64,9 @@ fn main() {
         }
     }
     if stats {
-        eprintln!("first {:?}, done {done:?}, {count} items, {result:?}", first.get());
+        let first = first.get().copied().unwrap_or_default();
+        let last = Duration::from_micros(last.into_inner());
+        eprintln!("first {first:.1?}, last {last:.1?}, done {done:.1?}, {count} items, {result:?}");
     }
     if let Err(e) = result {
         eprintln!("{e}");

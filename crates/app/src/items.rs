@@ -74,7 +74,7 @@ impl Derived {
         }
         for batch in new.chunks(BATCH) {
             let slots: Vec<Mutex<ChunkBuilder>> = batch.iter().map(|_| Mutex::default()).collect();
-            pool.run(batch.len(), |i, _| {
+            pool.run(batch.len(), |_, i| {
                 *slots[i].lock().unwrap() = self.view.apply(&batch[i], &mut Style::default());
             });
             for slot in slots {
@@ -207,6 +207,23 @@ mod tests {
         let texts: Vec<_> = (0..5).map(|i| String::from_utf8_lossy(it.text(i)).into_owned()).collect();
         assert_eq!(texts, ["0:b", "1:e", "2:h", "3:", "4:k"]);
         assert_eq!(&*it.output(1), b"d e f");
+    }
+
+    #[test]
+    fn many_chunks_at_once_stay_in_order() {
+        let (store, pool) = (Store::new(), Pool::new(3));
+        for i in 0..200 {
+            let mut b = ChunkBuilder::new();
+            b.push(format!("x {i}").as_bytes());
+            store.push(b);
+        }
+        let mut derived = Derived::new(view("2", false));
+        derived.follow(&store.snapshot(), &pool);
+        let shown = derived.snapshot();
+        assert_eq!(shown.total, 200);
+        for i in 0..200 {
+            assert_eq!(shown.text(i), i.to_string().as_bytes());
+        }
     }
 
     #[test]
