@@ -350,21 +350,34 @@ mod getdents {
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod readdir {
     use super::*;
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{IntoRawFd, RawFd};
     use std::ptr::NonNull;
 
-    pub struct Handle(NonNull<libc::DIR>);
+    /// The stream is made by the first read, not by `new`: on macOS
+    /// `fdopendir` already reads entries, and what it read would be missing
+    /// for duplicates of the descriptor, which share its position.
+    pub struct Handle {
+        /// Belongs to `stream` once there is one.
+        fd: RawFd,
+        stream: Option<NonNull<libc::DIR>>,
+    }
 
-    // SAFETY: a DIR may move between threads; it is only read through
-    // `&mut self`, and `dirfd` does not touch the stream position.
+    // SAFETY: a DIR may move between threads; it is only used through
+    // `&mut self`.
     unsafe impl Send for Handle {}
     // SAFETY: as above.
     unsafe impl Sync for Handle {}
 
     impl Drop for Handle {
         fn drop(&mut self) {
-            // SAFETY: the stream is open and owned by `self`.
-            unsafe { libc::closedir(self.0.as_ptr()) };
+            // SAFETY: the stream, or else the descriptor, is open and owned
+            // by `self`.
+            unsafe {
+                match self.stream {
+                    Some(d) => libc::closedir(d.as_ptr()),
+                    None => libc::close(self.fd),
+                };
+            }
         }
     }
 
@@ -385,32 +398,31 @@ mod readdir {
 
     impl Handle {
         pub fn new(fd: OwnedFd) -> Result<Handle, Errno> {
-            let raw = fd.into_raw_fd();
-            // SAFETY: `raw` is an open directory whose ownership passes to
-            // the stream; on failure it is closed here.
-            unsafe {
-                match NonNull::new(libc::fdopendir(raw)) {
-                    Some(d) => Ok(Handle(d)),
-                    None => {
-                        let e = last_error();
-                        libc::close(raw);
-                        Err(e)
-                    }
-                }
-            }
+            Ok(Handle { fd: fd.into_raw_fd(), stream: None })
         }
         pub fn as_fd(&self) -> BorrowedFd<'_> {
             // SAFETY: the descriptor stays open as long as `self` lives.
-            unsafe { BorrowedFd::borrow_raw(libc::dirfd(self.0.as_ptr())) }
+            unsafe { BorrowedFd::borrow_raw(self.fd) }
+        }
+        fn stream(&mut self) -> Result<NonNull<libc::DIR>, Errno> {
+            if let Some(d) = self.stream {
+                return Ok(d);
+            }
+            // SAFETY: the descriptor is open and owned by `self`. On success
+            // it passes to the stream, which `drop` then closes instead.
+            let d = NonNull::new(unsafe { libc::fdopendir(self.fd) }).ok_or_else(last_error)?;
+            self.stream = Some(d);
+            Ok(d)
         }
         pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+            let stream = self.stream()?;
             let mut n = 0;
             while buf.len() - n >= MAX_ENTRY {
                 // SAFETY: the pointer refers to this thread's errno.
                 unsafe { *errno() = 0 };
                 // SAFETY: the stream is open, and `&mut self` keeps others
                 // from reading it while the returned entry is in use.
-                let Some(e) = NonNull::new(unsafe { libc::readdir(self.0.as_ptr()) }) else {
+                let Some(e) = NonNull::new(unsafe { libc::readdir(stream.as_ptr()) }) else {
                     // SAFETY: the pointer refers to this thread's errno.
                     let failed = unsafe { *errno() } != 0;
                     return if failed && n == 0 { Err(last_error()) } else { Ok(n) };
@@ -467,6 +479,18 @@ mod tests {
         want.insert(b"d".into(), Kind::Dir);
         want.insert(b"l".into(), Kind::Link);
         assert_eq!(read_all(&mut Dir::open_path(t.path()).unwrap()), want);
+    }
+
+    /// A root is opened once and read through a duplicate, which shares its
+    /// position. Opening alone must not move that.
+    #[test]
+    fn a_duplicate_reads_everything() {
+        let t = TempDir::new("sys-duplicate");
+        t.file("a", "");
+        t.dir("d");
+        let dir = Dir::open_path(t.path()).unwrap();
+        let got = read_all(&mut Dir::duplicate(dir.as_fd()).unwrap());
+        assert_eq!(got, BTreeMap::from([(b"a".to_vec(), Kind::File), (b"d".to_vec(), Kind::Dir)]));
     }
 
     /// The reader used on macOS must agree with the Linux one.

@@ -134,7 +134,7 @@ mod tests {
     #[test]
     fn versions_do_not_mix() {
         let old = Some(Ident::new(&std::fs::metadata("/").unwrap()));
-        let new = Some(Ident::new(&std::fs::metadata("/proc").unwrap()));
+        let new = Some(Ident::new(&std::fs::metadata("/usr").unwrap()));
         let at = |line| Request { path: "a".into(), line };
         let mut cache = Cache::new(100_000);
         drop(cache.insert(&at(None), doc(1), old));
