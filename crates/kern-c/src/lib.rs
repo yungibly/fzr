@@ -1,4 +1,29 @@
-//! See DESIGN.md.
+//! fzf's fuzzy scores for all items of a chunk, with vector code that scores
+//! 16 to 64 items at once.
+//!
+//! Only characters that occur in the pattern can change a score in a way that
+//! is not known beforehand; all others just add to a distance. So the text is
+//! reduced to these characters and their positions, and the work done per item
+//! depends on how many it has, not on how long it is. One call goes like this:
+//!
+//! 1. Signatures rule out items that lack a character of the pattern.
+//! 2. For longer patterns `lanes::sift` finds the items that match in the text
+//!    as it is, since few do. Only those are reduced. For shorter ones, whose
+//!    characters are everywhere, whole groups of 64 items are reduced at once
+//!    (`nibble` and `avx512` have the code for that).
+//! 3. `front` collects the items in batches with one lane each: by width, so
+//!    that lanes end at about the same column, or for the shortest patterns in
+//!    order, which saves sorting the hits.
+//! 4. `lanes` scores the batches in bytes. Where a byte may be too small it
+//!    knows, and the item is scored again by `sparse`.
+//!
+//! Two kinds of work take other ways. Patterns of one character need no matrix
+//! and are handled by `single`. Items or patterns too long for batches, and
+//! those for which fzf changes to its V1 algorithm, go to `sparse`. It is exact
+//! for everything and serves CPUs without vector code, too.
+//!
+//! Ported from fzf (MIT, Copyright (c) 2013-2026 Junegunn Choi) are the
+//! scoring rules in `sparse` and, in another form, `lanes` and `single`.
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]

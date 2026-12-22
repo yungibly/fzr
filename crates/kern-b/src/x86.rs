@@ -72,7 +72,10 @@ impl Simd for Avx512 {
         unsafe {
             let v = _mm512_loadu_si512(from.cast());
             _mm512_storeu_si512(out.cast(), _mm512_cvtepu8_epi16(_mm512_castsi512_si256(v)));
-            _mm512_storeu_si512(out.add(32).cast(), _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(v)));
+            _mm512_storeu_si512(
+                out.add(32).cast(),
+                _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(v)),
+            );
             _mm512_test_epi8_mask(v, v)
         }
     }
@@ -85,12 +88,19 @@ impl Simd for Avx512 {
     }
     #[inline(always)]
     unsafe fn emit(first: u32, set: u64, scores: *const u16, out: *mut Hit) -> usize {
-        const { assert!(size_of::<Hit>() == 8 && offset_of!(Hit, item) == 0 && offset_of!(Hit, score) == 4) };
+        const {
+            assert!(
+                size_of::<Hit>() == 8 && offset_of!(Hit, item) == 0 && offset_of!(Hit, score) == 4
+            )
+        };
         let mut n = 0;
         // SAFETY: the caller promises the CPU features and both pointers; a
         // hit is laid out as asserted.
         unsafe {
-            let mut item = _mm512_add_epi64(_mm512_set1_epi64(first as i64), _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7));
+            let mut item = _mm512_add_epi64(
+                _mm512_set1_epi64(first as i64),
+                _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7),
+            );
             for k in 0..8 {
                 let set = (set >> (k * 8)) as u8;
                 let score = _mm512_cvtepu16_epi64(_mm_loadu_si128(scores.add(k * 8).cast()));
@@ -191,7 +201,8 @@ impl Simd for Avx512 {
     #[inline(always)]
     unsafe fn lower(v: __m512i) -> __m512i {
         unsafe {
-            let upper = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, Self::splat(b'A')), Self::splat(26));
+            let upper =
+                _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, Self::splat(b'A')), Self::splat(26));
             _mm512_mask_add_epi8(v, upper, v, Self::splat(0x20))
         }
     }
@@ -235,7 +246,8 @@ impl Simd for Avx512 {
         };
         unsafe {
             let byte = _mm512_loadu_si512(p.cast());
-            let before = _mm512_mask_loadu_epi8(Self::splat(t.initial), !starts, p.wrapping_sub(1).cast());
+            let before =
+                _mm512_mask_loadu_epi8(Self::splat(t.initial), !starts, p.wrapping_sub(1).cast());
             let place = _mm512_add_epi8(_mm512_load_si512(IOTA.0.as_ptr().cast()), Self::splat(at));
             _mm512_storeu_si512(out.byte.add(n).cast(), _mm512_maskz_compress_epi8(set, byte));
             _mm512_storeu_si512(out.before.add(n).cast(), _mm512_maskz_compress_epi8(set, before));
@@ -254,7 +266,8 @@ impl Simd for Avx512 {
                 let pair = _mm512_ternarylogic_epi32::<0xF8>(before, now, _mm512_set1_epi8(7));
                 let rank = Self::nth(&t.rank, pair);
                 // rank | now & 0xf0
-                let code = _mm512_ternarylogic_epi32::<0xF8>(rank, now, _mm512_set1_epi8(0xf0u8 as i8));
+                let code =
+                    _mm512_ternarylogic_epi32::<0xF8>(rank, now, _mm512_set1_epi8(0xf0u8 as i8));
                 Self::store(out.code.add(e), code);
             }
         }
@@ -306,9 +319,14 @@ impl Simd for Avx2 {
         let mut out = [0; K];
         unsafe {
             let (a, b) = halves(p);
-            let high = (Self::look_up(&HIGH, Self::high_nibble(a)), Self::look_up(&HIGH, Self::high_nibble(b)));
+            let high = (
+                Self::look_up(&HIGH, Self::high_nibble(a)),
+                Self::look_up(&HIGH, Self::high_nibble(b)),
+            );
             for (out, low) in out.iter_mut().zip(&sets.low) {
-                let not = |v, high| Self::eq(Self::and(Self::look_up(low, v), high), _mm256_setzero_si256());
+                let not = |v, high| {
+                    Self::eq(Self::and(Self::look_up(low, v), high), _mm256_setzero_si256())
+                };
                 *out = !bits((not(a, high.0), not(b, high.1)));
             }
         }

@@ -551,8 +551,8 @@ impl<S: Simd> Score<S> for Narrow {
         unsafe {
             let mut b = Line([0; 64]);
             S::store(b.0.as_mut_ptr(), h);
-            for l in 0..S::LANES {
-                out[l] = u16::from(b.0[l]);
+            for (o, &b) in out.iter_mut().zip(&b.0[..S::LANES]) {
+                *o = u16::from(b);
             }
         }
     }
@@ -947,14 +947,14 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
                 (recurrence::<S, Narrow>(i, &columns, &band), base(m - 1) as u16)
             };
             let g = &*i.group;
-            for l in 0..g.n {
+            for (l, score) in scores.iter_mut().enumerate().take(g.n) {
                 if found >> l & 1 == 0 {
-                    scores[l] = 0;
-                } else if base > 0 && scores[l] <= UNSURE {
+                    *score = 0;
+                } else if base > 0 && *score <= UNSURE {
                     let (off, len, item) = (g.off[l], g.len[l], g.item[l]);
                     unsure.push(Row { off, len, item, before: i.before.0[l] });
                 } else {
-                    scores[l] += base;
+                    *score += base;
                 }
             }
             out.put(g, &scores);

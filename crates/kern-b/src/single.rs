@@ -71,7 +71,11 @@ pub struct Buffers {
 /// for each item.
 #[inline(always)]
 pub unsafe fn run<S: Simd>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, scores: &mut [u16],
+    t: &Tables,
+    items: Items,
+    wanted: impl Iterator<Item = u32>,
+    buf: &mut Buffers,
+    scores: &mut [u16],
     long: &mut Vec<u32>,
 ) {
     // SAFETY: passed on.
@@ -90,7 +94,11 @@ pub unsafe fn run<S: Simd>(
 /// this takes no branch on it, but lists those that need the next 64 bytes.
 #[inline(always)]
 unsafe fn each<S: Simd, const WEAK: bool>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, scores: &mut [u16],
+    t: &Tables,
+    items: Items,
+    wanted: impl Iterator<Item = u32>,
+    buf: &mut Buffers,
+    scores: &mut [u16],
     long: &mut Vec<u32>,
 ) {
     // A copy that nothing else can point to stays in registers.

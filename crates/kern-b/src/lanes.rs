@@ -88,9 +88,15 @@ impl Tables {
             (_, b) if number[b] == NO_CHAR => none,
             (before, b) => number[b] * 16 + rank(before, class[b]),
         });
-        let now = |b: usize| if number[b] == NO_CHAR { none + 7 } else { number[b] * 16 + class[b] };
+        let now =
+            |b: usize| if number[b] == NO_CHAR { none + 7 } else { number[b] * 16 + class[b] };
         let by_bonus = |f: fn(u8) -> u8| repeat(|r| BONUS.get(r).map_or(0, |&b| f(b)));
-        let rows = |r: Range<usize>| repeat(|c| r.clone().fold(0, |a, i| a | ((plan.rows.get(i) == Some(&(c as u8))) as u8) << (i % 8)));
+        let rows = |r: Range<usize>| {
+            repeat(|c| {
+                r.clone()
+                    .fold(0, |a, i| a | ((plan.rows.get(i) == Some(&(c as u8))) as u8) << (i % 8))
+            })
+        };
         Some(Tables {
             m,
             none,
@@ -101,7 +107,9 @@ impl Tables {
             grid: grid.collect::<Box<[u8]>>().try_into().unwrap(),
             now: Aligned(std::array::from_fn(now)),
             before: Aligned(std::array::from_fn(|b| class[b] * 8)),
-            rank: Aligned(std::array::from_fn(|i| if i % 8 == 7 || i >= 56 { 0 } else { rank(i / 8, i as u8 % 8) })),
+            rank: Aligned(std::array::from_fn(|i| {
+                if i % 8 == 7 || i >= 56 { 0 } else { rank(i / 8, i as u8 % 8) }
+            })),
             initial: (0..128).find(|&b| class[b as usize] == initial).unwrap(),
             rows: [rows(0..8), rows(8..16)],
             first: by_bonus(|b| 15 + 2 * b),
@@ -165,7 +173,9 @@ impl Buffers {
     #[inline(always)]
     fn room(&mut self, n: usize) -> Out {
         if self.code.len() < n + 192 {
-            for v in [&mut self.code, &mut self.dist, &mut self.place, &mut self.byte, &mut self.before] {
+            for v in
+                [&mut self.code, &mut self.dist, &mut self.place, &mut self.byte, &mut self.before]
+            {
                 v.resize((n + 192).next_power_of_two(), 0);
             }
         }
@@ -187,7 +197,12 @@ impl Buffers {
 /// `MAX_ROWS_WHOLE` characters.
 #[inline(always)]
 pub unsafe fn whole<S: Simd>(
-    t: &Tables, items: Items, layout: &Layout, buf: &mut Buffers, scores: &mut [u16], found: &mut [u64],
+    t: &Tables,
+    items: Items,
+    layout: &Layout,
+    buf: &mut Buffers,
+    scores: &mut [u16],
+    found: &mut [u64],
 ) {
     let blocks = items.blocks();
     let out = buf.room(blocks * 64);
@@ -285,7 +300,11 @@ pub unsafe fn add<S: Simd>(t: &Tables, id: u32, p: *const u8, len: usize, buf: &
 /// # Safety
 /// The CPU must support `S`.
 #[inline(always)]
-pub unsafe fn finish<S: Simd>(t: &Tables, buf: &mut Buffers, mut each: impl FnMut(u32, Option<u16>)) {
+pub unsafe fn finish<S: Simd>(
+    t: &Tables,
+    buf: &mut Buffers,
+    mut each: impl FnMut(u32, Option<u16>),
+) {
     if !buf.added.is_empty() {
         let out = buf.room(buf.n);
         // SAFETY: all events have been written.
@@ -379,7 +398,8 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
         let zero = S::splat(0);
         let one = S::splat(1);
         let two = S::splat(2);
-        let (mut z, mut run, mut taken) = ([zero; MAX_ROWS], [zero; MAX_ROWS], [S::none(); MAX_ROWS]);
+        let (mut z, mut run, mut taken) =
+            ([zero; MAX_ROWS], [zero; MAX_ROWS], [S::none(); MAX_ROWS]);
         let (mut reached, mut reached2, mut best) = (zero, zero, zero);
         let mut codes = Aligned([0; 4096]);
         let mut dists = Aligned([0; 4096]);
@@ -410,7 +430,8 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
             if M > 8 {
                 reached2 = S::unless(start, reached2);
                 let carry = S::unless(S::eq(S::max(reached, S::splat(127)), S::splat(127)), one);
-                active2 = S::and(S::or(S::add(reached2, reached2), carry), S::look_up(&t.rows[1], char));
+                active2 =
+                    S::and(S::or(S::add(reached2, reached2), carry), S::look_up(&t.rows[1], char));
                 reached2 = S::or(reached2, active2);
             }
             reached = S::or(reached, active);
@@ -421,7 +442,11 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
                     let up = S::sub(z[$i - 1], d);
                     let follows = S::both(taken[$i - 1], adjacent);
                     let new = S::add(up, S::pick_max(follows, near, run[$i - 1], far));
-                    let new = if $i < 8 { new } else { S::sub(new, S::splat((BASE($i) - BASE($i - 1)) as u8)) };
+                    let new = if $i < 8 {
+                        new
+                    } else {
+                        S::sub(new, S::splat((BASE($i) - BASE($i - 1)) as u8))
+                    };
                     (up, follows, new)
                 }};
             }

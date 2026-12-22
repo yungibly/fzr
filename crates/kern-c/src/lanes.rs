@@ -48,8 +48,8 @@ pub trait Lanes: Copy {
     unsafe fn or_v(a: Self::V, b: Self::V) -> Self::V;
     /// Entry of a table of 16 for each lane, which must be below 16.
     unsafe fn lookup(table: Self::V, i: Self::V) -> Self::V;
-    /// Entry of a table of 64 for each lane, which must be below 64. `n` is
-    /// the number of entries in use.
+    /// Entry of a table for each lane. For numbers from `n` on, that may be any
+    /// entry or zero.
     unsafe fn lookup64(table: &[u8; 64], n: usize, i: Self::V) -> Self::V;
     /// For each of 64 characters `c`, which of `sets` have a bit in common with
     /// `pair[0][c & 15] & pair[1][c >> 4]`.
@@ -209,11 +209,11 @@ const CONSECUTIVE: u8 = BONUS_CONSECUTIVE as u8;
 #[inline(always)]
 unsafe fn transpose<L: Lanes, const SCALE: usize, const ALL: bool>(
     base: *const u8,
-    at: &[u32; 64],
+    at: *const u32,
 ) -> [L::V; 16] {
     let mut v = [L::splat(0); 16];
     for i in 0..16 {
-        v[i] = L::load_parts::<SCALE>(base, at.as_ptr().add(i));
+        v[i] = L::load_parts::<SCALE>(base, at.add(i));
     }
     // Four perfect shuffles of 256 bytes move the byte at (r, c) to (c, r).
     for _ in 0..4 {
@@ -246,7 +246,7 @@ impl<L: Lanes> Columns16<L> {
     }
     #[inline(always)]
     unsafe fn load<D: Decode<L>, const ALL: bool>(t: Text, b: Batch, part: usize) -> Self {
-        let pos = transpose::<L, 1, ALL>(t.pos.add(16 * part), b.starts);
+        let pos = transpose::<L, 1, ALL>(t.pos.add(16 * part), b.starts.as_ptr());
         let (prev, cur) = Self::chars::<D, ALL>(t, b, part);
         Columns16 { cur, pos, prev }
     }
@@ -258,12 +258,12 @@ impl<L: Lanes> Columns16<L> {
         part: usize,
     ) -> ([L::V; 16], [L::V; 16]) {
         if !D::PAIRS {
-            let cur = transpose::<L, 1, ALL>(t.cur.add(16 * part), b.starts);
+            let cur = transpose::<L, 1, ALL>(t.cur.add(16 * part), b.starts.as_ptr());
             return (cur, cur);
         }
         let from = t.cur.add(32 * part);
-        let low = transpose::<L, 2, true>(from, b.starts);
-        let high = if ALL { transpose::<L, 2, true>(from.add(16), b.starts) } else { low };
+        let low = transpose::<L, 2, true>(from, b.starts.as_ptr());
+        let high = if ALL { transpose::<L, 2, true>(from.add(16), b.starts.as_ptr()) } else { low };
         let (mut prev, mut cur) = (low, low);
         for x in 0..8 {
             (prev[x], cur[x]) = (low[2 * x], low[2 * x + 1]);
@@ -449,32 +449,65 @@ impl Sieve {
         Sieve { rows: pattern.len(), fold, want }
     }
 }
-/// Finds the lanes that have the pattern's characters in order, and maybe a
-/// few others, as `Sieve::fold` also joins some characters that are not
+/// Finds those of 64 items that have the pattern's characters in order, and
+/// maybe a few others, as `Sieve::fold` also joins some characters that are not
 /// letters. A batch here has all characters of the items as columns, and
 /// `Batch::starts` counts from `text`. For each item, up to `most` rounded up
 /// to 16 must be readable, if that is the most columns of any.
+///
+/// Each step waits for the one before. Several vectors side by side make use of
+/// that time.
 #[inline(always)]
 pub unsafe fn sift<L: Lanes>(e: &Sieve, text: *const u8, b: Batch) -> u64 {
-    let w = Widths::<L>::new(b);
+    match 64 / L::N {
+        1 => sift_ways::<L, 1>(e, text, b),
+        2 => sift_ways::<L, 2>(e, text, b),
+        _ => sift_ways::<L, 4>(e, text, b),
+    }
+}
+#[inline(always)]
+unsafe fn sift_ways<L: Lanes, const WAYS: usize>(e: &Sieve, text: *const u8, b: Batch) -> u64 {
+    let mut len = [0u8; 64];
+    for (len, shape) in len[..b.fill].iter_mut().zip(b.shapes) {
+        *len = *shape as u8;
+    }
+    let least = len.iter().fold(255, |a, &b| b.min(a)) as usize;
+    let most = len.iter().fold(0, |a, &b| b.max(a)) as usize;
     let fold = L::splat(e.fold);
-    let mut done = L::splat(0);
-    for part in 0..w.most.div_ceil(16) {
-        let c = transpose::<L, 1, true>(text.add(16 * part), b.starts);
-        if 16 * part + 16 <= w.least {
-            // The compiler unrolls this one and keeps `c` in registers.
-            for x in 0..16 {
-                let want = L::lookup64(&e.want, e.rows + 1, done);
-                done = L::count(done, L::or_v(c[x], fold), want);
-            }
-            continue;
+    let mut done = [L::splat(0); WAYS];
+    for from in (0..most).step_by(16) {
+        let mut c = [[L::splat(0); 16]; WAYS];
+        for i in 0..WAYS {
+            c[i] = transpose::<L, 1, true>(text.add(from), b.starts.as_ptr().add(i * L::N));
         }
-        for x in 0..(w.most - 16 * part).min(16) {
-            let c = w.within(16 * part + x, L::or_v(c[x], fold));
-            done = L::count(done, c, L::lookup64(&e.want, e.rows + 1, done));
+        // Whether to look at the lengths is decided outside of the loop, so
+        // that the compiler makes two.
+        if from + 16 <= least {
+            for x in 0..16 {
+                for i in 0..WAYS {
+                    // Beyond the last row anything may match, as counts only
+                    // grow and still fit into a byte.
+                    let want = L::lookup64(&e.want, e.rows, done[i]);
+                    done[i] = L::count(done[i], L::or_v(c[i][x], fold), want);
+                }
+            }
+        } else {
+            for x in 0..(most - from).min(16) {
+                for i in 0..WAYS {
+                    let len = L::load(len.as_ptr().add(i * L::N));
+                    let inside = L::gt(len, L::splat((from + x) as u8));
+                    let want = L::lookup64(&e.want, e.rows, done[i]);
+                    let c = L::keep(inside, L::or_v(c[i][x], fold));
+                    done[i] = L::count(done[i], c, want);
+                }
+            }
         }
     }
-    L::bits(L::ge(done, L::splat(e.rows as u8)))
+    let mut found = 0;
+    for i in 0..WAYS {
+        found |= L::bits(L::ge(done[i], L::splat(e.rows as u8))) << (i * L::N);
+    }
+    found
 }
 
 /// Buffers for `match_long` and `score_long`: one vector per column.
@@ -546,7 +579,8 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
             let at = 16 * part + x;
             let c = w.within(at, d.code(cur[x]));
             put::<L>(&mut t.code, at, c);
-            done = L::count(done, c, L::lookup64(&o.forth, o.rows + 1, done));
+            // As in `sift`, too many do no harm.
+            done = L::count(done, c, L::lookup64(&o.forth, o.rows, done));
         }
     }
     L::bits(L::ge(done, L::splat(o.rows as u8)))
@@ -640,16 +674,16 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
     let (mut from, mut to) = ([0u8; 64], [0u8; 64]);
     let (mut n, mut done) = (L::splat(0), 0);
     for x in 0..w.most {
-        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.forth, m + 1, n));
+        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.forth, m, n));
         from[done & 63] = x as u8;
-        done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
+        done += (L::any(L::ge(n, L::splat(done as u8 + 1))) && done < m) as usize;
     }
     debug_assert!(done == m);
     (n, done) = (L::splat(0), 0);
     for x in (0..w.most).rev() {
-        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.back, m + 1, n));
+        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.back, m, n));
         to[(m + 63 - done) & 63] = x as u8 + 1;
-        done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
+        done += (L::any(L::ge(n, L::splat(done as u8 + 1))) && done < m) as usize;
     }
 
     let one = L::splat(1);
@@ -732,7 +766,7 @@ pub unsafe fn score_single<L: Lanes, D: Decode<L>>(
         for x in 0..n {
             let mut bonus = d.bonus(cur[x], prev[x]);
             if part + x == 0 {
-                let pos = transpose::<L, 1, false>(text.pos, b.starts)[0];
+                let pos = transpose::<L, 1, false>(text.pos, b.starts.as_ptr())[0];
                 bonus = L::select(L::eq(w.off, pos), d.bonus_at_start(cur[0]), bonus);
             }
             let score = L::add(L::add(bonus, bonus), L::splat(SCORE_MATCH as u8));

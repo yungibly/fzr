@@ -101,7 +101,7 @@ impl Plan {
             },
             forward: tables(&mut p.bytes.iter()),
             backward: tables(&mut p.bytes.iter().rev()),
-            hide_nul: m % 16 == 0,
+            hide_nul: m.is_multiple_of(16),
             classes: (code.low, code.high),
             before: code.class.map(|c| BEFORE[c as usize]),
             after: code.class.map(|c| AFTER[c as usize]),
@@ -130,7 +130,7 @@ impl ClassCode {
         (0..128).all(|c| {
             let v = self.low[c % 16] & self.high[c / 8];
             let class = if v < 16 { self.class[v as usize] } else { WHITE };
-            (v < 16 || v >= 128) && class == t.class[c]
+            !(16..128).contains(&v) && class == t.class[c]
         })
     }
 }

@@ -150,7 +150,8 @@ fn bytes_between_items() {
     let mut r = Rng(11);
     let mut scratch = Scratch::default();
     for gap in [&b""[..], b"\n", b"a", b"b", b"/", b"\r\n", b"ab", b"aaaaaaaa"] {
-        for bytes in [&b"a"[..], b"ab", b"ba", b"a/b", b"\n", b"a\n", b"abababab", b"aaaaaaaaaaaa"] {
+        for bytes in [&b"a"[..], b"ab", b"ba", b"a/b", b"\n", b"a\n", b"abababab", b"aaaaaaaaaaaa"]
+        {
             let items: Vec<Vec<u8>> = (0..300)
                 .map(|_| {
                     let len = r.below(90);
@@ -174,7 +175,8 @@ fn long_items() {
                 r.text(len, b"abcdefgh/-_ABCDEFGH ")
             })
             .collect();
-        for bytes in [&b"a"[..], b"abc", b"hgfedcba", b"a/b/c/d/e/f/g", b"abcdefghabcdefghabcdefgh"] {
+        for bytes in [&b"a"[..], b"abc", b"hgfedcba", b"a/b/c/d/e/f/g", b"abcdefghabcdefghabcdefgh"]
+        {
             check(&pattern(bytes, false, Scheme::Path), &chunk(&items, b"\n"), &mut scratch);
         }
     }

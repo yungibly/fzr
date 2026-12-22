@@ -31,7 +31,11 @@ impl Plan {
             }
         }
         Plan {
-            rows: p.bytes.iter().map(|b| chars.iter().position(|c| c == b).unwrap() as u8).collect(),
+            rows: p
+                .bytes
+                .iter()
+                .map(|b| chars.iter().position(|c| c == b).unwrap() as u8)
+                .collect(),
             chars,
             sig: p.bytes.iter().fold(0, |a, &b| a | signature_bit(b)),
             class8: p.tables.class.map(|c| c * 8),

@@ -12,7 +12,7 @@ pub struct Plan {
     /// Distinct characters of the pattern, in order of appearance.
     pub distinct: Vec<u8>,
     /// Index in `distinct` plus one of each byte, or 0. Folds case if the
-    /// pattern does; all 0 if there are more than 255 of them.
+    /// pattern does.
     pub code: [u8; 256],
     /// Items longer than this are scored by fzf's V1 algorithm.
     pub max_v2_len: usize,

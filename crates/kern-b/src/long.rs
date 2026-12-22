@@ -20,7 +20,12 @@ pub struct Buffers {
 /// # Safety
 /// The CPU must support `S`, and `text` must have 64 bytes behind the item.
 #[inline(always)]
-pub unsafe fn score<S: Simd>(plan: &Plan, text: &[u8], len: usize, buf: &mut Buffers) -> Option<u16> {
+pub unsafe fn score<S: Simd>(
+    plan: &Plan,
+    text: &[u8],
+    len: usize,
+    buf: &mut Buffers,
+) -> Option<u16> {
     let m = plan.rows.len();
     if m > len {
         return None;
@@ -81,7 +86,8 @@ pub unsafe fn score<S: Simd>(plan: &Plan, text: &[u8], len: usize, buf: &mut Buf
     }
 
     let bonus = |j: u32| {
-        let before = if j == 0 { plan.initial8 } else { plan.class8[text[j as usize - 1] as usize] };
+        let before =
+            if j == 0 { plan.initial8 } else { plan.class8[text[j as usize - 1] as usize] };
         let class = plan.pattern.tables.class[text[j as usize] as usize];
         plan.pair[(before + class) as usize & 63] as i32
     };
@@ -150,7 +156,9 @@ unsafe fn find<S: Simd>(plan: &Plan, p: *const u8, sets: &mut Vec<u64>) {
 /// `end`, that still is a match; as it is, without looking for a better one.
 fn greedy(plan: &Plan, text: &[u8], end: usize) -> u16 {
     let p = &plan.pattern;
-    let is = |i: usize, b: u8| b == p.bytes[i] || !p.case_sensitive && b.to_ascii_lowercase() == p.bytes[i];
+    let is = |i: usize, b: u8| {
+        b == p.bytes[i] || !p.case_sensitive && b.to_ascii_lowercase() == p.bytes[i]
+    };
     let mut start = end;
     for i in (0..p.bytes.len()).rev() {
         start = text[..start].iter().rposition(|&b| is(i, b)).unwrap();

@@ -303,28 +303,21 @@ impl Codes {
         });
         let at_start: [u8; 64] =
             std::array::from_fn(|i| bonus_of((i as u8) << 3, p.tables.initial));
+        let one_less: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_sub(1));
+        let last: [u8; 64] = std::array::from_fn(|i| if i == 63 { 255 } else { 0 });
         Some(Codes {
             // SAFETY: both types have the same size, and any value is valid.
-            table: { std::mem::transmute::<[u8; 128], [__m512i; 2]>(table) },
+            table: std::mem::transmute::<[u8; 128], [__m512i; 2]>(table),
             high,
             // SAFETY: as above.
-            bonus: { std::mem::transmute::<[u8; 256], [__m512i; 4]>(bonus) },
+            bonus: std::mem::transmute::<[u8; 256], [__m512i; 4]>(bonus),
             letters,
-            // SAFETY: as above.
-            bonus_at_start: { std::mem::transmute::<[u8; 64], __m512i>(at_start) },
+            bonus_at_start: L64::load(at_start.as_ptr()),
             rows: std::array::from_fn(|i| {
                 p.pattern.get(i).map_or(PAST_END, |&c| codes[c as usize])
             }),
-            // SAFETY: as above.
-            one_less: {
-                let t: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_sub(1));
-                std::mem::transmute::<[u8; 64], __m512i>(t)
-            },
-            // SAFETY: as above.
-            last: {
-                let t: [u8; 64] = std::array::from_fn(|i| if i == 63 { 255 } else { 0 });
-                std::mem::transmute::<[u8; 64], __m512i>(t)
-            },
+            one_less: L64::load(one_less.as_ptr()),
+            last: L64::load(last.as_ptr()),
         })
     }
 
@@ -536,9 +529,8 @@ pub unsafe fn hits(scores: &[u16], base: usize, to: *mut Hit) -> usize {
     let mut n = 0;
     for (i, s) in scores.chunks(8).enumerate() {
         let k = (0xFFu32 >> (8 - s.len())) as u8;
-        // SAFETY: reads only the `s.len()` elements whose mask bit is set, and
-        // writes 8 hits at most `8 * i` behind `to`.
-        // Masked loads of 16-bit elements need another extension.
+        // SAFETY: as above, writes stay less than 8 hits behind the number of
+        // scores seen.
         let s = if k == 0xFF {
             _mm_loadu_si128(s.as_ptr().cast())
         } else {

@@ -161,7 +161,9 @@ impl<L: Lanes> Single<L> {
                 for i in ones(bits).filter(|&i| group[i].len as usize > p.max_v2_len) {
                     bits &= !(1 << i);
                     let item = (base + i) as u32;
-                    by_v1.extend(rows.score(p, chunk.text(base + i)).map(|score| Hit { item, score }));
+                    by_v1.extend(
+                        rows.score(p, chunk.text(base + i)).map(|score| Hit { item, score }),
+                    );
                 }
             }
             while bits != 0 {

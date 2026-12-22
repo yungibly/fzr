@@ -71,7 +71,10 @@ impl Simd for Neon {
     unsafe fn positive(p: *const u16) -> u64 {
         unsafe {
             let part = |k: usize| {
-                let v = vmovn_high_u16(vmovn_u16(vld1q_u16(p.add(k * 16))), vld1q_u16(p.add(k * 16 + 8)));
+                let v = vmovn_high_u16(
+                    vmovn_u16(vld1q_u16(p.add(k * 16))),
+                    vld1q_u16(p.add(k * 16 + 8)),
+                );
                 vtstq_u8(v, v)
             };
             bits([part(0), part(1), part(2), part(3)])

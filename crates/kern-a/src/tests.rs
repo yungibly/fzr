@@ -121,6 +121,14 @@ fn check_pattern_lengths(isa: Isa) {
             spread(b"/x"),
             spread(b"________"),
         ];
+        // On both sides of the size from which fzf uses its greedy algorithm,
+        // which takes the first match although the last is better.
+        for n in V2_MAX_CELLS / m - 1..V2_MAX_CELLS / m + 2 {
+            let mut text = spread(b"-");
+            text.resize(n - m, b'-');
+            text.extend(&p);
+            items.push(text);
+        }
         // Each character once more, after a match and in its middle.
         items.extend(p.iter().map(|&c| [&p[..], &[c]].concat()));
         items.extend(p.iter().map(|&c| [&p[..m / 2], &[c], &p[m / 2..]].concat()));

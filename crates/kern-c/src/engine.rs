@@ -88,9 +88,6 @@ macro_rules! engine {
             unsafe fn long(&self, x: Text, b: Batch, t: &mut Columns, out: &mut [u8; 64]) {
                 score_long::<$lanes, _>(&self.codes, &self.order, x, b, t, out)
             }
-        }
-
-        impl $name {
             #[target_feature(enable = $features)]
             unsafe fn finish_batch(&self, job: &Job<Self>, s: &mut Scratch, batch: usize) {
                 s.finish(job, batch)

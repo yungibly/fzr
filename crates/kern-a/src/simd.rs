@@ -191,9 +191,10 @@ pub trait Simd: Copy + 'static {
 }
 
 // A run's bonus is `max(4, first bonus)`, where a bonus of 8 or more that
-// exceeds the first one restarts the run. No run is 0. Extending run `e` at a column with
-// bonus `b` therefore gives `max(e, b)` unless b is 7, which only counts when
-// it starts the run. All of these are stored with SCORE_MATCH (16) added.
+// exceeds the first one restarts the run. No run is 0. Extending run `e` at a
+// column with bonus `b` therefore gives `max(e, b)` unless b is 7, which only
+// counts when it starts the run. All of these are stored with SCORE_MATCH (16)
+// added.
 
 /// Columns that say what a bonus does to a run, by the same index as the
 /// bonuses they were made from.
@@ -203,6 +204,7 @@ pub struct RunTables {
     /// The bonus if it can restart a run, else 0.
     restart: [u8; 16],
     /// A key such that `EXTEND[max(run, key) % 16]` is the extended run.
+    #[cfg(target_arch = "x86_64")]
     key: [u8; 16],
 }
 
@@ -211,6 +213,7 @@ impl RunTables {
         RunTables {
             from: bonus.map(|b| b.max(16 + 4)),
             restart: bonus.map(|b| if b >= 16 + 8 { b } else { 0 }),
+            #[cfg(target_arch = "x86_64")]
             key: bonus.map(|b| match b {
                 16 => 17,
                 23 => 18,
@@ -224,9 +227,11 @@ impl RunTables {
         [&self.from, &self.restart]
     }
     /// For `extended = EXTEND[max(run, x) % 16]`.
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     pub fn by_lookup(&self) -> [&[u8; 16]; 2] {
         [&self.key, &self.key]
     }
 }
+#[cfg(target_arch = "x86_64")]
 pub const EXTEND: [u8; 16] = [0, 20, 23, 0, 20, 0, 0, 23, 24, 25, 26, 0, 0, 0, 0, 0];

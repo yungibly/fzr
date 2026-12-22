@@ -73,7 +73,11 @@ fn check(p: &FuzzyPattern, c: &Chunk) {
             let (got, want) = (got.get(k), want.get(k));
             let item = got.or(want).unwrap().item as usize;
             let show = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(300)]).into_owned();
-            panic!("{isa:?} {:?} in {:?}: {got:?}, not {want:?}", show(&p.bytes), show(c.text(item)));
+            panic!(
+                "{isa:?} {:?} in {:?}: {got:?}, not {want:?}",
+                show(&p.bytes),
+                show(c.text(item))
+            );
         }
     }
 }
@@ -119,7 +123,9 @@ fn scores_from_fzf() {
         let mut b = ChunkBuilder::new();
         items.iter().for_each(|(text, _)| b.push(text));
         let c = build(b);
-        let hit = |(i, (_, score)): (usize, &(_, Option<u16>))| score.map(|score| Hit { item: i as u32, score });
+        let hit = |(i, (_, score)): (usize, &(_, Option<u16>))| {
+            score.map(|score| Hit { item: i as u32, score })
+        };
         let want: Vec<Hit> = items.iter().enumerate().filter_map(hit).collect();
         for isa in Isa::ALL.into_iter().filter(|i| i.available()) {
             let k = Kernel::with_isa(&pattern(p, case_sensitive, scheme), isa);
@@ -135,8 +141,10 @@ fn scores_from_fzf() {
 /// text between them or none, up to the very end of a chunk.
 #[test]
 fn item_lengths_and_places() {
-    const LENGTHS: [usize; 24] =
-        [0, 1, 2, 3, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129, 191, 192, 193, 253, 254, 255, 256, 257, 700];
+    const LENGTHS: [usize; 24] = [
+        0, 1, 2, 3, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129, 191, 192, 193, 253, 254, 255,
+        256, 257, 700,
+    ];
     let mut r = Rng(7);
     for round in 0..var("FZR_ROUNDS", 500) {
         let alphabet: &[u8] = [&b"ab"[..], b"abB/ x", b"ab/_-xyzABZ01 "][r.below(3)];
@@ -151,17 +159,29 @@ fn item_lengths_and_places() {
             // Some have next to nothing but `x`, for long gaps.
             let rare = r.below(4) == 0;
             for _ in 0..len {
-                text.push(if rare && r.below(30) > 0 { b'x' } else { alphabet[r.below(alphabet.len())] });
+                text.push(if rare && r.below(30) > 0 {
+                    b'x'
+                } else {
+                    alphabet[r.below(alphabet.len())]
+                });
             }
         }
         let c = build(ChunkBuilder::from_block(text, items));
-        let m = [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130][r.below(20)];
+        let m =
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 63, 64, 65, 130][r.below(20)];
         let case_sensitive = r.below(3) == 0;
         let mut p: Vec<u8> = (0..m).map(|_| alphabet[r.below(alphabet.len())]).collect();
         if !case_sensitive {
             p.make_ascii_lowercase();
         }
-        check(&pattern(&p, case_sensitive, [Scheme::Default, Scheme::Path, Scheme::History][r.below(3)]), &c);
+        check(
+            &pattern(
+                &p,
+                case_sensitive,
+                [Scheme::Default, Scheme::Path, Scheme::History][r.below(3)],
+            ),
+            &c,
+        );
     }
 }
 
@@ -171,7 +191,9 @@ fn very_long_items_and_patterns() {
     let mut r = Rng(3);
     let alphabet = b"abcdefgh/_AB";
     let mut line = |len: usize| (0..len).map(|_| alphabet[r.below(12)]).collect::<Vec<u8>>();
-    let items = [V2_MAX_CELLS + 1, 5, V2_MAX_CELLS, V2_MAX_CELLS / 2, V2_MAX_CELLS / 2 + 1, 6000, 70_000].map(&mut line);
+    let items =
+        [V2_MAX_CELLS + 1, 5, V2_MAX_CELLS, V2_MAX_CELLS / 2, V2_MAX_CELLS / 2 + 1, 6000, 70_000]
+            .map(&mut line);
     for p in [&b"a"[..], b"B", b"z", b"ab", b"/a", b"aba", b"abcdefghabcdefghab"] {
         let mut b = ChunkBuilder::new();
         items.iter().for_each(|i| b.push(i));
@@ -204,7 +226,10 @@ fn candidates_and_dead_items() {
             let hits = run_twice(&k, &c, Some(&cand), &mut Scratch::default());
             let got: Vec<u32> = hits.iter().map(|h| h.item).collect();
             let want = [0, 1, 2].into_iter().chain(64..128).chain([129]).chain([192]);
-            assert!(if p.len() > 9 { got.is_empty() } else { got.into_iter().eq(want) }, "{isa:?} {p}");
+            assert!(
+                if p.len() > 9 { got.is_empty() } else { got.into_iter().eq(want) },
+                "{isa:?} {p}"
+            );
         }
     }
 }

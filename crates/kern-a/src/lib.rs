@@ -212,6 +212,8 @@ impl<S: Simd> Task for Run<'_, S> {
     unsafe fn run(self) {
         let Run { items: survivors, plan, scratch, out, .. } = self;
         let (chunk, items) = (survivors.chunk, survivors.chunk.items());
+        // fzf's limit on cells applies to shorter items if the pattern is long.
+        let short = SHORT.min(V2_MAX_CELLS / plan.pattern.len());
         let mut engine = Engine::<S>::new(plan, chunk.raw(), items.len(), &mut scratch.engine);
         for w in 0..items.len().div_ceil(64) {
             // SAFETY: the caller vouches for S.
@@ -223,7 +225,7 @@ impl<S: Simd> Task for Run<'_, S> {
                 if (len as usize) < plan.pattern.len() {
                     continue;
                 }
-                if len as usize <= SHORT {
+                if len as usize <= short {
                     // SAFETY: the caller vouches for S.
                     unsafe { engine.add(off, len, i as u32) };
                     continue;
@@ -260,7 +262,7 @@ fn run_scalar(k: &Kernel, chunk: &Chunk, candidates: Option<&[u64]>, out: &mut V
     }
 }
 
-/// How an item longer than [`SHORT`] matches.
+/// How an item matches that is not for [`Engine::add`].
 enum Long {
     Score(u16),
     /// The match lies in these bytes, which `before` precedes.

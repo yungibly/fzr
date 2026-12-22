@@ -37,7 +37,8 @@ pub static HIGH: Aligned<64> = {
 
 impl<const K: usize> Sets<K> {
     pub fn new(has: impl Fn(usize, u8) -> bool) -> Sets<K> {
-        let bits = |n: usize, f: &dyn Fn(usize) -> bool| (0..n).fold(0, |a, i| a | (f(i) as u8) << i);
+        let bits =
+            |n: usize, f: &dyn Fn(usize) -> bool| (0..n).fold(0, |a, i| a | (f(i) as u8) << i);
         Sets {
             low: std::array::from_fn(|k| repeat(|l| bits(8, &|h| has(k, (h * 16 + l) as u8)))),
             flags: Aligned(std::array::from_fn(|b| bits(K, &|i| has(i, b as u8)).reverse_bits())),
@@ -157,7 +158,15 @@ pub trait Simd: Copy + 'static {
     /// item starts. Up to 64 events more than there are may be written, and
     /// up to 128 in total.
     #[inline(always)]
-    unsafe fn gather(t: &Tables, p: *const u8, mut set: u64, starts: u64, at: u8, out: Out, mut n: usize) {
+    unsafe fn gather(
+        t: &Tables,
+        p: *const u8,
+        mut set: u64,
+        starts: u64,
+        at: u8,
+        out: Out,
+        mut n: usize,
+    ) {
         let end = n + set.count_ones() as usize;
         while n < end {
             // Doing a few too many is cheaper than a mispredicted branch.

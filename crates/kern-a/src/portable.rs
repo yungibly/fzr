@@ -206,7 +206,7 @@ impl Simd for Portable {
     }
     #[inline(always)]
     unsafe fn interleave(a: A, b: A) -> (A, A) {
-        let pair = |i: usize| if i % 2 == 0 { a.0[i / 2] } else { b.0[i / 2] };
+        let pair = |i: usize| if i.is_multiple_of(2) { a.0[i / 2] } else { b.0[i / 2] };
         (A(std::array::from_fn(pair)), A(std::array::from_fn(|i| pair(i + N))))
     }
 }

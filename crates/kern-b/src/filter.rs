@@ -73,7 +73,11 @@ impl Default for Buffers {
 /// yield valid indices.
 #[inline(always)]
 pub unsafe fn run<S: Simd>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, hits: &mut Vec<u32>,
+    t: &Tables,
+    items: Items,
+    wanted: impl Iterator<Item = u32>,
+    buf: &mut Buffers,
+    hits: &mut Vec<u32>,
     long: &mut Vec<u32>,
 ) {
     // SAFETY: passed on.
@@ -89,7 +93,11 @@ pub unsafe fn run<S: Simd>(
 /// Puts items in bins, and has groups worked on as soon as they are complete.
 #[inline(always)]
 unsafe fn sort<S: Simd, const FOLD: u8>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, hits: &mut Vec<u32>,
+    t: &Tables,
+    items: Items,
+    wanted: impl Iterator<Item = u32>,
+    buf: &mut Buffers,
+    hits: &mut Vec<u32>,
     long: &mut Vec<u32>,
 ) {
     let size = S::N * S::WAYS;
@@ -140,7 +148,12 @@ unsafe fn sort<S: Simd, const FOLD: u8>(
 /// Appends those that match of up to `S::N * S::WAYS` items of 1 to `MAX_LEN`
 /// bytes. `FOLD` is `t.fold` as a number.
 #[inline(always)]
-unsafe fn group<S: Simd, const FOLD: u8>(t: &Tables, items: Items, ids: &[u32], hits: &mut Vec<u32>) {
+unsafe fn group<S: Simd, const FOLD: u8>(
+    t: &Tables,
+    items: Items,
+    ids: &[u32],
+    hits: &mut Vec<u32>,
+) {
     const { assert!(S::N * S::WAYS <= MOST && MOST / 16 <= 8) };
     let mut from = [0; MOST];
     let mut len = Aligned([0; MOST]);
@@ -186,7 +199,11 @@ unsafe fn group<S: Simd, const FOLD: u8>(t: &Tables, items: Items, ids: &[u32], 
                     };
                     let mut is = S::eq(v, S::nth(&t.need, found[w]));
                     if !inside {
-                        is = S::ge(is, S::load(len.0.as_ptr().add(w * S::N)), S::splat((at + c + 1).min(255) as u8));
+                        is = S::ge(
+                            is,
+                            S::load(len.0.as_ptr().add(w * S::N)),
+                            S::splat((at + c + 1).min(255) as u8),
+                        );
                     }
                     found[w] = S::count(is, found[w]);
                 }

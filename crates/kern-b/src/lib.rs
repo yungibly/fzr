@@ -21,9 +21,9 @@ mod tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+use baseline::Baseline;
 use fzr_core::Chunk;
 use fzr_core::kernel::*;
-use baseline::Baseline;
 use layout::{Items, Layout};
 use plan::Plan;
 use simd::Simd;
@@ -135,7 +135,12 @@ impl Kernel {
 
     /// Fills in `wanted` and returns how many there are.
     #[inline(always)]
-    unsafe fn select<S: Simd>(&self, chunk: &Chunk, candidates: Option<&[u64]>, wanted: &mut Vec<u64>) -> usize {
+    unsafe fn select<S: Simd>(
+        &self,
+        chunk: &Chunk,
+        candidates: Option<&[u64]>,
+        wanted: &mut Vec<u64>,
+    ) -> usize {
         let meta = chunk.meta();
         let some_dead = chunk.dead_count() > 0;
         let mut count = 0;
@@ -168,7 +173,13 @@ impl Kernel {
     /// # Safety
     /// The CPU must support `S`.
     #[inline(always)]
-    unsafe fn run_on<S: Simd>(&self, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
+    unsafe fn run_on<S: Simd>(
+        &self,
+        chunk: &Chunk,
+        candidates: Option<&[u64]>,
+        s: &mut Scratch,
+        out: &mut Vec<Hit>,
+    ) {
         let plan = &self.plan;
         let items = Items { text: chunk.raw(), spans: chunk.items() };
         // SAFETY: the caller promises support for `S`, and a chunk's items are
@@ -202,7 +213,14 @@ impl Kernel {
                 }
                 Engine::Multi(f, tables) => {
                     s.hits.clear();
-                    filter::run::<S>(f, items, each(&s.wanted), &mut s.filter, &mut s.hits, &mut s.long);
+                    filter::run::<S>(
+                        f,
+                        items,
+                        each(&s.wanted),
+                        &mut s.filter,
+                        &mut s.hits,
+                        &mut s.long,
+                    );
                     if let Some(t) = tables {
                         for &i in &s.hits {
                             let span = items.spans.get_unchecked(i as usize);
@@ -233,7 +251,12 @@ impl Kernel {
             let mut n = out.len();
             for w in 0..words {
                 let set = found[w] & s.wanted[w];
-                n += S::emit(w as u32 * 64, set, scores.as_ptr().add(w * 64), out.as_mut_ptr().add(n));
+                n += S::emit(
+                    w as u32 * 64,
+                    set,
+                    scores.as_ptr().add(w * 64),
+                    out.as_mut_ptr().add(n),
+                );
             }
             self.rate.store((n - out.len()) * 256 / items.spans.len(), Relaxed);
             out.set_len(n);
@@ -279,15 +302,29 @@ impl FuzzyKernel for Kernel {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt")]
-fn run_avx512(k: &Kernel, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
+#[target_feature(
+    enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx2,bmi1,bmi2,lzcnt,popcnt"
+)]
+fn run_avx512(
+    k: &Kernel,
+    chunk: &Chunk,
+    candidates: Option<&[u64]>,
+    s: &mut Scratch,
+    out: &mut Vec<Hit>,
+) {
     // SAFETY: the features are those `Avx512` needs.
     unsafe { k.run_on::<x86::Avx512>(chunk, candidates, s, out) }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-fn run_avx2(k: &Kernel, chunk: &Chunk, candidates: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
+fn run_avx2(
+    k: &Kernel,
+    chunk: &Chunk,
+    candidates: Option<&[u64]>,
+    s: &mut Scratch,
+    out: &mut Vec<Hit>,
+) {
     // SAFETY: the features are those `Avx2` needs.
     unsafe { k.run_on::<x86::Avx2>(chunk, candidates, s, out) }
 }

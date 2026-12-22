@@ -304,7 +304,7 @@ static LENGTH_OF: [u8; 16] = {
 };
 
 /// Items on their way to a batch, sorted by width. Those of batch `w` start at
-/// `w * n`, where `n` is the number of lanes.
+/// `w * n`, where `n` is the number of items to do at once.
 struct Batches {
     /// Where the next item of each batch goes.
     next: [u32; WIDTHS.len()],
@@ -338,23 +338,25 @@ impl Batches {
     fn clear(&mut self, n: usize, w: usize) {
         self.next[w] = (w * n) as u32;
     }
-    /// Adds the items of a batch to the next wider one if they fit in, as long
-    /// as they start no later than `last`. Returns whether they did.
-    fn widen(&mut self, n: usize, w: usize, last: usize) -> bool {
-        if w + 1 == WIDTHS.len() {
-            return false;
+    /// Fills up batch `w`, if it has any items, with ones of narrower batches
+    /// that start no later than `last`.
+    fn fill_up(&mut self, n: usize, w: usize, last: usize) {
+        if self.next[w] as usize == w * n {
+            return;
         }
-        let (from, to) = (w * n..self.next[w] as usize, self.next[w + 1] as usize);
-        let fits = from.len() + to <= (w + 2) * n;
-        if !fits || self.starts[from.clone()].iter().any(|&at| at as usize > last) {
-            return false;
+        for from in (0..w).rev() {
+            let (first, end) = (from * n, self.next[from] as usize);
+            self.next[from] = first as u32;
+            for i in first..end {
+                let full = self.next[w] as usize == (w + 1) * n;
+                let to = if full || self.starts[i] as usize > last { from } else { w };
+                let at = self.next[to] as usize;
+                for a in [&mut self.ids, &mut self.shapes, &mut self.starts] {
+                    a[at] = a[i];
+                }
+                self.next[to] += 1;
+            }
         }
-        for a in [&mut self.ids, &mut self.shapes, &mut self.starts] {
-            a.copy_within(from.clone(), to);
-        }
-        self.next[w + 1] += from.len() as u32;
-        self.clear(n, w);
-        true
     }
     /// The items of a batch and their indices in the chunk.
     fn get(&self, n: usize, w: usize) -> (Batch<'_>, &[u32; 64]) {
@@ -367,7 +369,7 @@ impl Batches {
 pub struct Scratch {
     stream: Stream,
     list: List,
-    /// Items that have not been reduced, by `LENGTHS`.
+    /// Items that have not been reduced, by `LENGTHS`, in batches of 64.
     unsifted: Batches,
     batches: Batches,
     /// Items that are known to match.
@@ -509,7 +511,7 @@ pub unsafe fn run<E: Engine>(
     s.stream.len = 0;
     s.list.len = 0;
     for w in 0..WIDTHS.len() {
-        s.unsifted.clear(E::N, w);
+        s.unsifted.clear(64, w);
         s.batches.clear(E::N, w);
         s.matching.clear(E::N, w);
     }
@@ -532,22 +534,18 @@ pub unsafe fn run<E: Engine>(
         if job.ordered {
             e.finish_list(job, s, 0, s.list.len);
         } else {
-            for w in 0..WIDTHS.len() {
+            for w in (0..WIDTHS.len()).rev() {
                 // The items will be read up to the length of the longest.
-                let next = LENGTHS.get(w + 1).unwrap_or(&0);
-                if !s.unsifted.widen(E::N, w, job.text.len().saturating_sub(*next)) {
-                    s.sift(job, w);
-                }
+                s.unsifted.fill_up(64, w, job.text.len().saturating_sub(LENGTHS[w]));
+                s.sift(job, w);
             }
-            for w in 0..WIDTHS.len() {
-                if !s.batches.widen(E::N, w, usize::MAX) {
-                    e.finish(job, s, w);
-                }
+            for w in (0..WIDTHS.len()).rev() {
+                s.batches.fill_up(E::N, w, usize::MAX);
+                e.finish(job, s, w);
             }
-            for w in 0..WIDTHS.len() {
-                if !s.matching.widen(E::N, w, usize::MAX) {
-                    s.finish_matching(job, w);
-                }
+            for w in (0..WIDTHS.len()).rev() {
+                s.matching.fill_up(E::N, w, usize::MAX);
+                s.finish_matching(job, w);
             }
             s.out.emit(e);
         }
@@ -631,7 +629,7 @@ impl Scratch {
                 unsafe {
                     let w = *LENGTH_OF.get_unchecked((len - 1) / 16) as usize;
                     job.e.prefetch(job.text.as_ptr().add(s.off as usize));
-                    if self.unsifted.put(E::N, w, (base + i) as u32, len as u32, s.off) {
+                    if self.unsifted.put(64, w, (base + i) as u32, len as u32, s.off) {
                         self.sift(job, w);
                     }
                 }
@@ -648,7 +646,7 @@ impl Scratch {
     /// The CPU must have what `E` needs.
     #[inline(always)]
     unsafe fn sift<E: Engine>(&mut self, job: &Job<E>, w: usize) {
-        let (b, _) = self.unsifted.get(E::N, w);
+        let (b, _) = self.unsifted.get(64, w);
         if b.fill == 0 {
             return;
         }
@@ -660,11 +658,11 @@ impl Scratch {
         let blocks = LENGTHS[w].div_ceil(64);
         self.stream.reserve(found.count_ones() as usize * blocks);
         for lane in ones(found) {
-            let (_, ids) = self.unsifted.get(E::N, w);
+            let (_, ids) = self.unsifted.get(64, w);
             // SAFETY: the item exists and is no longer than `LENGTHS[w]`.
             unsafe { self.reduce(job, ids[lane] as usize, blocks) };
         }
-        self.unsifted.clear(E::N, w);
+        self.unsifted.clear(64, w);
         // SAFETY: passed on.
         unsafe { self.distribute(job) };
     }
