@@ -256,8 +256,8 @@ impl Input<'_> {
                 S::transpose(self.text.as_ptr(), &moved)
             };
             let mut left = Line([0; 64]);
-            for l in 0..S::LANES {
-                left.0[l] = len[l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
+            for (left, len) in left.0.iter_mut().zip(len) {
+                *left = len.saturating_sub(at as u32).min(BLOCK as u32) as u8;
             }
             let left = S::load(left.0.as_ptr());
             for (c, col) in cols.iter_mut().enumerate() {

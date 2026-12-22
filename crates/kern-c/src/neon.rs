@@ -33,7 +33,10 @@ impl Lanes for L16 {
     #[inline(always)]
     unsafe fn prefetch(p: *const u8) {
         // SAFETY: a prefetch never faults.
-        std::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, readonly))
+        // Miri knows no assembly.
+        if !cfg!(miri) {
+            std::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, readonly))
+        }
     }
     #[inline(always)]
     unsafe fn add(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {

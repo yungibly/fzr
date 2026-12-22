@@ -527,7 +527,7 @@ impl Simd for Avx2 {
                 let place = _mm_add_epi8(place, _mm_set1_epi8(at.wrapping_add(k as u8 * 16) as i8));
                 for (out, v) in [(out.byte, byte), (out.before, before), (out.place, place)] {
                     _mm_storel_epi64(out.add(n).cast(), v);
-                    _mm_storeh_pd(out.add(middle).cast(), _mm_castsi128_pd(v));
+                    out.add(middle).cast::<i64>().write_unaligned(_mm_extract_epi64::<1>(v));
                 }
                 n = middle + PLACES.1[high] as usize;
             }
