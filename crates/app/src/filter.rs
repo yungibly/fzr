@@ -18,11 +18,11 @@ fn input(o: &Options, query: &str, pool: &Arc<Pool>, stdin_is_tty: bool) -> Inpu
                 use std::os::unix::ffi::OsStringExt;
                 Input::Command(crate::source::Job::new(command.into_vec()))
             }
-            None if stdin_is_tty => Input::Walk(walk_options(o)),
+            None if stdin_is_tty => Input::Walk(walk_options(o, false)),
             None => Input::Stdin,
         };
     };
-    let session = GrepSession::new(walk_options(o), pool.clone(), budget());
+    let session = GrepSession::new(walk_options(o, true), pool.clone(), budget());
     Input::Grep(Arc::new(session), query.to_owned(), crate::app::grep_options(o, g))
 }
 
