@@ -369,7 +369,7 @@ impl Table {
 pub(crate) fn line(table: &'static Table, s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
     let code = &table.code;
     let table = table.compiled.get_or_init(|| Compiled::new(code));
-    Lexer { code, table, s, ctx, p, misses: 0, nest: Nest::default() }.run();
+    Lexer { code, table, s, ctx, p, misses: 0, lone: 0, nest: Nest::default() }.run();
 }
 
 struct Lexer<'a, 'p> {
@@ -380,6 +380,8 @@ struct Lexer<'a, 'p> {
     p: &'a mut Paint<'p>,
     /// Slashes on this line that turned out to open no regular expression.
     misses: usize,
+    /// Signs, by their bits, that nothing closes on the rest of this line.
+    lone: u128,
     /// Kept here while `ctx` changes, and put back at the end.
     nest: Nest,
 }
@@ -653,6 +655,24 @@ impl Lexer<'_, '_> {
         self.rule(end, i, usize::MAX, Prev::Open, flags)
     }
 
+    fn closes(&mut self, at: usize, r: &Rule) -> bool {
+        if r.how & ESCAPES != 0 {
+            self.closes_with(at, r.close.as_bytes()[0])
+        } else {
+            memmem::find(&self.s[at..], r.close.as_bytes()).is_some()
+        }
+    }
+
+    /// Whether `close` stands without a backslash at `at` or later. If not,
+    /// that holds for all that opens later, too: the search went over it.
+    fn closes_with(&mut self, at: usize, close: u8) -> bool {
+        let bit = 1 << (close % 128);
+        if self.lone & bit == 0 && !closes_with(&self.s[at..], close) {
+            self.lone |= bit;
+        }
+        self.lone & bit == 0
+    }
+
     /// Tries the rules on the text at `i`, painting from `from`.
     fn rule(&mut self, i: usize, from: usize, first: usize, prev: Prev, flags: u8) -> Option<usize> {
         let s = self.s;
@@ -670,7 +690,7 @@ impl Lexer<'_, '_> {
                     && i > 0
                     && (matches!(prev, Prev::Value | Prev::Dot) && !s[i - 1].is_ascii_whitespace()))
                 || (r.how & CHAR != 0 && !char_literal(rest))
-                || (r.how & CLOSED != 0 && !closes(&s[after..], r))
+                || (r.how & CLOSED != 0 && !self.closes(after, r))
             {
                 continue;
             }
@@ -922,7 +942,7 @@ impl Lexer<'_, '_> {
             _ if open.is_ascii_punctuation() => open,
             _ => return None,
         };
-        if close == open && !closes_with(&self.s[at + 1..], close) {
+        if close == open && !self.closes_with(at + 1, close) {
             return None;
         }
         *self.ctx = Ctx::new(DELIMITED, 0, close as u32);
@@ -949,7 +969,7 @@ impl Lexer<'_, '_> {
                 if self.at(stop) == open {
                     stop = self.delimiter(stop, stop)?;
                 }
-            } else if closes_with(&self.s[stop..], open) {
+            } else if self.closes_with(stop, open) {
                 *self.ctx = Ctx::new(DELIMITED, 0, open as u32);
                 stop = self.delimited(stop, stop);
             }
@@ -1291,14 +1311,6 @@ fn closes_with(s: &[u8], close: u8) -> bool {
         i += 1;
     }
     false
-}
-
-fn closes(s: &[u8], r: &Rule) -> bool {
-    if r.how & ESCAPES != 0 {
-        closes_with(s, r.close.as_bytes()[0])
-    } else {
-        memmem::find(s, r.close.as_bytes()).is_some()
-    }
 }
 
 /// Whether `s`, which starts with `'`, starts with a character literal.

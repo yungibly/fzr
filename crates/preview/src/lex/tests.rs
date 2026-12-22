@@ -219,6 +219,7 @@ fn long_lines_take_no_longer_per_byte() {
         ("Ruby", "", "/["), ("Kotlin", "\"", "$("), ("Swift", "\"", "\\("), ("Python", "f\"", "{a"),
         ("PowerShell", "", "-"), ("Shell", "", "a|"), ("Makefile", "\t", "a|"), ("YAML", "", " - "),
         ("Markdown", "", " **a"), ("Markdown", "", "*"), ("reStructuredText", "", ":"), ("TeX", "", "$"),
+        ("INI", "", "\\\"key\\\":1,"), ("JavaScript", "", "'\\"), ("Perl", "", "y\\("),
     ];
     let theme = Theme::default();
     for (name, start, piece) in cases {

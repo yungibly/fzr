@@ -289,6 +289,7 @@ pub(super) fn ini(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
     if !value && !matches!(s.get(i), Some(b'"' | b'\'' | b'{' | b']' | b'[' | b'0'..=b'9' | b't' | b'f')) {
         return;
     }
+    let mut lone = [false; 2];
     while i < s.len() {
         let b = s[i];
         match b {
@@ -308,8 +309,11 @@ pub(super) fn ini(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
                     i = end;
                     continue;
                 }
-                // An apostrophe in plain text opens nothing.
-                if quoted_end(s, i) == s.len() && (s.last() != Some(&b) || i + 1 == s.len()) {
+                // An apostrophe in plain text opens nothing. Nor do those after
+                // it: the search for its end went over them.
+                let alone = &mut lone[(b == b'"') as usize];
+                *alone = *alone || quoted_end(s, i) == s.len() && (s.last() != Some(&b) || i + 1 == s.len());
+                if *alone {
                     i += 1;
                     continue;
                 }
