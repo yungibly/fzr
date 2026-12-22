@@ -1271,6 +1271,20 @@ impl Options {
         self.popup.as_ref().is_some_and(|p| p.index >= self.height.index)
     }
 
+    /// Whether there is a preview, or an action that could bring one.
+    pub fn may_preview(&self) -> bool {
+        let brings = |k| {
+            matches!(
+                k,
+                Kind::Preview
+                    | Kind::ChangePreview
+                    | Kind::Transform(Target::Actions)
+                    | Kind::BgTransform(Target::Actions)
+            )
+        };
+        self.preview != PreviewCommand::None || self.keymap.0.values().flat_map(|l| l.iter()).any(|a| brings(a.kind))
+    }
+
     pub fn starts_with_command(&self) -> bool {
         self.keymap.get(Trigger::Event(Event::Start)).is_some_and(|actions| {
             let sets_input =

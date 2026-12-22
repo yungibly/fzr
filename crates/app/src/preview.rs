@@ -183,6 +183,8 @@ pub struct Preview {
     pub window: PreviewWindow,
     pub initial: PreviewWindow,
     /// `preview(…)` shows its output even in a hidden window.
+    /// There is a command, or an action that could bring one.
+    pub possible: bool,
     pub forced: bool,
     tabstop: usize,
     unicode: bool,
@@ -217,6 +219,7 @@ impl Preview {
             follow: None,
             cleared: 0,
             scrollable: Cell::new(false),
+            possible: o.may_preview(),
         }
     }
 

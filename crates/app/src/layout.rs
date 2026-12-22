@@ -105,6 +105,8 @@ pub struct Spec<'a> {
     pub preview: &'a PreviewWindow,
     /// There is something to preview with.
     pub preview_active: bool,
+    /// Or an action could bring that.
+    pub previewer: bool,
     /// Show the preview even if it is hidden, for `preview(…)`.
     pub preview_forced: bool,
 }
@@ -193,8 +195,9 @@ impl Spec<'_> {
         }
         let next = |w: &PreviewWindow| w.position == Position::Next;
         let windows = || std::iter::once(self.preview).chain(self.preview.alternative.as_deref());
-        if windows().any(next) && self.preview_active {
-            return windows().all(|w| {
+        if windows().any(next) && self.previewer {
+            // Without a command, `preview(…)` opens the window at any time.
+            return self.preview_active && windows().all(|w| {
                 next(w) && !w.hidden && w.size.value > 0.0 && self.faces_input(w.border(self.layout))
             });
         }
@@ -638,6 +641,7 @@ mod tests {
             scrollbar: true,
             preview: &o.preview_window,
             preview_active: o.preview != PreviewCommand::None,
+            previewer: o.may_preview(),
             preview_forced: false,
         };
         let a = spec.areas();
