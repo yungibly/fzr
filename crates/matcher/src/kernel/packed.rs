@@ -1,11 +1,11 @@
-//! Patterns of up to four characters, on CPUs that can pack bytes.
+//! Patterns of up to eight characters, on CPUs that can pack bytes.
 //!
 //! Most of a text does not occur in such a pattern. All that the recurrence
 //! needs to know about the rest is how much of it lies between the characters
 //! that do. So a chunk's text streams by once, 64 bytes at a time, and leaves
 //! behind only the relevant characters, each with its bonus and position. A
 //! column then holds the n-th of these of 64 items, not their n-th character.
-use super::engine::{Line, Narrow, Rows};
+use super::engine::Line;
 use super::plan::{Fold, Plan};
 use super::simd::*;
 use super::x86::Avx512;
@@ -17,7 +17,7 @@ use std::mem::offset_of;
 use std::ops::Range;
 
 /// Longest pattern handled here.
-pub const MAX_PATTERN: usize = 4;
+pub const MAX_PATTERN: usize = 8;
 /// Most bytes in a chunk handled here, for offsets to fit in 32 bits.
 pub const MAX_TEXT: usize = 1 << 24;
 const LANES: usize = Avx512::LANES;
@@ -70,14 +70,16 @@ impl Recipe {
     }
 }
 
-/// Items to be scored together. There is room for those that one step adds
-/// past the last lane.
+/// Fewer than 64 items, up to 64 more, and what is written behind those.
+const ROOM: usize = 2 * LANES + 16;
+
+/// Items to be scored together, up to 64 at a time.
 #[repr(C, align(64))]
 struct Group {
     /// Where each item's codes start.
-    row: [u32; LANES + 8],
-    count: [u32; LANES + 8],
-    item: [u32; LANES + 8],
+    row: [u32; ROOM],
+    count: [u32; ROOM],
+    item: [u32; ROOM],
     /// The items whose first character is relevant and whose code there was
     /// made for the wrong character before it.
     first: u128,
@@ -85,15 +87,26 @@ struct Group {
 }
 impl Default for Group {
     fn default() -> Self {
-        let zeros = [0; LANES + 8];
+        let zeros = [0; ROOM];
         Group { row: zeros, count: zeros, item: zeros, first: 0, n: 0 }
     }
 }
 
 #[derive(Default)]
 pub struct Buffers {
-    group: Group,
+    groups: Groups,
     stream: Stream,
+    /// Whether most items matched that were looked at in the chunk before. If
+    /// that was for another pattern, it is wrong only once.
+    dense: bool,
+}
+
+#[derive(Default)]
+struct Groups {
+    /// Items as they come.
+    fresh: Group,
+    /// Items known to match, if these are looked for first.
+    matching: Group,
 }
 
 /// The relevant characters of a chunk, back to back.
@@ -109,7 +122,7 @@ struct Stream {
     ranks: [u32; MAX_BLOCKS + 16],
 }
 /// Most text that is reduced as a whole for each item in it.
-const SPARSE: usize = 128;
+const SPARSE: usize = 256;
 /// The blocks that 64 items can be in then, and an empty one.
 const MAX_BLOCKS: usize = SPARSE + 2;
 /// Bytes that a block's codes may be followed by: more is written than kept,
@@ -150,7 +163,11 @@ pub unsafe fn run(s: &Survivors, plan: &Plan, r: &Recipe, b: &mut Buffers, out: 
             1 => run_as::<1>(s, plan, r, b, out),
             2 => run_as::<2>(s, plan, r, b, out),
             3 => run_as::<3>(s, plan, r, b, out),
-            _ => run_as::<4>(s, plan, r, b, out),
+            4 => run_as::<4>(s, plan, r, b, out),
+            5 => run_as::<5>(s, plan, r, b, out),
+            6 => run_as::<6>(s, plan, r, b, out),
+            7 => run_as::<7>(s, plan, r, b, out),
+            _ => run_as::<8>(s, plan, r, b, out),
         }
     }
 }
@@ -167,10 +184,11 @@ unsafe fn run_as<const M: usize>(
 ) {
     let (text, items) = (s.chunk.raw(), s.chunk.items());
     debug_assert!(text.len() <= MAX_TEXT);
-    let Buffers { group: g, stream: b } = b;
+    let Buffers { groups, stream: b, dense } = b;
     out.reserve(items.len() + LANES);
-    g.n = 0;
-    let scorer = Scorer::<M> { plan, letters: &r.letters, first_index: r.first_index };
+    let filter = M > 1 && !*dense;
+    let (mut seen, before) = (0, out.len());
+    let scorer = Scorer::<M> { plan, letters: &r.letters, first_index: r.first_index, filter };
     // Codes so far, and the most that an item can have.
     let (mut end, mut longest) = (0, 256);
     // SAFETY: the CPU has the instructions. Items lie within the text in
@@ -184,6 +202,7 @@ unsafe fn run_as<const M: usize>(
             if bits == 0 {
                 continue;
             }
+            seen += bits.count_ones() as usize;
             let from = items[w * 64 + bits.trailing_zeros() as usize].off as usize;
             let last = items[w * 64 + 63 - bits.leading_zeros() as usize];
             let to = (last.off + last.len) as usize;
@@ -212,9 +231,9 @@ unsafe fn run_as<const M: usize>(
                         let blocks = place(first) / 64..place(last.off + last.len) / 64 + 1;
                         // The offset is the lower half.
                         let spans = _mm512_sub_epi64(spans, _mm512_set1_epi64(from as i64));
-                        locate::<M>(spans, together, at as u32, blocks, b, g);
-                        if g.n >= LANES {
-                            scorer.score(g, b, out);
+                        locate::<M>(spans, together, at as u32, blocks, b, &mut groups.fresh);
+                        if groups.fresh.n >= LANES {
+                            scorer.flush(groups, b, out);
                         }
                     }
                     some &= !together;
@@ -228,7 +247,7 @@ unsafe fn run_as<const M: usize>(
                     if len * M > V2_MAX_CELLS {
                         if let Some(Long::Score(score)) = long_item(s.kernel, plan, s.chunk.text(i))
                         {
-                            scorer.score(g, b, out);
+                            scorer.finish(groups, b, out);
                             out.push(Hit { item: i as u32, score });
                         }
                         continue;
@@ -237,20 +256,22 @@ unsafe fn run_as<const M: usize>(
                     b.reserve(end + len.next_multiple_of(64), longest);
                     let item = text.as_ptr().add(off as usize);
                     let count = tables.pack::<M>(item, len, r.start, b, end);
-                    if count >= M {
-                        (g.row[g.n], g.count[g.n]) = (end as u32, count as u32);
-                        g.item[g.n] = i as u32;
-                        g.n += 1;
-                        if g.n == LANES {
-                            scorer.score(g, b, out);
-                        }
-                    }
+                    let g = &mut groups.fresh;
+                    (g.row[g.n], g.count[g.n]) = (end as u32, count as u32);
+                    g.item[g.n] = i as u32;
+                    g.n += usize::from(count >= M);
                     end += count;
+                    if g.n == LANES {
+                        scorer.flush(groups, b, out);
+                    }
                 }
             }
         }
-        scorer.score(g, b, out);
+        scorer.finish(groups, b, out);
     }
+    // Of ten; longer patterns take longer to score.
+    let most = if M > 4 { 7 } else { 4 };
+    *dense = (out.len() - before) * 10 > seen * most;
 }
 
 /// `0, 1, 2, ...`
@@ -478,31 +499,82 @@ struct Scorer<'a, const M: usize> {
     plan: &'a Plan,
     letters: &'a [u8; MAX_PATTERN],
     first_index: u8,
+    /// Whether to look for matches before scoring them.
+    filter: bool,
 }
 
 impl<const M: usize> Scorer<'_, M> {
+    /// Deals with the first 64 fresh items or fewer.
+    #[inline(always)]
+    unsafe fn flush(&self, g: &mut Groups, s: &Stream, out: &mut Vec<Hit>) {
+        // SAFETY: the caller's promises to `score`.
+        unsafe {
+            if !self.filter {
+                return self.score(&mut g.fresh, s, out);
+            }
+            let found = self.matching(&mut g.fresh, s);
+            g.matching.append(&g.fresh, found);
+            g.fresh.drop_first();
+            if g.matching.n >= LANES {
+                self.score(&mut g.matching, s, out);
+            }
+        }
+    }
+
+    /// Deals with all items.
+    #[inline(always)]
+    unsafe fn finish(&self, g: &mut Groups, s: &Stream, out: &mut Vec<Hit>) {
+        // SAFETY: the caller's promises to `score`.
+        unsafe {
+            if g.fresh.n > 0 {
+                self.flush(g, s, out);
+            }
+            if g.matching.n > 0 {
+                self.score(&mut g.matching, s, out);
+            }
+        }
+    }
+
+    /// Which of the first 64 items or fewer have the pattern's characters in
+    /// order.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+    #[target_feature(enable = "avx512vbmi,avx512vbmi2,avx512vpopcntdq,bmi1,bmi2,lzcnt,popcnt")]
+    unsafe fn matching(&self, g: &mut Group, s: &Stream) -> u64 {
+        g.fill_up();
+        // SAFETY: as in `score`.
+        unsafe {
+            let mut wanted = Line([255; 64]);
+            wanted.0[..M].copy_from_slice(&self.letters[..M]);
+            let wanted = Avx512::load(wanted.0.as_ptr());
+            let one = Avx512::splat(1);
+            let mut state = Avx512::splat(0);
+            let longest = g.longest();
+            for at in (0..longest).step_by(BLOCK) {
+                let (codes, left) = self.columns(g, s, at);
+                for (c, &code) in codes[..BLOCK.min(longest - at)].iter().enumerate() {
+                    let there = Avx512::gt(left, Avx512::splat(c as u8));
+                    let next = _mm512_permutexvar_epi8(state, wanted);
+                    let text = _mm512_maskz_and_epi32(!0, code, Avx512::splat(0xf0));
+                    let eq = _mm512_mask_cmpeq_epi8_mask(there, text, next);
+                    state = _mm512_mask_add_epi8(state, eq, state, one);
+                }
+            }
+            Avx512::eq(state, Avx512::splat(M as u8))
+        }
+    }
+
     /// Scores the group's first 64 items or fewer. The rest move up.
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
     #[target_feature(enable = "avx512vbmi,avx512vbmi2,avx512vpopcntdq,bmi1,bmi2,lzcnt,popcnt")]
     unsafe fn score(&self, g: &mut Group, s: &Stream, out: &mut Vec<Hit>) {
-        let n = g.n.min(LANES);
-        if n == 0 {
-            return;
-        }
-        for l in n..LANES {
-            (g.row[l], g.count[l]) = (g.row[0], 0);
-        }
+        g.fill_up();
         // SAFETY: `run_as` vouches for the CPU, for the group's rows, and that
         // `out` has space for 64 more hits.
         unsafe {
             let best = if M == 1 { self.single(g, s) } else { self.recurrence(g, s) };
-            emit(g, best, n, out);
+            emit(g, best, g.n.min(LANES), out);
         }
-        g.row.copy_within(LANES.., 0);
-        g.count.copy_within(LANES.., 0);
-        g.item.copy_within(LANES.., 0);
-        g.first >>= LANES;
-        g.n -= n;
+        g.drop_first();
     }
 
     /// The codes in the columns from `at`, and how many of these each item
@@ -559,67 +631,74 @@ impl<const M: usize> Scorer<'_, M> {
         }
     }
 
-    /// The recurrence of `engine::small`, with gaps between columns.
+    /// The recurrence. Of each row it keeps the last match that was worth
+    /// taking, as all that comes after it until the next one is a gap.
     #[inline(always)]
     unsafe fn recurrence(&self, g: &Group, s: &Stream) -> __m512i {
         // SAFETY: the caller's promises to `score`.
         unsafe {
             let (zero, one) = (Avx512::splat(0), Avx512::splat(1));
             let (low4, high4) = (Avx512::splat(15), Avx512::splat(0xf0));
-            let bonus = Avx512::table(&self.plan.bonus);
-            let [x, y] = Avx512::run_columns(&self.plan.run);
-            let (x, y) = (Avx512::table(x), Avx512::table(y));
+            let table = |f: fn(u8) -> u8| Avx512::table(&self.plan.bonus.map(f));
+            let own = Avx512::table(&self.plan.bonus);
+            let twice = table(|b| 2 * b - 18);
+            let start = table(|b| b.max(20) + 2);
+            let strong = table(|b| if b >= 24 { b + 2 } else { 0 });
             let mut letters = [zero; M];
             for (v, &l) in letters.iter_mut().zip(self.letters) {
                 *v = Avx512::splat(l);
             }
-            // What the text must equal for a match in each row: nothing it
-            // can, until the row before has one.
+            // The score of each row's match less 2, and less 1 for every
+            // character since.
+            let mut gap = [zero; M];
+            // What the run that ends there gives the next character.
+            let mut run = [zero; M];
+            // Whether it is in the column before.
+            let mut ran = [0; M];
+            // What the text must equal for a match: nothing it can, until the
+            // row before has one.
             let mut wanted = [Avx512::splat(255); M];
             wanted[0] = letters[0];
-            let mut rows = Rows::<Avx512, Narrow, M>::new(Bonus { own: zero, x: zero, y: zero });
             let (mut best, mut last) = (zero, zero);
             let longest = g.longest();
             for at in (0..longest).step_by(BLOCK) {
                 let (codes, left) = self.columns(g, s, at);
                 let positions = Avx512::transpose(s.positions.as_ptr().add(at), &g.row);
                 for c in 0..BLOCK.min(longest - at) {
-                    // The text left out since the column before.
-                    let left_out = Avx512::sub(Avx512::sub(positions[c], last), one);
+                    let distance = Avx512::sub(positions[c], last);
                     last = positions[c];
-                    let adjacent = Avx512::eq(left_out, zero);
-                    let less_one = Avx512::subs(left_out, one);
+                    let left_out = Avx512::sub(distance, one);
+                    let adjacent = Avx512::eq(distance, one);
                     let i = _mm512_and_si512(codes[c], low4);
-                    let b = Bonus {
-                        own: Avx512::lut(bonus, i),
-                        x: Avx512::lut(x, i),
-                        y: Avx512::lut(y, i),
-                    };
+                    let alone = Avx512::lut(own, i);
+                    let in_run = Avx512::add(alone, Avx512::splat(2));
+                    let (start, strong) = (Avx512::lut(start, i), Avx512::lut(strong, i));
                     let there = Avx512::gt(left, Avx512::splat(c as u8));
                     let text = _mm512_maskz_and_epi32(!0, codes[c], high4);
                     let text = Avx512::keep(there, text);
                     for r in (1..M).rev() {
+                        let next = ran[r - 1] & adjacent;
+                        let above = Avx512::subs(gap[r - 1], left_out);
+                        let gain = _mm512_mask_max_epu8(alone, next, in_run, run[r - 1]);
+                        let score = Avx512::add(above, gain);
                         let eq = Avx512::eq(text, wanted[r]);
-                        if r + 1 < M {
-                            wanted[r + 1] = Avx512::select(eq, letters[r + 1], wanted[r + 1]);
+                        if r == M - 1 {
+                            best = _mm512_mask_max_epu8(best, eq, best, score);
+                            continue;
                         }
-                        // The cell before is that of the column before, or
-                        // one that extends its gap.
-                        let score = _mm512_mask_subs_epu8(
-                            rows.score[r - 1],
-                            !adjacent,
-                            rows.gap[r - 1],
-                            less_one,
-                        );
-                        let (run, some) = rows.run[r - 1];
-                        rows.gap[r] = Avx512::subs(rows.gap[r], left_out);
-                        rows.step(r, eq, b, (score, (run, some & adjacent)), None);
+                        let other = Avx512::subs(gap[r], distance);
+                        let won = _mm512_mask_cmpge_epu8_mask(eq, score, other);
+                        gap[r] = _mm512_mask_sub_epi8(other, won, score, Avx512::splat(2));
+                        run[r] = _mm512_mask_max_epu8(start, next, run[r - 1], strong);
+                        ran[r] = won;
+                        wanted[r + 1] = Avx512::select(won, letters[r + 1], wanted[r + 1]);
                     }
-                    let eq = Avx512::eq(text, wanted[0]);
+                    let eq = Avx512::eq(text, letters[0]);
+                    let other = Avx512::subs(gap[0], distance);
+                    gap[0] = Avx512::select(eq, Avx512::lut(twice, i), other);
+                    run[0] = start;
+                    ran[0] = eq;
                     wanted[1] = Avx512::select(eq, letters[1], wanted[1]);
-                    rows.gap[0] = Avx512::subs(rows.gap[0], left_out);
-                    rows.step_first(eq, b);
-                    best = Avx512::max(best, rows.score[M - 1]);
                 }
             }
             best
@@ -628,6 +707,48 @@ impl<const M: usize> Scorer<'_, M> {
 }
 
 impl Group {
+    /// Lanes to spare get no characters.
+    #[inline(always)]
+    fn fill_up(&mut self) {
+        for l in self.n..LANES {
+            (self.row[l], self.count[l]) = (self.row[0], 0);
+        }
+    }
+
+    /// Drops the first 64 items or fewer. The rest move up.
+    #[inline(always)]
+    fn drop_first(&mut self) {
+        self.row.copy_within(LANES.., 0);
+        self.count.copy_within(LANES.., 0);
+        self.item.copy_within(LANES.., 0);
+        self.first >>= LANES;
+        self.n = self.n.saturating_sub(LANES);
+    }
+
+    /// Adds those of the first 64 items of another group that are in `lanes`.
+    #[inline(always)]
+    unsafe fn append(&mut self, from: &Group, lanes: u64) {
+        // SAFETY: only called from functions for AVX-512, with fewer than 64
+        // items in this group.
+        unsafe {
+            let mut n = self.n;
+            for l in (0..LANES).step_by(16) {
+                let some = (lanes >> l) as u16;
+                let pack = |from: &[u32; ROOM], to: &mut [u32; ROOM]| {
+                    let v = _mm512_loadu_si512(from.as_ptr().add(l).cast());
+                    let v = _mm512_maskz_compress_epi32(some, v);
+                    _mm512_storeu_si512(to.as_mut_ptr().add(n).cast(), v);
+                };
+                pack(&from.row, &mut self.row);
+                pack(&from.count, &mut self.count);
+                pack(&from.item, &mut self.item);
+                n += some.count_ones() as usize;
+            }
+            self.first |= u128::from(_pext_u64(from.first as u64, lanes)) << self.n;
+            self.n = n;
+        }
+    }
+
     #[inline(always)]
     unsafe fn longest(&self) -> usize {
         // SAFETY: only called from functions for AVX-512.
