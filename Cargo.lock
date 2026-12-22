@@ -64,27 +64,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fzr-kern-a"
-version = "0.1.0"
-dependencies = [
- "fzr-core",
-]
-
-[[package]]
-name = "fzr-kern-b"
-version = "0.1.0"
-dependencies = [
- "fzr-core",
-]
-
-[[package]]
-name = "fzr-kern-c"
-version = "0.1.0"
-dependencies = [
- "fzr-core",
-]
-
-[[package]]
 name = "fzr-matcher"
 version = "0.1.0"
 dependencies = [

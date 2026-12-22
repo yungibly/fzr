@@ -178,8 +178,6 @@ pub struct AsciiTerm {
     rare: [(usize, Byte); 2],
     /// Characters an item must contain, as in `Meta::sig`.
     sig: u64,
-    /// The needle's first character in all the cases it is searched for.
-    first: [u8; 2],
     starts_blank: bool,
     ends_blank: bool,
 }
@@ -216,16 +214,9 @@ impl AsciiTerm {
             words,
             rare: rare.map(|i| (i, Byte { value: needle[i], set: bit(needle[i]) })),
             sig: needle.iter().fold(0, |s, &b| s | signature_bit(b)),
-            first: [needle[0], if case_sensitive { needle[0] } else { needle[0].to_ascii_uppercase() }],
             starts_blank: is_ascii_space(needle[0]),
             ends_blank: is_ascii_space(needle[needle.len() - 1]),
         }
-    }
-
-    /// The highest bonus the needle's first character can get.
-    pub fn top_bonus(&self, algo: &Algo) -> i16 {
-        let bonus = |b: u8| (0..7).map(move |prev| algo.bonus(prev, algo.tables.class[b as usize]));
-        self.first.into_iter().flat_map(bonus).fold(0, i16::max)
     }
 
     /// Whether the needle is at `p`.
@@ -282,7 +273,6 @@ impl AsciiTerm {
         let enough = match self.kind {
             _ if unscored => i16::MIN,
             _ if algo.forward => BONUS_BOUNDARY,
-            Kind::Fuzzy => self.top_bonus(algo),
             _ => i16::MAX,
         };
         let is_wanted = |i: usize| wanted[i / 64] >> (i % 64) & 1 == 1;
@@ -359,16 +349,12 @@ impl AsciiTerm {
                         }
                         BONUS_BOUNDARY
                     }
-                    Kind::Fuzzy if at == start => algo.bonus(algo.tables.initial, class(at)),
                     _ if at == start => algo.white,
                     _ => algo.bonus(class(at - 1), class(at)),
                 };
                 // Forwards, the first occurrence at a boundary wins, or else the
-                // first of the best. Backwards, the last of the same; but of
-                // single fuzzy characters it is always the best.
-                if algo.forward || self.kind != Kind::Fuzzy {
-                    bonus = bonus.min(BONUS_BOUNDARY);
-                }
+                // first of the best. Backwards, the last of the same.
+                bonus = bonus.min(BONUS_BOUNDARY);
                 if bonus > best || !algo.forward && bonus == best {
                     (best, best_at) = (bonus, at);
                     if bonus >= enough {
@@ -440,7 +426,7 @@ impl AsciiTerm {
         if count == 0 {
             return;
         }
-        if !matches!(self.kind, Kind::Fuzzy | Kind::Exact | Kind::Boundary) {
+        if !matches!(self.kind, Kind::Exact | Kind::Boundary) {
             for_each_bit(candidates, |i| {
                 let text = spans[i].off as usize..(spans[i].off + spans[i].len) as usize;
                 assert!(text.end + PAD <= raw.len());
@@ -466,8 +452,8 @@ impl AsciiTerm {
     }
 
     /// Calls `hit` for each matching candidate, with its score if `scored`.
-    /// Candidates must be ASCII; those that cannot match are removed. A fuzzy
-    /// term must be a single character.
+    /// Candidates must be ASCII; those that cannot match are removed. Not for
+    /// fuzzy terms.
     pub fn scan(
         &self,
         algo: &Algo,
@@ -476,7 +462,7 @@ impl AsciiTerm {
         scored: bool,
         hit: &mut impl FnMut(usize, i64),
     ) {
-        debug_assert!(self.kind != Kind::Fuzzy || self.len == 1);
+        debug_assert!(self.kind != Kind::Fuzzy);
         let scan = Scan { algo, chunk, unscored: !scored };
         #[cfg(target_arch = "x86_64")]
         if arch::has_avx2() {

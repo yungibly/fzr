@@ -13,6 +13,9 @@ mod rank;
 mod results;
 mod searcher;
 #[cfg(test)]
+#[path = "kernel/tests.rs"]
+mod kernel_tests;
+#[cfg(test)]
 mod tests;
 #[rustfmt::skip]
 mod unicode_data;

@@ -1,8 +1,0 @@
-[package]
-name = "fzr-kern-c"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-fzr-core.workspace = true
