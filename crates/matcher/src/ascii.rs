@@ -95,6 +95,37 @@ mod arch {
             mask
         }
     }
+
+    /// The features of `Avx512` and of the functions that use it.
+    pub fn has_avx512() -> bool {
+        has_avx2() && is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw")
+    }
+
+    pub struct Avx512;
+    impl Simd for Avx512 {
+        type Pair = [__m512i; 4];
+        #[inline(always)]
+        unsafe fn pair(a: Byte, b: Byte) -> [__m512i; 4] {
+            // SAFETY: the caller has made sure that there is AVX-512.
+            unsafe {
+                [
+                    _mm512_set1_epi8(a.value as i8),
+                    _mm512_set1_epi8(a.set as i8),
+                    _mm512_set1_epi8(b.value as i8),
+                    _mm512_set1_epi8(b.set as i8),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn find(p: [__m512i; 4], a: *const u8, b: *const u8) -> u64 {
+            // SAFETY: reads 64 bytes at `a` and `b`, as the caller allows.
+            unsafe {
+                let a = _mm512_or_si512(_mm512_loadu_si512(a.cast()), p[1]);
+                let b = _mm512_or_si512(_mm512_loadu_si512(b.cast()), p[3]);
+                _mm512_mask_cmpeq_epi8_mask(_mm512_cmpeq_epi8_mask(a, p[0]), b, p[2])
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -178,6 +209,8 @@ pub struct AsciiTerm {
     rare: [(usize, Byte); 2],
     /// Characters an item must contain, as in `Meta::sig`.
     sig: u64,
+    /// The needle's first character in all the cases it is searched for.
+    first: [u8; 2],
     starts_blank: bool,
     ends_blank: bool,
 }
@@ -214,9 +247,16 @@ impl AsciiTerm {
             words,
             rare: rare.map(|i| (i, Byte { value: needle[i], set: bit(needle[i]) })),
             sig: needle.iter().fold(0, |s, &b| s | signature_bit(b)),
+            first: [needle[0], if case_sensitive { needle[0] } else { needle[0].to_ascii_uppercase() }],
             starts_blank: is_ascii_space(needle[0]),
             ends_blank: is_ascii_space(needle[needle.len() - 1]),
         }
+    }
+
+    /// The highest bonus the needle's first character can get.
+    pub fn top_bonus(&self, algo: &Algo) -> i16 {
+        let bonus = |b: u8| (0..7).map(move |prev| algo.bonus(prev, algo.tables.class[b as usize]));
+        self.first.into_iter().flat_map(bonus).fold(0, i16::max)
     }
 
     /// Whether the needle is at `p`.
@@ -269,6 +309,13 @@ impl AsciiTerm {
         let Scan { algo, chunk, unscored } = scan;
         let (raw, spans, m) = (chunk.raw(), &chunk.items()[..items.end], self.len);
         let class = |at: usize| algo.tables.class[raw[at] as usize];
+        // Nothing after an occurrence with this bonus can change the score.
+        let enough = match self.kind {
+            _ if unscored => i16::MIN,
+            _ if algo.forward => BONUS_BOUNDARY,
+            Kind::Fuzzy => self.top_bonus(algo),
+            _ => i16::MAX,
+        };
         let is_wanted = |i: usize| wanted[i / 64] >> (i % 64) & 1 == 1;
         let end_of = |i: usize| (spans[i].off + spans[i].len) as usize;
         let text_end = end_of(items.end - 1);
@@ -355,7 +402,7 @@ impl AsciiTerm {
                 }
                 if bonus > best || !algo.forward && bonus == best {
                     (best, best_at) = (bonus, at);
-                    if unscored || algo.forward && bonus >= BONUS_BOUNDARY {
+                    if bonus >= enough {
                         skip = end;
                     }
                 }
@@ -462,6 +509,21 @@ impl AsciiTerm {
     ) {
         debug_assert!(self.kind != Kind::Fuzzy || self.len == 1);
         let scan = Scan { algo, chunk, unscored: !scored };
+        #[cfg(target_arch = "x86_64")]
+        if arch::has_avx512() {
+            #[target_feature(enable = "avx512f,avx512bw,avx2,bmi1,bmi2,lzcnt,popcnt")]
+            fn avx512(
+                term: &AsciiTerm,
+                scan: Scan,
+                candidates: &mut [u64],
+                hit: &mut impl FnMut(usize, i64),
+            ) {
+                // SAFETY: this function has the features of `Avx512`.
+                unsafe { term.scan_with::<arch::Avx512>(scan, candidates, hit) }
+            }
+            // SAFETY: the features have been detected.
+            return unsafe { avx512(self, scan, candidates, hit) };
+        }
         #[cfg(target_arch = "x86_64")]
         if arch::has_avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]

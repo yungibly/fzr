@@ -365,7 +365,7 @@ impl Table {
 pub(crate) fn line(table: &'static Table, s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
     let code = &table.code;
     let table = table.compiled.get_or_init(|| Compiled::new(code));
-    Lexer { code, table, s, ctx, p }.run();
+    Lexer { code, table, s, ctx, p, misses: 0 }.run();
 }
 
 struct Lexer<'a, 'p> {
@@ -374,7 +374,13 @@ struct Lexer<'a, 'p> {
     s: &'a [u8],
     ctx: &'a mut Ctx,
     p: &'a mut Paint<'p>,
+    /// Slashes on this line that turned out to open no regular expression.
+    misses: usize,
 }
+
+/// Regular expressions can be long, so each search for the end of one goes to
+/// the end of the line. After this many in vain, slashes are just slashes.
+const MISSES: usize = 32;
 
 impl Lexer<'_, '_> {
     fn has(&self, flag: u32) -> bool {
@@ -559,6 +565,12 @@ impl Lexer<'_, '_> {
         end
     }
 
+    /// Whether what stands at `from..to` after a value reads as an argument
+    /// and not as an operator: there is a blank before it but none after.
+    fn argument(&self, from: usize, to: usize) -> bool {
+        from > 0 && self.s[from - 1] == b' ' && !matches!(self.at(to), 0 | b' ')
+    }
+
     /// Whether an argument list follows a name that ends at `end`.
     fn calls(&self, end: usize) -> bool {
         match self.at(end) {
@@ -658,7 +670,10 @@ impl Lexer<'_, '_> {
                     DELIMITED => self.delimited(0, 0),
                     _ => self.long(0, 0),
                 };
-                (self.ctx.kind == 0).then_some(end)
+                if self.ctx.kind != 0 {
+                    return None;
+                }
+                Some(if ctx.kind == DELIMITED { self.flags(end) } else { end })
             }
             HERE => {
                 let from = run(self.s, |b| b.is_ascii_whitespace());
@@ -835,6 +850,13 @@ impl Lexer<'_, '_> {
         s.len()
     }
 
+    /// Paints the letters that follow a regular expression: `/../ix`.
+    fn flags(&mut self, at: usize) -> usize {
+        let end = at + run(&self.s[at..], |b| b.is_ascii_lowercase());
+        self.p.put(at, end, Class::String);
+        end
+    }
+
     /// Starts `delimited` at the opening delimiter `s[at]`. Brackets may
     /// close on a later line; other delimiters must close on this one.
     fn delimiter(&mut self, from: usize, at: usize) -> Option<usize> {
@@ -879,12 +901,7 @@ impl Lexer<'_, '_> {
                 stop = self.delimited(stop, stop);
             }
         }
-        if self.ctx.kind == 0 {
-            let flags = stop + run(&self.s[stop..], |b| b.is_ascii_lowercase());
-            self.p.put(stop, flags, Class::String);
-            stop = flags;
-        }
-        Some(stop)
+        Some(if self.ctx.kind == 0 { self.flags(stop) } else { stop })
     }
 
     /// Handles a byte that means something only in some languages. None
@@ -1024,23 +1041,29 @@ impl Lexer<'_, '_> {
                 Some(end)
             }
             b'%' if self.has(PERCENT) => {
-                if *prev == Prev::Value && !(i > 0 && s[i - 1] == b' ' && next != b' ') {
+                if matches!(prev, Prev::Dot | Prev::Function) || (*prev == Prev::Value && !self.argument(i, i + 1)) {
                     return None;
                 }
-                let open = i + 1 + matches!(next, b'w' | b'W' | b'i' | b'I' | b'q' | b'Q' | b'r') as usize;
-                if !matches!(self.at(open), b'(' | b'[' | b'{' | b'<' | b'|' | b'!' | b'/') {
+                let open = i + 1 + matches!(next, b'w' | b'W' | b'i' | b'I' | b'q' | b'Q' | b'r' | b'x' | b's') as usize;
+                let mark = self.at(open);
+                let named = open > i + 1 && mark.is_ascii_punctuation() && !b"=.,;)]}_".contains(&mark);
+                if !named && !matches!(mark, b'(' | b'[' | b'{' | b'<' | b'|' | b'!' | b'/') {
                     return None;
                 }
                 let end = self.delimiter(i, open)?;
                 *prev = Prev::Value;
-                Some(end)
+                Some(if next == b'r' && self.ctx.kind == 0 { self.flags(end) } else { end })
             }
             b'?' => {
-                // A character in Ruby: `?a`, but not `x ? a : b`.
-                if *prev != Prev::Open || matches!(next, 0 | b' ') || is_word(self.at(i + 2)) {
+                // A character in Ruby: `?a` or `?\n`, but not `x ? a : b`.
+                if *prev != Prev::Open || matches!(next, 0 | b' ') {
                     return None;
                 }
-                let end = i + 1 + char_len(&s[i + 1..]);
+                let escaped = next == b'\\';
+                let end = i + 1 + if escaped { escape_len(&s[i + 1..]) } else { char_len(&s[i + 1..]) };
+                if is_word(self.at(end)) {
+                    return None;
+                }
                 self.p.put(i, end, Class::String);
                 *prev = Prev::Value;
                 Some(end)
@@ -1055,9 +1078,7 @@ impl Lexer<'_, '_> {
                     return self.rule(open, i, usize::MAX, Prev::Open, next.is_ascii_uppercase() as u8 * RAW);
                 }
                 let end = self.delimiter(i, open)?;
-                let flags = end + run(&s[end..], |b| b.is_ascii_lowercase());
-                self.p.put(end, flags, Class::String);
-                Some(flags)
+                Some(if self.ctx.kind == 0 { self.flags(end) } else { end })
             }
             b':' => {
                 let before = if i == 0 { 0 } else { s[i - 1] };
@@ -1084,15 +1105,22 @@ impl Lexer<'_, '_> {
                 // Where here-documents exist, `//` starts no comment and
                 // expressions may run over several lines.
                 let bold = self.has(HEREDOC);
+                // Division may open a line but not follow an operator.
+                let divides = i == first && matches!(next, b'=' | b' ');
                 let closing_tag = i > 0 && s[i - 1] == b'<';
-                if matches!(prev, Prev::Value | Prev::Dot)
+                // Ruby calls methods without parentheses: `s.match /../`.
+                let argument =
+                    self.has(PERCENT) && *prev == Prev::Value && self.argument(i, i + 1) && next != b'=';
+                if (matches!(prev, Prev::Value | Prev::Dot | Prev::Function) && !argument)
                     || closing_tag
-                    || (!bold && matches!(next, b'/' | b'*' | b' '))
+                    || (!bold && (divides || matches!(next, b'/' | b'*')))
+                    || self.misses > MISSES
                 {
                     return None;
                 }
-                let Some(end) = regex_len(ahead(&s[i..])).map(|n| i + n) else {
-                    if !bold || matches!(next, b'=' | b' ') {
+                let Some(end) = regex_len(&s[i..]).map(|n| i + n) else {
+                    self.misses += 1;
+                    if !bold || argument || divides {
                         return None;
                     }
                     *self.ctx = Ctx { kind: DELIMITED, n: 0, tag: b'/' as u32 };
@@ -1117,7 +1145,7 @@ impl Lexer<'_, '_> {
                 let end = at + run(&s[at..], word);
                 let name = &s[at..end];
                 let plain = name.first().is_some_and(|b| b.is_ascii_uppercase() || *b == b'_')
-                    && *prev != Prev::Value;
+                    && (*prev != Prev::Value || self.argument(i, at));
                 if name.is_empty() || name[0].is_ascii_digit() || !(marked || quote || plain || arrows == 3) {
                     return Some(i + arrows);
                 }
@@ -1308,6 +1336,8 @@ fn regex_len(s: &[u8]) -> Option<usize> {
             b'\\' => i += 1,
             b'[' => class = true,
             b']' => class = false,
+            // Interpolated code may hold slashes of its own.
+            b'#' if s.get(i + 1) == Some(&b'{') => i += balanced(ahead(&s[i + 1..]), b'{', b'}').unwrap_or(0),
             b'/' if !class => return Some(i + 1 + run(&s[i + 1..], |b| b.is_ascii_lowercase())),
             _ => {}
         }

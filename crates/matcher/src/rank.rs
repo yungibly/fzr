@@ -33,6 +33,27 @@ impl Query {
         self.config.opts.tiebreak.iter().copied().filter(|&c| c != Criterion::Index)
     }
 
+    /// What the length of an item alone says about its [`tiebreak`].
+    ///
+    /// [`tiebreak`]: Self::tiebreak
+    fn least(&self) -> Least {
+        // A match cannot start before the slash unless it can start with it.
+        let slash = |n: &Required| matches!(n.text[0], b'/' | b'\\');
+        let mut least = Least { ascii: 0, len: 0 };
+        for criterion in self.criteria() {
+            let value = match criterion {
+                Criterion::Pathname => (self.all_required && !self.required.iter().any(slash)) as u64,
+                Criterion::Chunk if self.all_required => {
+                    self.required.iter().map(|n| n.text.len()).max().unwrap_or(0).min(u16::MAX as usize) as u64
+                }
+                _ => 0,
+            };
+            least.ascii = least.ascii << 16 | value;
+            least.len = least.len << 16 | (criterion == Criterion::Length) as u64;
+        }
+        least
+    }
+
     /// The values of all criteria after the score, 16 bits each, most
     /// significant first. Lower is better.
     fn tiebreak(&self, chunk: &Chunk, i: usize, s: &mut ItemScratch) -> u64 {
@@ -46,7 +67,7 @@ impl Query {
                 // Settles the matter for most items.
                 Criterion::Pathname if ascii && self.floor(criterion, text, 0) == u16::MAX => u16::MAX,
                 _ => {
-                    let spans = spans.get_or_insert_with(|| self.spans(text, s));
+                    let spans = spans.get_or_insert_with(|| self.extent(text, s));
                     if ascii {
                         value(criterion, text, trim_len, spans)
                     } else {
@@ -62,7 +83,8 @@ impl Query {
     /// A lower bound for what [`tiebreak`](Self::tiebreak) returns, found
     /// without aligning the terms.
     fn tiebreak_floor(&self, chunk: &Chunk, i: usize) -> u64 {
-        let ascii = is_ascii(chunk, i);
+        // fzf counts columns differently in longer items, see `extent`.
+        let ascii = is_ascii(chunk, i) && chunk.text(i).len() <= u16::MAX as usize;
         let trim_len = chunk.meta().trim_len[i];
         self.criteria().fold(0, |key, criterion| {
             let value = match criterion {
@@ -109,13 +131,12 @@ impl Query {
     }
 
     /// First beginning, first end and last end of the terms' matches.
-    fn spans(&self, text: &[u8], s: &mut ItemScratch) -> Option<Spans> {
-        let mut spans = Vec::with_capacity(self.sets.len());
-        self.find(text, &mut spans, None, s);
-        let valid = || spans.iter().filter(|(begin, end)| begin < end);
+    fn extent(&self, text: &[u8], s: &mut ItemScratch) -> Option<Extent> {
+        self.find(text, None, s);
+        let valid = || s.spans.iter().filter(|(begin, end)| begin < end);
         // fzf loses track beyond this column, except for the simplest queries.
         let limit = if self.is_direct() { usize::MAX } else { u16::MAX as usize };
-        Some(Spans {
+        Some(Extent {
             begin: valid().map(|s| s.0).min()?.min(limit),
             first_end: valid().map(|s| s.1).min()?.min(limit),
             end: valid().map(|s| s.1).max()?,
@@ -163,9 +184,9 @@ fn end_value(end: usize, trim_len: u16) -> u16 {
     (most - most * end as i64 / (trim_len as i64 + 1)).clamp(0, most) as u16
 }
 
-fn value<T: Text>(criterion: Criterion, text: T, trim_len: u16, spans: &Option<Spans>) -> u16 {
+fn value<T: Text>(criterion: Criterion, text: T, trim_len: u16, extent: &Option<Extent>) -> u16 {
     let saturate = |v: usize| v.min(u16::MAX as usize) as u16;
-    let Some(Spans { begin, first_end, end }) = *spans else { return u16::MAX };
+    let Some(Extent { begin, first_end, end }) = *extent else { return u16::MAX };
     let n = text.len();
     let space = |i: &usize| chars::is_space(text.at(*i));
     let indent = || (0..n).find(|&i| i == begin || !space(&i)).unwrap_or(n.max(1) - 1);
@@ -189,10 +210,27 @@ fn value<T: Text>(criterion: Criterion, text: T, trim_len: u16, spans: &Option<S
     }
 }
 
-struct Spans {
+struct Extent {
     begin: usize,
     first_end: usize,
     end: usize,
+}
+
+/// Lower bounds for the criteria of any item: those of ASCII items, plus the
+/// item's length wherever `len` has a one.
+struct Least {
+    ascii: u64,
+    len: u64,
+}
+
+impl Least {
+    fn of(&self, chunk: &Chunk, i: usize) -> u64 {
+        // As in `tiebreak_floor`. Saturated lengths are those of longer items.
+        let trim_len = chunk.meta().trim_len[i];
+        let known =
+            self.ascii != 0 && is_ascii(chunk, i) && chunk.items()[i].len <= u16::MAX as u32;
+        self.len * trim_len as u64 + if known { self.ascii } else { 0 }
+    }
 }
 
 /// Keeps the `limit` lowest keys it is given.
@@ -234,7 +272,21 @@ impl Histogram {
         if part.count > 0 && self.0.len() <= part.best as usize {
             self.0.resize(part.best as usize + 1, 0);
         }
-        part.scores.iter().for_each(|&s| self.0[s as usize] += 1);
+        // Most scores are the same few. Counting them in turns avoids that each
+        // count has to wait for the one before it.
+        let (fours, rest) = part.scores.as_chunks::<4>();
+        if part.best < 256 && fours.len() > 256 {
+            let mut turns = [[0u32; 256]; 4];
+            for four in fours {
+                turns.iter_mut().zip(four).for_each(|(t, &s)| t[(s & 0xFF) as usize] += 1);
+            }
+            for t in &turns {
+                self.0.iter_mut().zip(t).for_each(|(a, b)| *a += b);
+            }
+        } else {
+            fours.iter().flatten().for_each(|&s| self.0[s as usize] += 1);
+        }
+        rest.iter().for_each(|&s| self.0[s as usize] += 1);
     }
     /// Undoes `add`.
     pub fn remove(&mut self, part: &Part) {
@@ -280,6 +332,7 @@ pub fn best(
     let tac = m.query.config.opts.tac;
     // Whether it takes more than a look at the item to rank it.
     let aligns = m.query.criteria().any(|c| c != Criterion::Length);
+    let least = m.query.least();
     const GROUP: usize = 4;
     pool.run(todo.len().div_ceil(GROUP), |w, g| {
         let (best, scratch) = &mut *workers[w].lock().unwrap();
@@ -293,15 +346,16 @@ pub fn best(
                 }
                 let index = chunk.base() + item as u32;
                 let tie = if tac { !index } else { index } as Key;
-                if aligns {
-                    let floor = m.query.tiebreak_floor(chunk, item) as Key;
-                    if score_key(score) | floor << 32 | tie >= best.bound {
-                        return;
-                    }
-                    stopped = cancel.is_cancelled();
+                let key = |criteria: u64| score_key(score) | (criteria as Key) << 32 | tie;
+                let floor = key(least.of(chunk, item));
+                if !aligns {
+                    return best.push(floor);
                 }
-                let criteria = m.query.tiebreak(chunk, item, scratch) as Key;
-                best.push(score_key(score) | criteria << 32 | tie);
+                if floor >= best.bound || key(m.query.tiebreak_floor(chunk, item)) >= best.bound {
+                    return;
+                }
+                best.push(key(m.query.tiebreak(chunk, item, scratch)));
+                stopped = cancel.is_cancelled();
             });
             if cancel.is_cancelled() {
                 return;

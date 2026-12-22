@@ -179,7 +179,7 @@ fn rules_above(dir: &Path, repos: &Repos) -> Rules {
 }
 
 fn rule_file(path: &Path, base: usize, repo: Option<&Repo>) -> Option<Arc<RuleSet>> {
-    let (text, _) = sys::read_file(CWD, path, repo.is_none(), git::MAX_RULES)?;
+    let text = sys::read_file(CWD, path, repo.is_none(), git::MAX_RULES)?;
     let set = RuleSet::parse(&text, base, repo.is_some_and(|r| r.fold));
     (!set.is_empty()).then(|| Arc::new(set))
 }
@@ -208,7 +208,7 @@ impl Root {
         if repo.index_stamp.size < min_bytes.max(1) {
             return None;
         }
-        let seed = Seed::from_index(repo.index()?, &self.real[repo.top..], &self.print, filter, publish);
+        let seed = Seed::from_index(repo.index(publish.pool)?, &self.real[repo.top..], &self.print, filter, publish);
         (!seed.dirs.is_empty()).then_some(seed)
     }
 }

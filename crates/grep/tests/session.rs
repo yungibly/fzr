@@ -37,11 +37,14 @@ impl Tree {
         self.dir.join(name).to_str().unwrap().into()
     }
     fn session(&self, budget: usize) -> GrepSession {
-        let paths: Vec<String> = self.files.keys().map(|n| self.path(n)).collect();
+        let dir = self.dir.clone();
         let list = move |store: &Store, _: &Cancel, progress: &(dyn Fn() + Sync)| {
+            let mut paths: Vec<PathBuf> =
+                std::fs::read_dir(&dir)?.map(|e| e.unwrap().path()).collect();
+            paths.sort_unstable();
             for some in paths.chunks(7) {
                 let mut b = ChunkBuilder::new();
-                some.iter().for_each(|p| b.push(p.as_bytes()));
+                some.iter().for_each(|p| b.push(p.to_str().unwrap().as_bytes()));
                 store.push(b);
                 progress();
             }
@@ -164,11 +167,13 @@ fn long_lines_show_the_match() {
     }
 }
 
+/// A UTF-16 file; `unit` is `u16::to_be_bytes` or its counterpart.
+fn utf16(s: &str, unit: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    std::iter::once(0xfeff).chain(s.encode_utf16()).flat_map(unit).collect()
+}
+
 #[test]
 fn encodings_and_binary_files() {
-    let utf16 = |s: &str, unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
-        std::iter::once(0xfeff).chain(s.encode_utf16()).flat_map(unit).collect()
-    };
     let late_nul =
         [b"needle early\n".to_vec(), vec![b'x'; 70 << 10], b"\nneedle\0\nneedle\n".to_vec()]
             .concat();
@@ -200,6 +205,32 @@ fn encodings_and_binary_files() {
     }
 }
 
+/// Text that has to be decoded is no exception to the budget, and comes out
+/// the same when it is read again piece by piece.
+#[test]
+fn utf16_files_keep_to_the_budget() {
+    // Characters of one to four bytes, and enough for several pieces.
+    let line = |i: usize| format!("{i} ä 日本 😀 {}", if i % 997 == 7 { "needle" } else { "-" });
+    let big: String = (1..80_000).map(|i| line(i) + "\n").collect();
+    let t = Tree::with(&[
+        ("big", &utf16(&big, u16::to_le_bytes)),
+        ("small", &utf16(&line(7), u16::to_be_bytes)),
+    ]);
+    let hits = (1..80_000).filter(|i| i % 997 == 7).map(|i| ("big", i, i));
+    let want: Vec<String> = hits
+        .chain([("small", 1, 7)])
+        .map(|(name, at, i)| format!("{name}:{at}:{}:{}", line(i).find('n').unwrap() + 1, line(i)))
+        .collect();
+    for budget in [PLENTY, 1 << 20, 0] {
+        let s = t.session(budget);
+        for q in ["needle", "needl", "needle"] {
+            let (store, _) = run(&s, q, &GrepOptions::default());
+            assert!(t.found(&store) == want, "{q} with budget {budget}");
+        }
+        assert!(s.memory() <= budget, "{} bytes with budget {budget}", s.memory());
+    }
+}
+
 /// Types, deletes and changes files at random; every result must be what
 /// reading the files gives.
 #[test]
@@ -226,7 +257,8 @@ fn typing_while_files_change() {
                 _ => query.push(['a', 'b', 'A', ' '][rng.below(4)]),
             }
             if rng.below(4) == 0 {
-                let name = format!("f{:03}", rng.below(150));
+                // The last few are new to the session.
+                let name = format!("f{:03}", rng.below(155));
                 match rng.below(6) {
                     0 => {
                         let _ = std::fs::remove_file(t.dir.join(&name));
@@ -262,6 +294,7 @@ fn typing_while_files_change() {
                 assert!(start.elapsed() < Duration::from_secs(12), "{round} {step} {query:?}");
                 std::thread::sleep(Duration::from_millis(50));
             }
+            assert!(s.memory() <= budget);
         }
     }
 }
@@ -472,6 +505,36 @@ fn files_come_from_the_walker() {
     found.sort_unstable();
     assert_eq!(found, ["sub/needle:2:1:needle", "yes:1:3:a needle"]);
     assert_eq!(stats.files, 3);
+}
+
+#[test]
+fn new_and_newly_ignored_files_are_noticed() {
+    let mut t = Tree::with(&[(".ignore", b"no*\n"), ("b", b"needle\n"), ("no", b"needle\n")]);
+    let walk = fzr_walk::WalkOptions {
+        roots: vec![t.dir.clone()],
+        ignore_files: true,
+        ..Default::default()
+    };
+    let s = GrepSession::new(walk, Pool::new(2), PLENTY);
+    let expect = |t: &Tree, want: &[&str]| {
+        let start = Instant::now();
+        loop {
+            let (store, stats) = run(&s, "needle", &GrepOptions::default());
+            let found = t.found(&store);
+            if found == want {
+                return assert_eq!(stats.matches, want.len());
+            }
+            assert!(start.elapsed() < Duration::from_secs(12), "{found:?}, not {want:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    expect(&t, &["b:1:1:needle"]);
+    t.write("a", b"\na needle\n");
+    t.write("nothing", b"needle\n");
+    expect(&t, &["b:1:1:needle", "a:2:3:a needle"]);
+    t.write(".ignore", b"b\n");
+    std::fs::remove_file(t.path("no")).unwrap();
+    expect(&t, &["a:2:3:a needle", "nothing:1:1:needle"]);
 }
 
 #[test]

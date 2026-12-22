@@ -49,6 +49,9 @@ pub enum Fast {
     Never,
     Kernel(Kernel),
     Scan(AsciiTerm),
+    /// With the kernel, then once more where it may have stopped too early.
+    /// For a single character searched for backwards.
+    Twice(Kernel, AsciiTerm),
     /// One by one.
     Single,
 }
@@ -201,17 +204,13 @@ impl Query {
         self.config.opts.sort && self.pattern.is_sortable()
     }
 
-    /// Matches a single item. Appends the extent of each set's match to
-    /// `spans`, and the matched characters to `pos`, all counted in characters.
-    pub fn find(
-        &self,
-        text: &[u8],
-        spans: &mut Vec<(usize, usize)>,
-        pos: Option<&mut Vec<u32>>,
-        s: &mut ItemScratch,
-    ) -> Option<i64> {
+    /// Matches a single item. Leaves the extent of each set's match in
+    /// `s.spans` and appends the matched characters to `pos`, all counted in
+    /// characters.
+    pub fn find(&self, text: &[u8], pos: Option<&mut Vec<u32>>, s: &mut ItemScratch) -> Option<i64> {
         let Config { opts, algo, exact_start } = &*self.config;
-        let ItemScratch { runes, fields, algo: scratch } = s;
+        let ItemScratch { runes, fields, spans, algo: scratch } = s;
+        spans.clear();
         if opts.nth.is_empty() {
             return if text.is_ascii() {
                 self.pattern.find(algo, &[(text, 0)], *exact_start, spans, pos, scratch)
@@ -244,7 +243,7 @@ impl Query {
     /// a query that is a single exact string.
     pub fn positions(&self, text: &[u8]) -> Vec<(u32, u32)> {
         let mut pos = Vec::new();
-        self.find(text, &mut Vec::new(), Some(&mut pos), &mut ItemScratch::default());
+        self.find(text, Some(&mut pos), &mut ItemScratch::default());
         pos.sort_unstable();
         let mut out: Vec<(u32, u32)> = Vec::new();
         let mut push = |from: usize, to: usize| match out.last_mut() {
@@ -297,6 +296,7 @@ pub fn select<'a>(
 pub struct ItemScratch {
     pub runes: Vec<u32>,
     fields: Vec<std::ops::Range<usize>>,
+    pub spans: Vec<(usize, usize)>,
     pub algo: Scratch,
 }
 
@@ -308,21 +308,32 @@ impl Fast {
         let bytes: Vec<u8> = term.text.iter().map(|&c| c as u8).collect();
         let scan = AsciiTerm::new(term.kind, &bytes, term.case_sensitive);
         let kernel = |bytes| {
-            Fast::Kernel(Kernel::new(&FuzzyPattern {
+            Kernel::new(&FuzzyPattern {
                 bytes,
                 case_sensitive: term.case_sensitive,
                 tables: algo.tables.clone(),
-            }))
+            })
         };
         match term.kind {
             Kind::Fuzzy if algo.v1 => Fast::Single,
             // Searching backwards, a later occurrence can win over one that is
-            // good enough to stop at when searching forwards.
-            Kind::Fuzzy if !algo.forward && bytes.len() == 1 => Fast::Scan(scan),
-            Kind::Fuzzy => kernel(bytes),
+            // good enough to stop at when searching forwards. That is rare for
+            // letters and digits in paths if none are better than those that
+            // follow a delimiter.
+            Kind::Fuzzy if !algo.forward && bytes.len() == 1 => {
+                let class = algo.tables.class[bytes[0] as usize];
+                if class > DELIMITER && scan.top_bonus(algo) == algo.bonus(DELIMITER, class) {
+                    Fast::Twice(kernel(bytes), scan)
+                } else {
+                    Fast::Scan(scan)
+                }
+            }
+            Kind::Fuzzy => Fast::Kernel(kernel(bytes)),
             // Forwards, the same rules decide which occurrence of a single
             // character counts, and what it scores.
-            Kind::Exact if algo.forward && bytes.len() == 1 && !term.inverse => kernel(bytes),
+            Kind::Exact if algo.forward && bytes.len() == 1 && !term.inverse => {
+                Fast::Kernel(kernel(bytes))
+            }
             _ => Fast::Scan(scan),
         }
     }

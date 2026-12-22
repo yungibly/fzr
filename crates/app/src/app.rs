@@ -18,6 +18,7 @@ use crate::state::{Jump, PATIENCE, State, Track};
 use crate::theme::Theme;
 use fzr_core::Pool;
 use fzr_grep::{GrepOptions, GrepSession};
+use fzr_matcher::fields::{Delimiter, Template};
 use fzr_tui::{self as tui, Key, MouseKind, Terminal, Waker};
 use std::collections::VecDeque;
 use std::io;
@@ -243,17 +244,28 @@ pub fn view_of(o: &Options) -> Option<Arc<View>> {
     Some(Arc::new(View { template: Some(template.clone()), delimiter: o.delimiter.clone(), ansi: o.ansi }))
 }
 
-/// The text to print for an item.
-pub fn accepted(o: &Options, text: &[u8], index: u32, out: &mut Vec<u8>) {
-    match &o.accept_nth {
-        Some(template) => template.accept(text, Some(index), &o.delimiter, out),
-        None => out.extend_from_slice(text),
-    }
-    end_line(o, out);
+/// How accepted items and other lines are printed.
+pub struct Printer<'a> {
+    accept_nth: Option<&'a Template>,
+    delimiter: &'a Delimiter,
+    end: u8,
 }
 
-pub fn end_line(o: &Options, out: &mut Vec<u8>) {
-    out.push(if o.print0 { 0 } else { b'\n' });
+impl Printer<'_> {
+    pub fn new(o: &Options) -> Printer<'_> {
+        Printer { accept_nth: o.accept_nth.as_ref(), delimiter: &o.delimiter, end: if o.print0 { 0 } else { b'\n' } }
+    }
+    pub fn item(&self, text: &[u8], index: u32, out: &mut Vec<u8>) {
+        match self.accept_nth {
+            Some(template) => template.accept(text, Some(index), self.delimiter, out),
+            None => out.extend_from_slice(text),
+        }
+        out.push(self.end);
+    }
+    pub fn line(&self, text: &str, out: &mut Vec<u8>) {
+        out.extend_from_slice(text.as_bytes());
+        out.push(self.end);
+    }
 }
 
 /// Takes the last `reload` out of the actions for `start`: its command then
@@ -913,31 +925,26 @@ impl App {
     /// Ends the session with the selected items or the current one.
     pub fn accept(&mut self) {
         let (s, o) = (&self.s, &self.s.o);
-        let mut out = Vec::new();
+        let (print, mut out) = (Printer::new(o), Vec::new());
         if o.print_query {
-            out.extend_from_slice(s.line.as_str().as_bytes());
-            end_line(o, &mut out);
+            print.line(s.line.as_str(), &mut out);
         }
         if !o.expect.is_empty() {
-            out.extend_from_slice(s.pressed.as_bytes());
-            end_line(o, &mut out);
+            print.line(&s.pressed, &mut out);
         }
-        for line in &s.printed {
-            out.extend_from_slice(line.as_bytes());
-            end_line(o, &mut out);
-        }
+        s.printed.iter().for_each(|line| print.line(line, &mut out));
         let mut found = false;
         let current = s.current().filter(|_| s.selected.is_empty());
         for i in s.selected.iter().chain(current) {
-            accepted(o, &s.output(i), i, &mut out);
+            print.item(&s.output(i), i, &mut out);
             found = true;
         }
         self.exit = Some(Exit { output: out, ..Exit::with(if found { OK } else { NO_MATCH }) });
     }
 
     pub fn print_query(&mut self) {
-        let mut output = self.s.line.as_str().as_bytes().to_vec();
-        end_line(&self.s.o, &mut output);
+        let mut output = Vec::new();
+        Printer::new(&self.s.o).line(self.s.line.as_str(), &mut output);
         self.exit = Some(Exit { output, ..Exit::with(OK) });
     }
 
@@ -971,16 +978,15 @@ impl App {
             let (count, complete) = (found.matches.len(), found.complete);
             if hidden && complete && (zero && count == 0 || one && count == 1) {
                 let o = &self.s.o;
-                let mut out = Vec::new();
+                let (print, mut out) = (Printer::new(o), Vec::new());
                 if o.print_query {
-                    out.extend_from_slice(o.query.as_bytes());
-                    end_line(o, &mut out);
+                    print.line(&o.query, &mut out);
                 }
                 if !o.expect.is_empty() {
-                    end_line(o, &mut out);
+                    print.line("", &mut out);
                 }
                 if let Some(i) = found.matches.get(0) {
-                    accepted(o, &found.items.output(i), i, &mut out);
+                    print.item(&found.items.output(i), i, &mut out);
                 }
                 return Some(Exit { output: out, ..Exit::with(if count == 0 { NO_MATCH } else { OK }) });
             }

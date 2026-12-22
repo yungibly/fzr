@@ -1,13 +1,14 @@
 //! `--filter`: prints what matches, without any interface.
-use crate::app::{Exit, NO_MATCH, OK, accepted, end_line, matcher_options, view_of};
+use crate::app::{Exit, NO_MATCH, OK, Printer, matcher_options, view_of};
 use crate::exec::Shell;
 use crate::items::{Derived, Items};
 use crate::options::Options;
 use crate::source::{Input, Load, Reading, default_command, grep_budget, walk_options};
 use fzr_core::{Cancel, Pool};
 use fzr_grep::GrepSession;
-use fzr_matcher::Searcher;
-use std::sync::Arc;
+use fzr_matcher::{Results, Searcher};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 /// Where `--filter` reads from.
 fn input(o: &Options, query: &str, pool: &Arc<Pool>, stdin_is_tty: bool) -> Input {
@@ -53,35 +54,60 @@ pub fn run(o: &Options, query: &str, stdin_is_tty: bool, write: &mut dyn FnMut(&
         let (chunk, n) = items.shown.locate(i);
         chunk.kill(n);
     }
-    let mut searcher = Searcher::new(matcher_options(o), pool);
+    let mut searcher = Searcher::new(matcher_options(o), pool.clone());
     // The query has already been used to search contents.
     let query_left = if contents { "" } else { query };
     let found = searcher.search(&items.shown, query_left, &Cancel::new()).expect("nobody cancels it");
 
+    let t0 = std::time::Instant::now(); found.sorted(); eprintln!("sorted {:?}", t0.elapsed());
     let mut exit = Exit::with(if found.is_empty() { NO_MATCH } else { OK });
     if let Some(e) = load.error().filter(|_| total == 0) {
         exit.message = Some(e.to_owned());
     }
-    // Bytes to collect before writing. Large enough that the number of system
-    // calls does not matter, small enough to stay in the cache.
-    const PIECE: usize = 1 << 20;
-    let mut out = Vec::with_capacity(PIECE + (64 << 10));
+    let (print, mut start) = (Printer::new(o), Vec::new());
     if o.print_query {
-        out.extend_from_slice(query.as_bytes());
-        end_line(o, &mut out);
+        print.line(query, &mut start);
     }
-    let mut open = true;
-    found.write_sorted(&mut |i| {
-        if open {
-            accepted(o, &items.output(i), i, &mut out);
-            if out.len() >= PIECE {
-                open = write(&out);
-                out.clear();
-            }
-        }
-    });
-    if open && !out.is_empty() {
-        write(&out);
+    if start.is_empty() || write(&start) {
+        write_items(&print, &items, &found, &pool, write);
     }
+    eprintln!("written {:?}", t0.elapsed());
     exit
+}
+
+/// Items per piece of output. Their text amounts to about a megabyte: large
+/// enough that the number of system calls does not matter.
+const PIECE: usize = 1 << 14;
+
+/// Collects the output for all matches on all threads and writes it in order,
+/// until `write` fails.
+fn write_items(print: &Printer, items: &Items, found: &Results, pool: &Pool, write: &mut dyn FnMut(&[u8]) -> bool) {
+    let unsorted: Vec<u32>;
+    let order = match found.sorted() {
+        Some(order) => order,
+        None => {
+            let mut all = Vec::with_capacity(found.len());
+            found.write_sorted(&mut |i| all.push(i));
+            unsorted = all;
+            &unsorted
+        }
+    };
+    let pieces: Vec<&[u32]> = order.chunks(PIECE).collect();
+    let buffers: Vec<Mutex<Vec<u8>>> = (0..2 * pool.threads()).map(|_| Mutex::default()).collect();
+    for round in pieces.chunks(buffers.len()) {
+        pool.run(round.len(), |_, p| {
+            let mut out = buffers[p].lock().unwrap();
+            out.clear();
+            // Sorted items are all over memory. Finding a few before copying
+            // any lets the processor wait for several at once.
+            for some in round[p].chunks(32) {
+                let texts: [Cow<[u8]>; 32] = std::array::from_fn(|k| some.get(k).map_or(Cow::default(), |&i| items.output(i)));
+                std::hint::black_box(texts.iter().fold(0, |n, t| n ^ t.first().copied().unwrap_or(0)));
+                some.iter().zip(&texts).for_each(|(&i, text)| print.item(text, i, &mut out));
+            }
+        });
+        if !buffers[..round.len()].iter().all(|b| write(&b.lock().unwrap())) {
+            return;
+        }
+    }
 }

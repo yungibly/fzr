@@ -429,7 +429,7 @@ impl<'a> Worker<'a> {
         if self.walk.index_is_unchanged(repo) {
             return true;
         }
-        let Some(index) = repo.index() else { return false };
+        let Some(index) = repo.index(self.walk.input.publish.pool) else { return false };
         self.abs.clear();
         self.abs.extend_from_slice(&root.real);
         self.abs.extend_from_slice(rel);
@@ -463,7 +463,7 @@ impl<'a> Worker<'a> {
         let read = |name: &str, fold: Option<bool>| {
             let path = [prefix, name.as_bytes()].concat();
             let path = Path::new(OsStr::from_bytes(&path));
-            let (text, _) = sys::read_file(base, path, fold.is_none(), git::MAX_RULES)?;
+            let text = sys::read_file(base, path, fold.is_none(), git::MAX_RULES)?;
             let set = RuleSet::parse(&text, len, fold.unwrap_or(false));
             (!set.is_empty()).then(|| Arc::new(set))
         };
@@ -647,7 +647,7 @@ impl<'a> Worker<'a> {
     fn ask_git(&mut self, here: &mut Here, len: usize) -> Tracked {
         here.asked_git = true;
         let Some(repo) = &here.scope.rules.repo else { return Tracked::No };
-        let Some(index) = repo.index() else { return Tracked::No };
+        let Some(index) = repo.index(self.walk.input.publish.pool) else { return Tracked::No };
         let range = here.tracked.get_or_insert_with(|| index.under(&self.abs[repo.top..len]));
         index.find(range.clone(), &self.abs[repo.top..])
     }
@@ -655,7 +655,7 @@ impl<'a> Worker<'a> {
     /// The index, the directory's path in it, and its entries there.
     fn tracked_here<'h>(&'h self, here: &'h mut Here) -> Option<(&'h crate::index::Index, &'h [u8], Range<usize>)> {
         let repo = here.scope.rules.repo.as_ref()?;
-        let index = repo.index()?;
+        let index = repo.index(self.walk.input.publish.pool)?;
         let below = &self.abs[repo.top..];
         let range = here.tracked.get_or_insert_with(|| index.under(below));
         Some((index, below, range.clone()))

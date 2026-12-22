@@ -461,6 +461,21 @@ fn dot_ignore_files() {
     assert_eq!(list("d"), [".ignore", "a.o", "b.o"]);
 }
 
+/// Nobody ever writes to these FIFOs, so opening one would block.
+#[test]
+fn ignore_files_that_are_not_files() {
+    let t = tree("odd-files");
+    t.git("", &["init", "-q"]);
+    t.dir.file("t/a/b.o", "");
+    t.dir.dir("t/a/.gitignore");
+    for f in [".gitignore", ".ignore", ".git/index", ".git/info/exclude"] {
+        let _ = std::fs::remove_file(t.root.join(f));
+        assert!(Command::new("mkfifo").arg(t.root.join(f)).status().unwrap().success());
+    }
+    t.dir.file("home/.config/git/ignore", "a\n");
+    assert_eq!(listed(&t.git_options(""), &t.setup), [".gitignore", ".ignore"]);
+}
+
 #[test]
 fn configuration_files() {
     let t = tree("config");

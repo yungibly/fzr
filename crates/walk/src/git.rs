@@ -5,6 +5,7 @@ use crate::hash::{hash, mix};
 use crate::ignore::RuleSet;
 use crate::index::Index;
 use crate::sys::{self, Stamp};
+use fzr_core::Pool;
 use rustix::fs::CWD;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -54,7 +55,7 @@ impl Env {
         if let Some(c) = files.get(path) {
             return c.clone();
         }
-        let c = sys::read_file(CWD, path, true, MAX_RULES).map(|(v, _)| Arc::new(v));
+        let c = sys::read_file(CWD, path, true, MAX_RULES).map(Arc::new);
         files.insert(path.to_path_buf(), c.clone());
         c
     }
@@ -88,7 +89,7 @@ impl Repo {
     pub fn open(dir: &Path, env: &Env) -> Option<Repo> {
         let dot_git = dir.join(".git");
         let git_dir = match sys::read_file(CWD, &dot_git, true, 1 << 20) {
-            Some((text, _)) => {
+            Some(text) => {
                 let path = text.strip_prefix(b"gitdir:")?.trim_ascii();
                 dir.join(OsStr::from_bytes(path))
             }
@@ -96,7 +97,7 @@ impl Repo {
         };
         // Linked work trees share all but a few files with the main one.
         let common = match sys::read_file(CWD, &git_dir.join("commondir"), true, 1 << 20) {
-            Some((text, _)) => git_dir.join(OsStr::from_bytes(text.trim_ascii_end())),
+            Some(text) => git_dir.join(OsStr::from_bytes(text.trim_ascii_end())),
             None => git_dir.clone(),
         };
         let exists = |p: PathBuf| p.symlink_metadata().is_ok();
@@ -112,7 +113,7 @@ impl Repo {
             None => env.config_home.as_ref().map(|c| c.join("git/ignore")),
         };
         let private = sys::read_file(CWD, &common.join("info/exclude"), true, MAX_RULES);
-        let texts = [private.map(|(v, _)| Arc::new(v)), excludes_file.and_then(|p| env.shared(&p))];
+        let texts = [private.map(Arc::new), excludes_file.and_then(|p| env.shared(&p))];
         let rules = |t: Arc<Vec<u8>>| Arc::new(RuleSet::parse(&t, top, config.fold));
         Some(Repo {
             top,
@@ -127,8 +128,8 @@ impl Repo {
 
     /// The paths git tracks, read when first asked for. None if the index
     /// cannot be read.
-    pub fn index(&self) -> Option<&Index> {
-        self.index.get_or_init(|| Index::load(&self.git_dir, self.sha256)).as_ref()
+    pub fn index(&self, pool: &Pool) -> Option<&Index> {
+        self.index.get_or_init(|| Index::load(&self.git_dir, self.sha256, pool)).as_ref()
     }
 
     /// Tells repositories apart.
@@ -175,7 +176,7 @@ impl<'a> Config<'a> {
         }
         // Not shared: every repository has its own.
         let own = |c: &mut Self, p: PathBuf| {
-            if let Some((text, _)) = sys::read_file(CWD, &p, true, MAX_CONFIG) {
+            if let Some(text) = sys::read_file(CWD, &p, true, MAX_CONFIG) {
                 c.apply(&text, &p, 0);
             }
         };
@@ -243,7 +244,7 @@ impl<'a> Config<'a> {
             }
             b"onbranch" => {
                 let head = sys::read_file(CWD, &self.git_dir.join("HEAD"), true, 1 << 16);
-                let Some((head, _)) = head else { return false };
+                let Some(head) = head else { return false };
                 let branch = head.trim_ascii_end().strip_prefix(b"ref: refs/heads/");
                 branch.is_some_and(|b| Glob::new(&pattern, false).is_some_and(|g| g.matches(b)))
             }

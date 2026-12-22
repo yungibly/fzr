@@ -1,5 +1,6 @@
 //! The session: background loading, and the course of a search.
-use fzr_core::{Cancel, Pool, Store};
+use fzr_core::{Cancel, Chunk, ChunkBuilder, Pool, Store};
+use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -37,6 +38,11 @@ const QUICK_CHECK: Duration = Duration::from_millis(2);
 const CHECK_INTERVAL: u32 = 10;
 const MAX_CHECK_AGE: Duration = Duration::from_secs(10);
 
+/// Files are listed again, to find new ones, once the last list is this old
+/// and this many times older than it took to make.
+const MIN_LIST_AGE: Duration = Duration::from_secs(1);
+const LIST_INTERVAL: u32 = 20;
+
 /// Lines between two looks at the cancel flag.
 const CANCEL_STRIDE: usize = 512;
 
@@ -67,13 +73,17 @@ struct Files {
     chunks: usize,
     listed: bool,
     error: Option<String>,
+    /// Whether a new list is wanted or being made, and when it may be.
+    relist: bool,
+    relist_from: Option<Instant>,
     /// Next slot for the background threads, which rest during searches.
     next: usize,
     searches: usize,
 }
 
-/// Appends paths to the store and calls the function after each append.
-pub type Lister = Box<dyn FnOnce(&Store, &Cancel, &(dyn Fn() + Sync)) -> io::Result<()> + Send>;
+/// Appends paths to the store and calls the function after each append. It is
+/// used again, with an empty store, to find out about new files.
+pub type Lister = Box<dyn FnMut(&Store, &Cancel, &(dyn Fn() + Sync)) -> io::Result<()> + Send>;
 
 impl GrepSession {
     /// Starts listing and reading files. Contents beyond `memory_budget` bytes
@@ -142,8 +152,9 @@ impl GrepSession {
     ///
     /// Results come from memory first. Before returning, the call looks for
     /// files that have changed on disk; it kills their items and appends new
-    /// ones at the end. If that check is slow because of the number of files,
-    /// it is left out when the last one is recent.
+    /// ones at the end. Files that have been created come last. If there are
+    /// so many files that looking takes long, it is left out when somebody
+    /// looked a moment ago.
     ///
     /// After `cancel` the call returns within a few milliseconds. Do not
     /// reuse `store` before it has.
@@ -161,7 +172,7 @@ impl GrepSession {
         let bases = inner.memo.lock().unwrap().bases(&plan);
         let max_per_file = opts.max_per_file.unwrap_or(usize::MAX);
         let max_items = inner.max_items.load(Ordering::Relaxed);
-        let mut search = Search {
+        let search = Search {
             inner,
             plan: Arc::new(plan),
             bases,
@@ -172,8 +183,13 @@ impl GrepSession {
             found: Mutex::default(),
         };
         let start = inner.ctx.now();
-        let mut seen = search.contents();
-        if !cancel.is_cancelled() {
+        let mut seen = Vec::new();
+        search.contents(&mut seen);
+        // Asked for only now, so that it does not slow down the results.
+        let listing = inner.want_list(cancel);
+        search.correct(&mut seen, start);
+        if listing && inner.wait_for_list(cancel) {
+            search.contents(&mut seen);
             search.correct(&mut seen, start);
         }
         let (matches, limited) = search.out.outcome();
@@ -206,17 +222,37 @@ impl Drop for GrepSession {
 }
 
 impl Inner {
-    fn list(&self, list: Lister) {
+    /// Background thread: makes the list, and new ones when wanted.
+    fn list(&self, mut list: Lister) {
         let store = Store::new();
-        let result = list(&store, &self.stop, &|| self.take_names(&store));
-        self.take_names(&store);
-        let mut f = self.files.lock().unwrap();
-        if let Some(names) = f.rest.take() {
-            f.slots.push(Slot::new(names));
+        let mut begin = Instant::now();
+        let mut result = list(&store, &self.stop, &|| self.take_names(&store));
+        loop {
+            self.take_names(&store);
+            let mut f = self.files.lock().unwrap();
+            if let Some(names) = f.rest.take() {
+                f.slots.push(Slot::new(names));
+            }
+            f.listed = true;
+            f.error = result.err().map(|e| e.to_string());
+            f.relist = false;
+            f.relist_from =
+                Some(Instant::now() + (begin.elapsed() * LIST_INTERVAL).max(MIN_LIST_AGE));
+            self.changed.notify_all();
+            while !f.relist && !self.stop.is_cancelled() {
+                f = self.changed.wait(f).unwrap();
+            }
+            drop(f);
+            if self.stop.is_cancelled() {
+                return;
+            }
+            begin = Instant::now();
+            let fresh = Store::new();
+            result = list(&fresh, &self.stop, &|| ());
+            if result.is_ok() && !self.stop.is_cancelled() {
+                update_list(&store, &fresh);
+            }
         }
-        f.listed = true;
-        f.error = result.err().map(|e| e.to_string());
-        self.changed.notify_all();
     }
 
     /// Divides new files of the list into slots.
@@ -264,6 +300,26 @@ impl Inner {
         }
     }
 
+    /// Asks for a new list if it is time for one. True if one is being made.
+    fn want_list(&self, cancel: &Cancel) -> bool {
+        let mut f = self.files.lock().unwrap();
+        let due = f.relist_from.is_some_and(|t| Instant::now() >= t);
+        if due && !f.relist && !cancel.is_cancelled() {
+            f.relist = true;
+            self.changed.notify_all();
+        }
+        f.relist
+    }
+
+    /// Waits until the new list is there. False after a cancel.
+    fn wait_for_list(&self, cancel: &Cancel) -> bool {
+        let mut f = self.files.lock().unwrap();
+        while f.relist && !cancel.is_cancelled() {
+            f = self.changed.wait_timeout(f, Duration::from_millis(1)).unwrap().0;
+        }
+        !cancel.is_cancelled()
+    }
+
     /// The slots from `next` on, waiting until there is one. Empty at the end
     /// of the list and after a cancel.
     fn wait_for_slots(&self, next: usize, cancel: &Cancel) -> Vec<Arc<Slot>> {
@@ -291,6 +347,23 @@ impl Files {
     }
 }
 
+/// Appends to `store` what only `fresh` has, and kills what only `store` has.
+fn update_list(store: &Store, fresh: &Store) {
+    let (old, new) = (store.snapshot().chunks, fresh.snapshot().chunks);
+    fn live(chunks: &[Arc<Chunk>]) -> impl Iterator<Item = (&Chunk, usize)> {
+        let all = chunks.iter().flat_map(|c| (0..c.len()).map(move |i| (&**c, i)));
+        all.filter(|(c, i)| !c.is_dead(*i))
+    }
+    let names = |chunks| live(chunks).map(|(c, i)| c.text(i)).collect::<HashSet<_>>();
+    let (known, current) = (names(&old), names(&new));
+    live(&old).filter(|(c, i)| !current.contains(c.text(*i))).for_each(|(c, i)| c.kill(i));
+    let mut added = ChunkBuilder::new();
+    live(&new)
+        .filter(|(c, i)| !known.contains(c.text(*i)))
+        .for_each(|(c, i)| added.push(c.text(i)));
+    store.push(added);
+}
+
 type Contents = (Arc<Slot>, Arc<Loaded>);
 
 struct Search<'a> {
@@ -315,10 +388,10 @@ struct Worker {
 }
 
 impl Search<'_> {
-    /// Searches the contents as they were last read, or reads them.
-    fn contents(&mut self) -> Vec<Contents> {
+    /// Searches what `seen` does not have yet, as it was last read, or reads
+    /// it.
+    fn contents(&self, seen: &mut Vec<Contents>) {
         let (ctx, pool) = (&self.inner.ctx, &self.inner.pool);
-        let mut seen: Vec<Contents> = Vec::new();
         let mut at_once = pool.threads();
         while !self.out.full.load(Ordering::Relaxed) {
             let slots = self.inner.wait_for_slots(seen.len(), self.cancel);
@@ -343,12 +416,11 @@ impl Search<'_> {
             self.units(units.collect());
             seen.extend(group);
         }
-        seen
     }
 
     /// Finds files that have changed since they were read, unless that was
     /// checked recently before `start`, and corrects the results.
-    fn correct(&mut self, seen: &mut [Contents], start: u64) {
+    fn correct(&self, seen: &mut [Contents], start: u64) {
         let (ctx, pool) = (&self.inner.ctx, &self.inner.pool);
         // Never 0, which is how slots say that they must be checked.
         let since = start.saturating_sub(self.inner.check_age.load(Ordering::Relaxed)).max(1);

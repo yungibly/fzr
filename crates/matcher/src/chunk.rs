@@ -396,7 +396,22 @@ fn search_term(
             kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
             w.hits.iter().for_each(|h| hit(h.item as usize, h.score as i64, left));
         }
-        Fast::Scan(scan) => {
+        Fast::Twice(kernel, scan) if scored && fits_v2(view.longest, 1) => {
+            w.hits.clear();
+            kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
+            mask.fill(0);
+            let score = |bonus: i16| (SCORE_MATCH + bonus * FIRST_CHAR_MULTIPLIER) as u16;
+            let unsure = score(BONUS_BOUNDARY)..score(scan.top_bonus(algo));
+            for h in &w.hits {
+                if unsure.contains(&h.score) {
+                    mask[h.item as usize / 64] |= 1 << (h.item % 64);
+                } else {
+                    hit(h.item as usize, h.score as i64, left);
+                }
+            }
+            scan.scan(algo, text, mask, scored, &mut |i, score| hit(i, score, left));
+        }
+        Fast::Scan(scan) | Fast::Twice(_, scan) => {
             scan.scan(algo, text, mask, scored, &mut |i, score| hit(i, score, left));
         }
         Fast::Single => ascii_left = true,
@@ -432,7 +447,7 @@ pub fn cost(kind: Kind, fast: &Fast) -> f32 {
     match (kind, fast) {
         (Kind::Prefix | Kind::Suffix | Kind::Equal, _) => 1.0,
         (_, Fast::Scan(_)) => 2.0,
-        (_, Fast::Kernel(_)) => 6.0,
+        (_, Fast::Kernel(_) | Fast::Twice(..)) => 6.0,
         (_, Fast::Never) => 1.0,
         (_, Fast::Single) => 40.0,
     }

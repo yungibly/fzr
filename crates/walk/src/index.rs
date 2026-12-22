@@ -3,6 +3,7 @@
 //! `Documentation/gitformat-index.txt`.
 use crate::hash::{hash, mix};
 use crate::sys;
+use fzr_core::Pool;
 use rustix::fs::CWD;
 use std::ops::Range;
 use std::path::Path;
@@ -13,6 +14,8 @@ pub struct Index {
     data: Vec<u8>,
     /// Sorted by name, without duplicates.
     entries: Vec<Entry>,
+    /// A file with merge conflicts has several entries.
+    has_stages: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -87,12 +90,12 @@ const MAX_NAME: usize = 1 << 20;
 
 impl Index {
     /// None if the index cannot be understood. A missing index is empty.
-    pub fn load(git_dir: &Path, sha256: bool) -> Option<Index> {
+    pub fn load(git_dir: &Path, sha256: bool, pool: &Pool) -> Option<Index> {
         let path = git_dir.join("index");
         if sys::stat_path(&path).is_err() {
             return Some(Index::default());
         }
-        let (data, _) = sys::read_file(CWD, &path, true, u32::MAX as u64 / 2)?;
+        let data = read(&path, pool)?;
         let hash_len = if sha256 { 32 } else { 20 };
         let (mut index, link) = Index::parse(data, hash_len)?;
         if let Some(link) = link {
@@ -101,8 +104,7 @@ impl Index {
             if base.iter().any(|&b| b != 0) {
                 let name: String = base.iter().map(|b| format!("{b:02x}")).collect();
                 let base = git_dir.join(format!("sharedindex.{name}"));
-                let (data, _) = sys::read_file(CWD, &base, true, u32::MAX as u64 / 2)?;
-                let (base, _) = Index::parse(data, hash_len)?;
+                let (base, _) = Index::parse(read(&base, pool)?, hash_len)?;
                 let (deleted, replaced) = if link.at < link.b.len() {
                     (bitmap(&mut link)?, bitmap(&mut link)?)
                 } else {
@@ -111,10 +113,12 @@ impl Index {
                 index = index.merge(&base, &deleted, &replaced)?;
             }
         }
-        index.entries.dedup_by(|b, a| {
-            let name = |e: &Entry| &index.data[e.off as usize..][..e.len()];
-            name(a) == name(b)
-        });
+        if index.has_stages {
+            index.entries.dedup_by(|b, a| {
+                let name = |e: &Entry| &index.data[e.off as usize..][..e.len()];
+                name(a) == name(b)
+            });
+        }
         Some(index)
     }
 
@@ -134,11 +138,13 @@ impl Index {
         let mut entries = Vec::with_capacity(count.min(data.len() / 62));
         let mut names = Vec::new();
         let mut last = 0..0;
+        let mut has_stages = false;
         for _ in 0..count {
             let start = f.at;
             let head = f.take(40 + hash_len + 2)?;
             let mode = u32::from_be_bytes(head[24..28].try_into().unwrap());
             let flags = u16::from_be_bytes(head[40 + hash_len..].try_into().unwrap());
+            has_stages |= flags & 0x3000 != 0;
             let mut absent = false;
             if version > 2 && flags & 0x4000 != 0 {
                 absent = f.take(2)?[0] & 0x40 != 0;
@@ -196,7 +202,7 @@ impl Index {
         if u32::try_from(data.len()).is_err() {
             return None;
         }
-        Some((Index { data, entries }, link))
+        Some((Index { data, entries, has_stages }, link))
     }
 
     /// Applies the changes in `self`, a split index, to its shared base.
@@ -207,7 +213,7 @@ impl Index {
         let unnamed = self.entries.iter().take_while(|e| e.len() == 0).count();
         let (changed, added) = self.entries.split_at(unnamed);
         let mut changed = changed.iter();
-        let mut out = Index::default();
+        let mut out = Index { has_stages: self.has_stages || base.has_stages, ..Index::default() };
         let mut push = |from: &Index, e: Entry, kind| {
             let off = out.data.len();
             out.data.extend_from_slice(from.name_of(e));
@@ -287,6 +293,13 @@ impl Index {
         }
         h
     }
+}
+
+fn read(path: &Path, pool: &Pool) -> Option<Vec<u8>> {
+    let (file, stamp) = sys::open_file(CWD, path, true, u32::MAX as u64 / 2)?;
+    let mut data = vec![0; stamp.size as usize];
+    sys::read_pieces(&file, 0, &mut data, pool, |_| ())?;
+    Some(data)
 }
 
 /// Decodes an EWAH-compressed bitmap.

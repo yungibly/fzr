@@ -106,9 +106,16 @@ pub struct Part {
     pub len: u32,
     /// Number of the first line; above 1 in later pieces of a large file.
     pub first_line: u32,
-    /// Where the part's text is in the file. It may lack the last newline.
+    raw: Raw,
+}
+
+/// The bytes of a file that a part was made from. They may lack the part's
+/// last newline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Raw {
     offset: u64,
-    raw_len: u32,
+    len: u32,
+    encoding: Encoding,
 }
 
 impl Part {
@@ -166,7 +173,17 @@ impl Unit {
             let mut read = || -> io::Result<bool> {
                 let file = source.open(p.file)?;
                 let same = stamps[p.file as usize].same_file(&Stamp::from_meta(&file.metadata()?));
-                file.read_exact_at(&mut text[..p.raw_len as usize], p.offset)?;
+                let Raw { offset, len, encoding } = p.raw;
+                if encoding == Encoding::Utf8 {
+                    file.read_exact_at(&mut text[..len as usize], offset)?;
+                } else {
+                    let mut raw = vec![0; len as usize];
+                    file.read_exact_at(&mut raw, offset)?;
+                    // What follows a NUL character is not in the part.
+                    let decoded = encoding.decode(&raw);
+                    let n = decoded.len().min(text.len());
+                    text[..n].copy_from_slice(&decoded[..n]);
+                }
                 *text.last_mut().unwrap() = b'\n';
                 Ok(same)
             };
@@ -215,8 +232,6 @@ pub struct Loader<'a> {
     cancel: &'a Cancel,
     text: Vec<u8>,
     parts: Vec<Part>,
-    /// Whether the text can be read from the files again byte for byte.
-    raw: bool,
     units: Vec<Arc<Unit>>,
 }
 
@@ -234,7 +249,6 @@ impl<'a> Loader<'a> {
             cancel,
             text: Vec::new(),
             parts: Vec::new(),
-            raw: true,
             units: Vec::new(),
         }
     }
@@ -259,7 +273,7 @@ impl<'a> Loader<'a> {
     fn read(&mut self, file: u32, size: usize) -> io::Result<()> {
         let mut f = self.source.open(file)?;
         if size >= BIG {
-            return self.read_big(file, &mut f, true);
+            return self.read_big(file, &mut f);
         }
         let start = self.text.len();
         self.text.reserve(if start == 0 { UNIT + PAD } else { size + PAD + 1 });
@@ -269,17 +283,10 @@ impl<'a> Loader<'a> {
             self.text.truncate(start);
             return Err(e);
         }
-        let mut offset = 0;
-        if let Some(text) = decode_utf16(&self.text[start..]) {
-            self.text.truncate(start);
-            self.text.extend_from_slice(&text);
-            self.raw = false;
-        } else if self.text[start..].starts_with(UTF8_BOM) {
-            self.text.drain(start..start + UTF8_BOM.len());
-            offset = UTF8_BOM.len() as u64;
-        }
-        cut_at_nul(&mut self.text, start, true);
-        self.push(file, start, 1, offset);
+        let (encoding, bom) = Encoding::detect(&self.text[start..]);
+        self.text.drain(start..start + bom);
+        let (len, _) = self.decode(start, encoding, true);
+        self.push(file, start, 1, Raw { offset: bom as u64, len, encoding });
         if self.text.len() >= UNIT {
             self.flush();
         }
@@ -287,10 +294,14 @@ impl<'a> Loader<'a> {
     }
 
     /// Loads a file in pieces that end at line ends.
-    fn read_big(&mut self, file: u32, f: &mut dyn Read, raw: bool) -> io::Result<()> {
+    fn read_big(&mut self, file: u32, f: &mut File) -> io::Result<()> {
         self.flush();
-        let (mut line, mut offset, mut end) = (1, 0, false);
-        let mut head = true;
+        let mut start = [0; 3];
+        let n = f.read(&mut start)?;
+        let (encoding, bom) = Encoding::detect(&start[..n]);
+        self.text.extend_from_slice(&start[bom..n]);
+        let (mut line, mut offset) = (1u32, bom as u64);
+        let (mut head, mut end) = (true, false);
         while !end && !self.cancel.is_cancelled() {
             // `text` holds the unfinished last line of the previous piece.
             let cut = loop {
@@ -298,56 +309,63 @@ impl<'a> Loader<'a> {
                 self.text.reserve(want + PAD + 1);
                 let read = f.take(want as u64).read_to_end(&mut self.text);
                 end = !matches!(read, Ok(n) if n == want);
-                if end || self.text.len() >= MAX_LINE {
+                if end {
                     break self.text.len();
                 }
-                if let Some(p) = memchr::memrchr(b'\n', &self.text) {
-                    break p + 1;
+                if let Some(p) = encoding.last_line_end(&self.text) {
+                    break p;
+                }
+                if self.text.len() >= MAX_LINE {
+                    break self.text.len() & !1;
                 }
             };
-            if head && raw && is_utf16(&self.text) {
-                let mut bytes = std::mem::take(&mut self.text);
-                f.read_to_end(&mut bytes)?;
-                let text = decode_utf16(&bytes).unwrap_or_default();
-                return self.read_big(file, &mut &text[..], false);
-            }
             let rest = self.text[cut..].to_vec();
             self.text.truncate(cut);
-            if head && self.text.starts_with(UTF8_BOM) {
-                self.text.drain(..UTF8_BOM.len());
-                offset = UTF8_BOM.len() as u64;
-            }
-            end |= cut_at_nul(&mut self.text, 0, head);
-            head = false;
-            let bytes = self.text.len() as u64;
+            let (len, nul) = self.decode(0, encoding, head);
             let lines = memchr::memchr_iter(b'\n', &self.text).count();
-            self.push(file, 0, line, offset);
-            self.raw = raw;
+            self.push(file, 0, line, Raw { offset, len, encoding });
             self.flush();
             line = line.saturating_add(lines as u32);
-            offset += bytes;
+            offset += cut as u64;
+            head = false;
+            end |= nul;
             self.text.extend_from_slice(&rest);
         }
         self.text.clear();
         Ok(())
     }
 
+    /// Turns `text[start..]` into the text to search. Returns how many of its
+    /// bytes that came from, and whether a NUL character ended it. `head` says
+    /// that the file begins at `start`.
+    fn decode(&mut self, start: usize, encoding: Encoding, head: bool) -> (u32, bool) {
+        let mut raw = self.text.len() - start;
+        if encoding != Encoding::Utf8 {
+            let decoded = encoding.decode(&self.text[start..]);
+            self.text.truncate(start);
+            self.text.extend_from_slice(&decoded);
+        }
+        let nul = cut_at_nul(&mut self.text, start, head);
+        if encoding == Encoding::Utf8 {
+            raw = self.text.len() - start;
+        }
+        (raw as u32, nul)
+    }
+
     /// Makes `text[start..]` a part.
-    fn push(&mut self, file: u32, start: usize, first_line: u32, offset: u64) {
+    fn push(&mut self, file: u32, start: usize, first_line: u32, raw: Raw) {
         if self.text.len() == start {
             return;
         }
-        let raw_len = (self.text.len() - start) as u32;
         if self.text.last() != Some(&b'\n') {
             self.text.push(b'\n');
         }
         let len = (self.text.len() - start) as u32;
-        self.parts.push(Part { file, start: start as u32, len, first_line, offset, raw_len });
+        self.parts.push(Part { file, start: start as u32, len, first_line, raw });
     }
 
     /// Turns the text collected so far into a unit.
     fn flush(&mut self) {
-        let raw = std::mem::replace(&mut self.raw, true);
         if self.parts.is_empty() {
             return self.text.clear();
         }
@@ -363,7 +381,7 @@ impl<'a> Loader<'a> {
             charged += if ok { n } else { 0 };
             ok
         };
-        let keep = charge(len + PAD, if raw { budget.text } else { usize::MAX });
+        let keep = charge(len + PAD, budget.text);
         let cells = (!keep && charge(Cells::BYTES, budget.total)).then(|| Cells::new(text, &parts));
         let text = keep.then(|| std::mem::take(&mut self.text).into_boxed_slice());
         self.text.clear();
@@ -380,26 +398,52 @@ impl<'a> Loader<'a> {
     }
 }
 
-const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
-
-fn is_utf16(text: &[u8]) -> bool {
-    text.starts_with(b"\xff\xfe") || text.starts_with(b"\xfe\xff")
+/// How a file's text is stored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Encoding {
+    /// Or anything else that has ASCII as a subset.
+    Utf8,
+    Utf16Le,
+    Utf16Be,
 }
 
-/// `text` as UTF-8 if it carries a UTF-16 byte order mark.
-fn decode_utf16(text: &[u8]) -> Option<Vec<u8>> {
-    if !is_utf16(text) {
-        return None;
+impl Encoding {
+    /// The encoding of a file by its first bytes, and how many of these are a
+    /// byte order mark.
+    fn detect(head: &[u8]) -> (Encoding, usize) {
+        match head {
+            [0xef, 0xbb, 0xbf, ..] => (Encoding::Utf8, 3),
+            [0xff, 0xfe, ..] => (Encoding::Utf16Le, 2),
+            [0xfe, 0xff, ..] => (Encoding::Utf16Be, 2),
+            _ => (Encoding::Utf8, 0),
+        }
     }
-    let unit = if text[0] == 0xff { u16::from_le_bytes } else { u16::from_be_bytes };
-    let units = text[2..].chunks_exact(2).map(|b| unit([b[0], b[1]]));
-    let mut out = String::with_capacity(text.len() / 2);
-    out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
-    Some(out.into_bytes())
+
+    fn utf16(self, b: &[u8]) -> u16 {
+        let b = [b[0], b[1]];
+        if self == Encoding::Utf16Be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
+    }
+
+    /// UTF-16 text as UTF-8.
+    fn decode(self, text: &[u8]) -> Vec<u8> {
+        let units = text.chunks_exact(2).map(|b| self.utf16(b));
+        let mut out = String::with_capacity(text.len() / 2);
+        out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        out.into_bytes()
+    }
+
+    /// Where the last complete line of undecoded `text` ends.
+    fn last_line_end(self, text: &[u8]) -> Option<usize> {
+        if self == Encoding::Utf8 {
+            return Some(memchr::memrchr(b'\n', text)? + 1);
+        }
+        let last = text.chunks_exact(2).rposition(|b| self.utf16(b) == b'\n' as u16)?;
+        Some((last + 1) * 2)
+    }
 }
 
 /// Drops what a NUL byte in `text[start..]` makes unsearchable. True if there
-/// was one. `head` says that the file begins at `start`.
+/// was one.
 fn cut_at_nul(text: &mut Vec<u8>, start: usize, head: bool) -> bool {
     let Some(nul) = memchr::memchr(0, &text[start..]) else { return false };
     let keep = match memchr::memrchr(b'\n', &text[start..start + nul]) {

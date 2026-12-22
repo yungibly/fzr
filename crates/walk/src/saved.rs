@@ -15,6 +15,7 @@
 use crate::hash::{hash, mix};
 use crate::roots::Root;
 use crate::seed::{CHUNK_TEXT, Publisher, Seed, SeedDir, Text};
+use crate::sys;
 use crate::walk::Record;
 use crate::WalkOptions;
 use fzr_core::{Chunk, Pool};
@@ -25,7 +26,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: u64 = u64::from_ne_bytes(*b"fzrlist\n");
@@ -42,8 +43,6 @@ const MAX_TOTAL: u64 = 512 << 20;
 
 /// Items per block at most.
 const BLOCK_ITEMS: usize = 8192;
-/// Unit of parallel reading and hashing.
-const PIECE: usize = 1 << 20;
 
 /// The user's cache directory for fzr.
 pub fn cache_dir() -> Option<PathBuf> {
@@ -96,7 +95,7 @@ fn bytes_mut<T: Plain>(v: &mut [T]) -> &mut [u8] {
 }
 
 fn section_hash(b: &[u8]) -> u64 {
-    b.chunks(PIECE).fold(b.len() as u64, |h, p| mix(h, hash(p)))
+    b.chunks(sys::PIECE).map(hash).fold(b.len() as u64, mix)
 }
 
 /// Where the list for some options and roots is kept.
@@ -329,18 +328,8 @@ fn read_section<T: Plain>(file: &File, (at, len, want): (u64, usize, u64), pool:
         return None;
     }
     let mut out = vec![T::default(); len / size_of::<T>()];
-    let pieces: Vec<Mutex<(&mut [u8], u64)>> =
-        bytes_mut(&mut out).chunks_mut(PIECE).map(|p| Mutex::new((p, 0))).collect();
-    let failed = AtomicBool::new(false);
-    pool.run(pieces.len(), |_, i| {
-        let (piece, h) = &mut *pieces[i].lock().unwrap();
-        match file.read_exact_at(piece, at + (i * PIECE) as u64) {
-            Ok(()) => *h = hash(piece),
-            Err(_) => failed.store(true, Ordering::Relaxed),
-        }
-    });
-    let got = pieces.into_iter().fold(len as u64, |h, p| mix(h, p.into_inner().unwrap().1));
-    (got == want && !failed.into_inner()).then_some(out)
+    let hashes = sys::read_pieces(file, at, bytes_mut(&mut out), pool, hash)?;
+    (hashes.into_iter().fold(len as u64, mix) == want).then_some(out)
 }
 
 /// Whether all numbers are within bounds and the directories form trees, one

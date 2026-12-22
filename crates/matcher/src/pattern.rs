@@ -160,7 +160,7 @@ impl Pattern {
         mut pos: Option<&mut Vec<u32>>,
         scratch: &mut Scratch,
     ) -> Option<i64> {
-        let mut buf = Vec::new();
+        let mut buf = std::mem::take(&mut scratch.matched);
         let mut total = 0;
         for set in &self.sets {
             let mut matched = None;
@@ -189,10 +189,14 @@ impl Pattern {
                     None => {}
                 }
             }
-            let (start, end, score) = matched?;
+            let Some((start, end, score)) = matched else {
+                scratch.matched = buf;
+                return None;
+            };
             spans.push((start, end));
             total += score;
         }
+        scratch.matched = buf;
         Some(total)
     }
 }

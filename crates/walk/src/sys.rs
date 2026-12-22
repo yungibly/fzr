@@ -1,5 +1,6 @@
 //! System calls: opening, reading and identifying directories.
 use crate::hash::mix;
+use fzr_core::Pool;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -7,7 +8,9 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -75,6 +78,9 @@ impl Kind {
     }
 }
 
+/// How much [`read_pieces`] reads at a time.
+pub const PIECE: usize = 1 << 20;
+
 fn retry<T>(mut f: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
     loop {
         match f() {
@@ -115,18 +121,42 @@ fn open_at(dir: BorrowedFd, path: impl Arg + Copy, flags: OFlags) -> Result<Owne
     }
 }
 
-/// Opens and reads a whole regular file. Never blocks on a FIFO or device
-/// that happens to have the name.
-pub fn read_file(dir: BorrowedFd, path: &Path, follow: bool, max: u64) -> Option<(Vec<u8>, Stamp)> {
+/// Opens a regular file of at most `max` bytes. Never blocks on a FIFO or
+/// device that happens to have the name.
+pub fn open_file(dir: BorrowedFd, path: &Path, follow: bool, max: u64) -> Option<(File, Stamp)> {
     let link = if follow { OFlags::empty() } else { OFlags::NOFOLLOW };
     let fd = open_at(dir, path, OFlags::NONBLOCK | link).ok()?;
     let st = retry(|| rustix::fs::fstat(&fd)).ok()?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size as u64 > max {
         return None;
     }
-    let mut v = Vec::with_capacity(st.st_size as usize + 1);
-    File::from(fd).take(max).read_to_end(&mut v).ok()?;
-    Some((v, Stamp::new(&st)))
+    Some((File::from(fd), Stamp::new(&st)))
+}
+
+/// Reads a whole file as [`open_file`] opens it.
+pub fn read_file(dir: BorrowedFd, path: &Path, follow: bool, max: u64) -> Option<Vec<u8>> {
+    let (file, stamp) = open_file(dir, path, follow, max)?;
+    let mut v = Vec::with_capacity(stamp.size as usize + 1);
+    file.take(max).read_to_end(&mut v).ok()?;
+    Some(v)
+}
+
+/// Fills `out` from the place `at` in `file`, in parallel. Returns what `each`
+/// makes of the pieces, or None if the file cannot be read or is shorter.
+pub fn read_pieces<T: Send>(
+    file: &File,
+    at: u64,
+    out: &mut [u8],
+    pool: &Pool,
+    each: impl Fn(&[u8]) -> T + Sync,
+) -> Option<Vec<T>> {
+    type Piece<'a, T> = Mutex<(&'a mut [u8], Option<T>)>;
+    let pieces: Vec<Piece<T>> = out.chunks_mut(PIECE).map(|p| Mutex::new((p, None))).collect();
+    pool.run(pieces.len(), |_, i| {
+        let (piece, result) = &mut *pieces[i].lock().unwrap();
+        *result = file.read_exact_at(piece, at + (i * PIECE) as u64).ok().map(|()| each(piece));
+    });
+    pieces.into_iter().map(|p| p.into_inner().unwrap().1).collect()
 }
 
 /// Whether a directory's times on this file system tell reliably that its

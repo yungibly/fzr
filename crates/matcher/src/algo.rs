@@ -88,6 +88,8 @@ pub struct Scratch {
     score: Vec<i16>,
     /// Length of the consecutive run that ends at a cell.
     run: Vec<i16>,
+    /// Matched characters of one term.
+    pub matched: Vec<u32>,
 }
 
 pub struct Algo {

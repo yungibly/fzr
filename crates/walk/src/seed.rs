@@ -107,20 +107,23 @@ impl Seed {
         let mut files: Vec<(u32, u32)> = Vec::new();
         let mut path = print.to_vec();
         let mut stack = vec![0u32];
-        let mut last: &[u8] = dir;
         for i in index.under(dir) {
             let (name, kind) = index.get(i);
             if kind != EntryKind::File {
                 // Links may lead to directories; the others have no files.
                 continue;
             }
-            let same = last.iter().zip(name).take_while(|(a, b)| a == b).count();
-            while nodes[*stack.last().unwrap() as usize].len as usize > same {
+            // The innermost directory seen that holds this file.
+            let holds = |n: &Node| {
+                let len = n.len as usize;
+                index.get(n.entry as usize).0.get(..len) == name.get(..len)
+            };
+            while stack.len() > 1 && !holds(&nodes[stack[stack.len() - 1] as usize]) {
                 stack.pop();
             }
-            let mut at = *stack.last().unwrap();
+            let mut at = stack[stack.len() - 1];
             let mut len = nodes[at as usize].len as usize;
-            while let Some(n) = name[len..].iter().position(|&b| b == b'/') {
+            while let Some(n) = memchr::memchr(b'/', &name[len..]) {
                 let (base, parent) = (&name[len..len + n], &nodes[at as usize]);
                 path.truncate(print.len());
                 path.extend_from_slice(&name[dir.len()..len]);
@@ -138,7 +141,6 @@ impl Seed {
                 nodes.push(node);
                 stack.push(at);
             }
-            last = name;
             if !nodes[at as usize].skipped {
                 nodes[at as usize].files += 1;
                 files.push((at, i as u32));
