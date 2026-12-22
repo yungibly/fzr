@@ -1,7 +1,7 @@
 //! The preview window: what it shows, how far it is scrolled, and the command
 //! or the in-process previewer behind it. Drawing follows fzf's terminal.go.
 use crate::canvas::Win;
-use crate::exec::{Shell, TempFile, kill_group};
+use crate::exec::{Shell, TempFile, kill_group, readable, wait};
 use crate::layout::Rect;
 use crate::list::scrollbar;
 use crate::options::{Options, PreviewCommand, PreviewWindow};
@@ -10,9 +10,11 @@ use crate::theme::{Pair, Palette};
 use fzr_core::{Attr, Color, Style};
 use fzr_preview::{Doc, Line, PreviewOptions, Previewer, Request, Theme, ansi_lines};
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::ops::Range;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,51 +48,60 @@ struct Run {
 }
 
 impl Run {
-    fn start(shell: &Shell, line: &[u8], env: &[(OsString, OsString)], files: Vec<TempFile>, tabstop: usize, wake: Wake) -> Run {
+    /// The command starts on a thread of its own: that takes longer than
+    /// drawing a frame does.
+    fn start(shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, tabstop: usize, wake: Wake) -> Run {
         let run = Run { output: Arc::default(), child: Arc::default(), stopped: Arc::default() };
         let mut command = shell.background(line);
-        // The shell joins the two, so that their order is kept.
-        command.stdin(Stdio::null()).env_clear().envs(env.iter().map(|(k, v)| (k, v)));
-        let pipe = std::io::pipe().and_then(|(r, w)| {
-            command.stdout(w.try_clone()?).stderr(w);
-            let child = command.spawn();
-            drop(command);
-            Ok((r, child?))
-        });
-        let mut pipe = match pipe {
-            Ok((pipe, child)) => {
-                *run.child.lock().unwrap() = Some(child);
-                pipe
-            }
-            Err(e) => {
-                let mut output = run.output.lock().unwrap();
-                output.lines = ansi_lines(e.to_string().as_bytes(), tabstop, &Theme::plain(), &mut Style::default());
-                output.done = true;
-                drop(output);
-                return run;
-            }
-        };
+        command.stdin(Stdio::null()).env_clear().envs(env);
         let (output, child, stopped) = (run.output.clone(), run.child.clone(), run.stopped.clone());
-        std::thread::spawn(move || {
+        let work = move || {
+            let mut slot = child.lock().unwrap();
+            if stopped.load(Ordering::Relaxed) {
+                return;
+            }
+            // One pipe for both, so that their order is kept.
+            let started = std::io::pipe().and_then(|(r, w)| {
+                command.stdout(w.try_clone()?).stderr(w);
+                let child = command.spawn();
+                drop(command);
+                Ok((r, child?))
+            });
             let mut reader = LineReader { output: &output, tabstop, rest: Vec::new(), style: Style::default() };
+            let mut pipe = match started {
+                Ok((pipe, new)) => {
+                    *slot = Some(new);
+                    pipe
+                }
+                Err(e) => {
+                    reader.feed(e.to_string().as_bytes(), true);
+                    return wake();
+                }
+            };
+            drop(slot);
             let mut buffer = vec![0; 64 << 10];
             let mut last = Instant::now();
-            while let Ok(n @ 1..) = pipe.read(&mut buffer) {
+            loop {
+                // Tells about the output so far now and then, and as soon as
+                // there is a pause in it.
+                let left = PACE.saturating_sub(last.elapsed());
+                if left.is_zero() || !readable(pipe.as_fd(), left) {
+                    last = Instant::now();
+                    wake();
+                }
+                let Ok(n @ 1..) = pipe.read(&mut buffer) else { break };
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
                 reader.feed(&buffer[..n], false);
-                if last.elapsed() >= PACE {
-                    last = Instant::now();
-                    wake();
-                }
             }
             reader.feed(b"", true);
             drop(pipe);
             wait(&child);
             drop(files);
             wake();
-        });
+        };
+        std::thread::Builder::new().name("preview".into()).spawn(work).expect("cannot start a thread");
         run
     }
 
@@ -106,20 +117,6 @@ impl Run {
 impl Drop for Run {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-/// Waits for a child that others may signal in the meantime.
-pub fn wait(slot: &Mutex<Option<Child>>) -> Option<std::process::ExitStatus> {
-    loop {
-        let mut child = slot.lock().unwrap();
-        let status = child.as_mut()?.try_wait();
-        if !matches!(status, Ok(None)) {
-            *child = None;
-            return status.ok().flatten();
-        }
-        drop(child);
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -218,7 +215,7 @@ impl Preview {
     }
 
     /// Runs a command and shows its output when there is some.
-    pub fn run(&mut self, shell: &Shell, line: &[u8], env: &[(OsString, OsString)], files: Vec<TempFile>, offset: usize, wake: Wake) {
+    pub fn run(&mut self, shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, offset: usize, wake: Wake) {
         self.pending = None;
         if let Body::Command(run) = &self.body {
             run.stop();
@@ -433,6 +430,59 @@ impl Preview {
     }
 }
 
+/// The file an item stands for, and the line in it. Results of `--grep` read
+/// `path:line:column:text`. Of others, such an item is taken for a file name
+/// first.
+pub fn locate(item: &[u8], grep: bool) -> Request {
+    let path = |b: &[u8]| std::path::PathBuf::from(OsStr::from_bytes(b));
+    let whole = || Request { path: path(item), line: None };
+    let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let found = memchr::memchr_iter(b':', item).filter(|&at| at > 0).find_map(|at| {
+        let rest = &item[at + 1..];
+        let n = digits(rest);
+        let line = std::str::from_utf8(&rest[..n]).ok()?.parse().ok()?;
+        let after = &rest[n..];
+        let column = after.first() == Some(&b':') && digits(&after[1..]) > 0;
+        (column || !grep && (after.is_empty() || after[0] == b':')).then_some((at, line))
+    });
+    match found {
+        Some((at, line)) if grep || !path(item).exists() => Request { path: path(&item[..at]), line: Some(line) },
+        _ => whole(),
+    }
+}
+
+/// The first line to show for the `+SCROLL` part of `--preview-window` with
+/// its placeholders filled in: numbers to add up, and `/n` for the n-th part
+/// of the height.
+pub fn scroll_offset(spec: &[u8], height: usize) -> usize {
+    let is_part = |b: &u8| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'/');
+    let spec: Vec<u8> = spec.iter().copied().filter(is_part).collect();
+    let mut rest = &spec[..];
+    let mut base = -1;
+    while !rest.is_empty() {
+        let digits = |s: &[u8]| s.iter().take_while(|b| b.is_ascii_digit()).count();
+        let (sign, fraction) = match rest {
+            [b'-', b'/', ..] => (2, true),
+            [b'/', ..] => (1, true),
+            [b'+' | b'-', ..] => (1, false),
+            _ => {
+                rest = &rest[1..];
+                continue;
+            }
+        };
+        let n = digits(&rest[sign..]);
+        let number: i64 = std::str::from_utf8(&rest[sign..sign + n]).unwrap_or("").parse().unwrap_or(0);
+        if fraction && number > 0 {
+            base -= height as i64 / number;
+            break;
+        } else if !fraction && n > 0 {
+            base += if rest[0] == b'-' { -number } else { number };
+        }
+        rest = &rest[sign + n..];
+    }
+    base.max(0) as usize
+}
+
 /// Splits a line into rows. In rows after the first, `sign` takes some space.
 /// Splitting between words drops the blank, as fzf does.
 fn wrap(text: &str, columns: i32, sign: &str, words: bool) -> Vec<Range<usize>> {
@@ -447,6 +497,12 @@ fn wrap(text: &str, columns: i32, sign: &str, words: bool) -> Vec<Range<usize>> 
     let mut blank: Option<(usize, usize)> = None;
     for c in clusters(text) {
         if used + c.width > room && c.start > start {
+            if words && c.text == " " {
+                // It takes the place of the line break.
+                rows.push(start..c.start);
+                (start, used, room, blank) = (c.start + 1, 0, rest, None);
+                continue;
+            }
             match blank.take().filter(|_| words) {
                 Some((at, before)) => {
                     rows.push(start..at);
@@ -534,10 +590,32 @@ mod tests {
     fn wrapping() {
         assert_eq!(pieces("abcdefghij", 5, false), ["abcde", "fgh", "ij"]);
         assert_eq!(pieces("ab cd ef", 5, true), ["ab cd", "ef"]);
+        assert_eq!(pieces("abcde fgh", 5, true), ["abcde", "fgh"]);
         assert_eq!(pieces("ab cdefghijk", 5, true), ["ab", "cde", "fgh", "ijk"]);
         assert_eq!(pieces("日本語", 5, false), ["日本", "語"]);
         assert_eq!(pieces("", 5, true), [""]);
         assert_eq!(pieces("abc", 0, true).len(), 3);
+    }
+
+    #[test]
+    fn places_to_look_at() {
+        let at = |s: &str, grep| {
+            let r = locate(s.as_bytes(), grep);
+            (r.path.to_str().unwrap().to_owned(), r.line)
+        };
+        assert_eq!(at("src/a.rs:12:3:let x: 4:5:", true), ("src/a.rs".into(), Some(12)));
+        assert_eq!(at("C:odd:7:1:x", true), ("C:odd".into(), Some(7)));
+        assert_eq!(at("src/a.rs", false), ("src/a.rs".into(), None));
+        assert_eq!(at("src/a.rs:12", false), ("src/a.rs".into(), Some(12)));
+        assert_eq!(at("src/a.rs:12: text", false), ("src/a.rs".into(), Some(12)));
+        assert_eq!(at("12:30 lunch", false), ("12:30 lunch".into(), None));
+    }
+
+    #[test]
+    fn scroll_expressions() {
+        let f = |s: &str| scroll_offset(s.as_bytes(), 20);
+        assert_eq!([f(""), f("+1"), f("+'100'"), f("+100-5"), f("+'100'-/2"), f("+100/2"), f("+3-5")], [0, 0, 99, 94, 89, 89, 0]);
+        assert_eq!([f("+''-5"), f("5"), f("+9 5")], [0, 0, 8 + 0 * 5]);
     }
 
     fn colors() -> Palette {
@@ -570,7 +648,7 @@ mod tests {
         let area = Rect { x: 0, y: 0, w: 12, h: 4 };
         let env: Vec<_> = std::env::vars_os().collect();
         let sh = Shell::new("sh -c");
-        p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", &env, Vec::new(), 1, Arc::new(|| {}));
+        p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", env, Vec::new(), 1, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 6 && p.pending.is_none());
         assert_eq!(show(&p, &w, 12, 4), ["head     2/6", "10", "11", "12"]);
         p.scroll_by(3, &w, 4);
@@ -587,7 +665,7 @@ mod tests {
         let area = Rect { x: 0, y: 0, w: 10, h: 3 };
         let env: Vec<_> = std::env::vars_os().collect();
         let line = b"seq 20; sleep 0.4; printf '\\033[2Jnew\\n'";
-        p.run(&Shell::new("sh -c"), line, &env, Vec::new(), 0, Arc::new(|| {}));
+        p.run(&Shell::new("sh -c"), line, env, Vec::new(), 0, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 20);
         assert_eq!(show(&p, &w, 10, 3), ["18   18/20", "19", "20"]);
         settle(&mut p, &w, area, |p| p.total() == 1);
@@ -602,8 +680,8 @@ mod tests {
         let area = Rect { x: 0, y: 0, w: 10, h: 3 };
         let env: Vec<_> = std::env::vars_os().collect();
         let sh = Shell::new("sh -c");
-        p.run(&sh, b"sleep 30", &env, Vec::new(), 0, Arc::new(|| {}));
-        p.run(&sh, b"echo ok", &env, Vec::new(), 0, Arc::new(|| {}));
+        p.run(&sh, b"sleep 30", env.clone(), Vec::new(), 0, Arc::new(|| {}));
+        p.run(&sh, b"echo ok", env, Vec::new(), 0, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 1);
         assert_eq!(show(&p, &w, 10, 3)[0], "ok");
     }

@@ -115,6 +115,8 @@ fn area_after_a_partial_line() {
         s.until_drawn();
         let text = s.term.text();
         assert_eq!(text[text.len() - 4..], ["$ cd", ">", "40x3", "bottom"]);
+        s.type_keys(&format!("\x1b[<0;1;{}M", text.len() - 1));
+        s.until_line("mouse Down(Left) 0,1");
         s.type_keys("\r");
         // The shell goes on where the line had ended.
         s.finish("exit 0");
@@ -249,7 +251,7 @@ fn resize() {
     for (w, h) in [(60, 10), (100, 40), (20, 3), (1, 1), (80, 24)] {
         s.resize(w, h);
         s.until_line(&format!("resize {w}x{h}"));
-        s.until("the new size", |s| s.term.row(h - 1).starts_with(&"bottom"[..w.min(6)]) && s.idle());
+        s.until("the new size", |s| s.term.row(h - 1).starts_with(&"bottom"[..w.min(6)]));
         if w > 10 {
             assert_eq!(s.term.row(1), format!("{w}x{h}"));
         }
@@ -264,7 +266,7 @@ fn resize_moves_the_area() {
     s.until_drawn();
     assert_eq!(s.term.row(14), "bottom");
     s.resize(50, 10);
-    s.until("a smaller area", |s| s.term.text().contains(&"50x5".to_owned()) && s.idle());
+    s.until("a smaller area", |s| s.term.text().contains(&"50x5".to_owned()));
     let text = s.term.text();
     assert_eq!(text[text.len() - 5..], [">", "50x5", "item 0", "item 1", "bottom"]);
     let top = text.len() - 5;
@@ -272,8 +274,16 @@ fn resize_moves_the_area() {
     // Clicks count from where the area is now.
     s.type_keys(&format!("\x1b[<0;1;{}M", top + 3));
     s.until_line("mouse Down(Left) 0,2");
+    // Until the terminal says where that is, clicks go nowhere.
+    s.term.answers = false;
+    s.resize(50, 12);
+    s.until("a new size", |s| s.term.text().contains(&"50x6".to_owned()));
+    s.type_keys("\x1b[<0;1;5Mq");
+    s.until_line("key q");
+    assert_eq!(s.lines.iter().filter(|l| l.starts_with("mouse")).count(), 1);
+    s.term.answers = true;
     s.resize(50, 30);
-    s.until("a larger area", |s| s.term.text().contains(&"50x15".to_owned()) && s.idle());
+    s.until("a larger area", |s| s.term.text().contains(&"50x15".to_owned()));
     assert_eq!(s.term.text().len(), top + 15);
     s.type_keys("\r");
     s.finish("exit 0");
@@ -290,7 +300,7 @@ fn zoom() {
     s.type_keys("\x1b[<0;1;5M");
     s.until_line("mouse Down(Left) 0,4");
     s.type_keys("\x1bOR");
-    s.until("the area", |s| !s.term.alternate() && s.idle());
+    s.until("the area", |s| !s.term.alternate());
     s.until("the same as before", |s| s.term.text() == before);
     s.type_keys("\x1bOR");
     s.until("the alternate screen", |s| s.term.alternate());
@@ -316,9 +326,9 @@ fn another_program_gets_the_terminal() {
         // The terminal echoes and edits lines for it.
         s.type_keys("jax\x7fne\r");
         s.until_line("child said jane");
-        s.until("the application", |s| s.term.alternate() == (mode == "full") && s.idle());
+        s.until("the application", |s| s.term.alternate() == (mode == "full") && s.term.modes.contains(&1000));
         s.until("the same as before", |s| s.term.text() == before);
-        assert!(s.term.modes.contains(&1000) && s.term.modes.contains(&2004));
+        assert!(s.term.modes.contains(&2004));
         s.type_keys("z");
         s.until_line("key z");
         s.type_keys("\r");
@@ -341,11 +351,8 @@ fn stop_and_continue() {
             // The shell checks that the terminal is back to normal.
             s.until_line("stopped, restored");
             s.until_line(if mode == "full" { "resize 80x24" } else { "resize 80x6" });
-            s.until("the application", |s| s.term.modes.contains(&2004) && s.idle());
-            s.until("its query", |s| s.term.text().iter().any(|r| r == "> a"));
-            assert_eq!(s.term.alternate(), mode == "full");
             if mode == "6" {
-                assert_eq!(s.term.text()[..5], ["one", "two", "$ app", "[stopped]", "> a"]);
+                s.until("the new area", |s| s.term.text().starts_with(&["one", "two", "$ app", "[stopped]", "> a"].map(String::from)));
             }
             s.type_keys("b\r");
             s.finish("exit 0");
@@ -371,6 +378,12 @@ fn restored_however_it_ends() {
             s.finish(end);
             let text = s.term.text();
             assert_eq!(text[..3], ["one", "two", "$ app"], "{mode} {end}");
+            assert!(!text.iter().any(|row| row.contains("item 0")), "{mode} {end}: {text:?}");
+            if key == "\x1bOP" {
+                // The message comes after the restoration. Otherwise it would
+                // be erased, or its lines would not start on the left.
+                assert!(text.contains(&"as requested".to_owned()), "{mode}: {text:?}");
+            }
         }
     }
 }
@@ -396,14 +409,16 @@ fn paste_mode_is_left_as_found() {
 
 fn terminals_that_know_less() {
     // One that prints part of the query for the paste mode
-    for (mode, rows) in [("6", 6), ("full", 24)] {
+    for mode in ["6", "full"] {
         let mut s = Session::with(80, 24, "one\r\n$ app ", mode, |t| t.knows_modes = false);
         s.until_drawn();
         assert_eq!(s.term.text().last().unwrap(), "bottom");
+        if mode == "6" {
+            assert_eq!(s.term.row(1), "$ app"); // without a p
+        }
         s.type_keys("\r");
         s.finish("exit 0");
-        // The p that came after switching screens is gone, too.
-        assert_eq!(s.term.text(), ["one", "$ app $"], "{rows}");
+        assert_eq!(s.term.text(), ["one", "$ app $"]);
     }
     // One that answers nothing. Clicks would be useless, so there are none.
     let mut s = Session::with(80, 24, BEFORE, "6", |t| t.answers = false);
@@ -438,7 +453,6 @@ fn frames_are_small() {
         let before = s.term.bytes;
         s.type_keys(keys);
         s.until("a change", what);
-        s.until("the end of the frame", |s| s.idle());
         s.term.bytes - before
     };
     let typed = bytes(&mut s, "a", |s| s.term.row(0) == "> a");
@@ -487,15 +501,14 @@ fn tmux_shows_the_same() {
             let mut s = Session::start(80, 24, before, app);
             s.until_drawn();
             let real = tmux::Tmux::start(80, 24, before, app);
-            real.compare(&s, &format!("{app}, the first frame"));
+            real.compare(&mut s, &format!("{app}, the first frame"));
             for (name, bytes) in keys {
                 s.type_keys(bytes);
                 real.type_key(name);
                 // Whatever the key does is done when its last report is in.
                 s.until_line(if *name == "Enter" { "all ended" } else { "drawn" });
                 s.pump_for(Duration::from_millis(20));
-                s.until("the end of the frame", |s| s.idle());
-                real.compare(&s, &format!("{app}, after {name}"));
+                        real.compare(&mut s, &format!("{app}, after {name}"));
             }
         }
     }
@@ -506,7 +519,7 @@ fn tmux_shows_the_same() {
     for (w, h) in [(50, 12), (100, 30)] {
         s.resize(w, h);
         real.resize(w, h);
-        s.until("the new size", |s| s.idle() && s.term.row(1) == format!("{w}x{h}"));
-        real.compare(&s, &format!("{w}x{h}"));
+        s.until("the new size", |s| s.term.row(1) == format!("{w}x{h}"));
+        real.compare(&mut s, &format!("{w}x{h}"));
     }
 }

@@ -1,6 +1,6 @@
 //! A parsed query together with the options that decide what it means, ready
 //! to be run on single items or whole chunks.
-use crate::algo::{Algo, Kind, Scratch};
+use crate::algo::{Algo, Kind, Needle, Scratch};
 use crate::ascii::AsciiTerm;
 use crate::chunk::cost;
 use crate::fields::Delimiter;
@@ -9,6 +9,7 @@ use crate::pattern::{Pattern, Term, TermSet};
 use crate::{Criterion, Options, chars};
 use fzr_core::chunk::signature_bit;
 use fzr_core::kernel::*;
+use memchr::memmem::Finder;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -55,6 +56,49 @@ pub enum Fast {
 pub struct FastTerm {
     pub term: Term,
     pub fast: Fast,
+    /// For items that are not ASCII, one for each of the term's needles.
+    pub sieves: Vec<Sieve>,
+}
+
+/// Rules out most items for a needle without decoding them.
+pub struct Sieve {
+    /// The needle's ASCII characters, as in `Meta::sig`.
+    sig: u64,
+    /// Its characters outside ASCII that nothing but themselves can match.
+    chars: Vec<Finder<'static>>,
+}
+
+impl Sieve {
+    fn new(needle: &Needle) -> Sieve {
+        let mut sieve = Sieve { sig: 0, chars: Vec::new() };
+        for &c in needle.text {
+            if c < 128 {
+                sieve.sig |= signature_bit(c as u8);
+            } else if let Some(c) = char::from_u32(c)
+                && c != char::REPLACEMENT_CHARACTER
+                && (needle.case_sensitive || chars::is_only_lowercase_of_itself(c as u32))
+            {
+                sieve.chars.push(Finder::new(c.encode_utf8(&mut [0; 4])).into_owned());
+            }
+        }
+        sieve
+    }
+
+    /// Whether `text` may match. `sig` is its signature, and `folds` tells if
+    /// it has characters that can match ASCII ones.
+    pub fn passes(&self, text: &[u8], sig: u64, folds: bool) -> bool {
+        if self.sig & !sig != 0 && !folds {
+            return false;
+        }
+        let mut rest = text;
+        self.chars.iter().all(|c| match c.find(rest) {
+            Some(at) => {
+                rest = &rest[at + c.needle().len()..];
+                true
+            }
+            None => false,
+        })
+    }
 }
 
 /// Terms joined by `|`.
@@ -68,7 +112,11 @@ pub struct FastSet {
 
 impl FastSet {
     fn new(algo: &Algo, set: &TermSet) -> FastSet {
-        let prepare = |term: &Term| FastTerm { fast: Fast::new(algo, term), term: term.clone() };
+        let prepare = |term: &Term| FastTerm {
+            fast: Fast::new(algo, term),
+            sieves: term.needles().map(|n| Sieve::new(&n)).collect(),
+            term: term.clone(),
+        };
         let terms: Vec<_> = set.iter().map(prepare).collect();
         let (tested, matched) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let cost = terms.iter().map(|t| cost(t.term.kind, &t.fast)).sum();
@@ -78,7 +126,7 @@ impl FastSet {
     /// The kernel, if all there is is one fuzzy term.
     pub fn alone(&self) -> Option<&Kernel> {
         match &self.terms[..] {
-            [FastTerm { term, fast: Fast::Kernel(k) }] if !term.inverse => Some(k),
+            [FastTerm { term, fast: Fast::Kernel(k), .. }] if !term.inverse => Some(k),
             _ => None,
         }
     }

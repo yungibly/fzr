@@ -4,7 +4,7 @@ mod lists;
 mod saved;
 
 use crate::testing::TempDir;
-use crate::{Setup, WalkOptions, WalkStats, git::Env, list_with};
+use crate::{SeedKind, Setup, WalkOptions, WalkStats, git::Env, list_with};
 use fzr_core::{Cancel, Store};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,11 +17,9 @@ fn rounds(n: usize) -> std::ops::Range<u64> {
 
 /// Independent of the machine's configuration, with `home` as the user's.
 fn setup(home: &Path) -> Setup {
-    let env = Env {
-        home: Some(home.into()),
-        config_home: Some(home.join(".config")),
-        ..Env::default()
-    };
+    let mut env = Env::default();
+    env.home = Some(home.into());
+    env.config_home = Some(home.join(".config"));
     Setup {
         env,
         cache_dir: None,

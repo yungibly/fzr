@@ -15,13 +15,25 @@ pub const BLOCK: usize = 16;
 pub struct Bonus<V> {
     /// The bonus of the character itself.
     pub own: V,
-    /// Two columns derived from `own` by [`Simd::RUN_TABLES`].
+    /// Two columns chosen by [`Simd::run_columns`].
     pub x: V,
     pub y: V,
 }
 
+/// Work to be compiled for one instruction set.
+pub trait Task {
+    type Out;
+    /// Must be `inline(always)`, or it is compiled for the baseline.
+    ///
+    /// # Safety
+    /// The CPU must have the instruction set.
+    unsafe fn run(self) -> Self::Out;
+}
+
 pub trait Simd: Copy + 'static {
     const LANES: usize;
+    /// How many rows of the recurrence fit in registers at once.
+    const ROWS: usize;
     /// One byte per lane.
     type V: Copy;
     /// One truth value per lane.
@@ -32,8 +44,11 @@ pub trait Simd: Copy + 'static {
 
     /// Added to an index `0..=16` so that `lut` gives 0 for 16.
     const INDEX_BIAS: u8;
-    /// How `Bonus::x` and `Bonus::y` follow from `Bonus::own`.
-    const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8);
+    /// What `Bonus::x` and `Bonus::y` hold.
+    fn run_columns(t: &RunTables) -> [&[u8; 16]; 2];
+
+    /// Runs `t` in a function of its own that may use the instruction set.
+    unsafe fn enter<T: Task>(t: T) -> T::Out;
 
     unsafe fn splat(b: u8) -> Self::V;
     /// `p` is aligned to `LANES` bytes.
@@ -59,6 +74,9 @@ pub trait Simd: Copy + 'static {
     unsafe fn or(a: Self::V, b: Self::V) -> Self::V;
 
     unsafe fn eq(a: Self::V, b: Self::V) -> Self::M;
+    /// `a == b` in the lanes of `m`.
+    unsafe fn eq_in(m: Self::M, a: Self::V, b: Self::V) -> Self::M;
+    unsafe fn either(a: Self::M, b: Self::M) -> Self::M;
     /// `a == b && c > d`, where `c` and `d` are below 128.
     unsafe fn eq_and_gt(a: Self::V, b: Self::V, c: Self::V, d: Self::V) -> Self::M;
     /// `a > b`, both below 128.
@@ -67,8 +85,14 @@ pub trait Simd: Copy + 'static {
     unsafe fn select(m: Self::M, a: Self::V, b: Self::V) -> Self::V;
     /// Lane-wise `m ? a : 0`.
     unsafe fn keep(m: Self::M, a: Self::V) -> Self::V;
-    /// Adds one in the lanes of `m`.
-    unsafe fn inc(m: Self::M, a: Self::V) -> Self::V;
+    /// The value 1, in a way the compiler cannot see: it would replace masked
+    /// additions of a known 1 with a slower sequence.
+    #[inline(always)]
+    unsafe fn one() -> Self::V {
+        unsafe { Self::splat(1) }
+    }
+    /// Adds `one` in the lanes of `m`.
+    unsafe fn inc(m: Self::M, a: Self::V, one: Self::V) -> Self::V;
     /// Bit i is lane i.
     unsafe fn bits(m: Self::M) -> u64;
     unsafe fn largest(v: Self::V) -> u8;
@@ -99,8 +123,16 @@ pub trait Simd: Copy + 'static {
     unsafe fn run_store(p: *mut u8, m: *mut u64, r: Self::Run);
 
     /// Transposes 16 bytes from each of `LANES` rows: `out[c]` holds byte
-    /// `at + c` of every row. All of those bytes must be readable.
-    unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [Self::V; BLOCK]);
+    /// `rows[l] + c` from `text` in lane l. All of those must be readable.
+    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [Self::V; BLOCK]);
+
+    /// Asks for the cache line at `p`, which need not be a valid address.
+    unsafe fn prefetch(p: *const u8);
+    /// Bit i is set if `v[i]` is not 0.
+    #[inline(always)]
+    unsafe fn nonzero(v: &[u16; 64]) -> u64 {
+        v.iter().rev().fold(0, |r, &x| r << 1 | u64::from(x != 0))
+    }
 
     /// Bit i is set if `sigs[i]` has all bits of `want`.
     #[inline(always)]
@@ -114,25 +146,42 @@ pub trait Simd: Copy + 'static {
 }
 
 // A run's bonus is `max(4, first bonus)`, where a bonus of 8 or more that
-// exceeds the first one restarts the run. Extending run `e` at a column with
+// exceeds the first one restarts the run. No run is 0. Extending run `e` at a column with
 // bonus `b` therefore gives `max(e, b)` unless b is 7, which only counts when
-// it starts the run. In the functions below b has SCORE_MATCH (16) added.
+// it starts the run. All of these are stored with SCORE_MATCH (16) added.
 
-/// The run that starts at this column.
-pub fn run_from(b: u8) -> u8 {
-    b.max(16 + 4)
+/// Columns that say what a bonus does to a run, by the same index as the
+/// bonuses they were made from.
+pub struct RunTables {
+    /// The run that starts here.
+    from: [u8; 16],
+    /// The bonus if it can restart a run, else 0.
+    restart: [u8; 16],
+    /// A key such that `EXTEND[max(run, key) % 16]` is the extended run.
+    key: [u8; 16],
 }
-/// The bonus if it can restart a run, else 0.
-pub fn run_restart(b: u8) -> u8 {
-    if b >= 16 + 8 { b } else { 0 }
-}
-/// A key such that `EXTEND[max(run, key) % 16]` is the extended run, where no
-/// run is 0.
-pub fn run_key(b: u8) -> u8 {
-    match b {
-        16 => 17,
-        23 => 18,
-        _ => b,
+
+impl RunTables {
+    pub fn new(bonus: &[u8; 16]) -> RunTables {
+        RunTables {
+            from: bonus.map(|b| b.max(16 + 4)),
+            restart: bonus.map(|b| if b >= 16 + 8 { b } else { 0 }),
+            key: bonus.map(|b| match b {
+                16 => 17,
+                23 => 18,
+                _ => b,
+            }),
+        }
+    }
+    /// For `extended = if run == 0 { x } else { max(run, y) }`.
+    #[inline(always)]
+    pub fn by_choice(&self) -> [&[u8; 16]; 2] {
+        [&self.from, &self.restart]
+    }
+    /// For `extended = EXTEND[max(run, x) % 16]`.
+    #[inline(always)]
+    pub fn by_lookup(&self) -> [&[u8; 16]; 2] {
+        [&self.key, &self.key]
     }
 }
 pub const EXTEND: [u8; 16] = [0, 20, 23, 0, 20, 0, 0, 23, 24, 25, 26, 0, 0, 0, 0, 0];

@@ -22,6 +22,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -41,6 +42,13 @@ pub struct IngestOptions {
 impl Default for IngestOptions {
     fn default() -> Self {
         IngestOptions { delimiter: b'\n', ansi: false, transform: None }
+    }
+}
+
+impl IngestOptions {
+    /// Whether the text of items may differ from what was read.
+    fn rewrites(&self) -> bool {
+        self.ansi || self.transform.is_some()
     }
 }
 
@@ -96,7 +104,14 @@ fn read_sized(
         cancel,
         sizes,
         tails: Tails::default(),
-        output: Output { store, opts, progress, state: Mutex::default() },
+        output: Output {
+            store,
+            opts,
+            progress,
+            state: Mutex::default(),
+            spare: Mutex::default(),
+            full_part: sizes.headroom + sizes.block + PAD,
+        },
         workers: (0..pool.threads()).map(|_| Mutex::new(Worker::new(sizes))).collect(),
         #[cfg(target_os = "linux")]
         pipes: Mutex::default(),
@@ -160,6 +175,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Job<'_> {
+    /// Room for a block of `len` bytes. If chunks get text of their own, large
+    /// blocks are used again and again.
+    fn part(&self, arena: &mut Arena, len: usize) -> Part {
+        let Sizes { block, headroom } = self.sizes;
+        if self.opts.rewrites() && len >= block / 2 {
+            let spare = lock(&self.output.spare).pop();
+            return spare.unwrap_or_else(|| arena.part(headroom + block + PAD));
+        }
+        arena.part(headroom + len + PAD)
+    }
+
     /// Reads what a regular file holds now. Returns the number of blocks.
     fn read_file(&self, pool: &Pool) -> u64 {
         let Ok(stat) = rustix::fs::fstat(self.fd) else { return 0 };
@@ -180,7 +206,7 @@ impl Job<'_> {
             let len = (size - at).min(block as u64) as usize;
             let before = at.min(headroom as u64) as usize;
             let w = &mut *lock(&self.workers[w]);
-            let mut part = w.arena.part(headroom + len + PAD);
+            let mut part = self.part(&mut w.arena, len);
             let text = &mut part.get::<u8>()[headroom - before..][..before + len];
             let from = start + at - before as u64;
             let mut got = 0;
@@ -247,7 +273,7 @@ impl Job<'_> {
             Input::Memory(b) => self.process(w, block, b, end),
             #[cfg(target_os = "linux")]
             Input::Pipe(pipe, len) => {
-                let mut part = w.arena.part(self.sizes.headroom + len + PAD);
+                let mut part = self.part(&mut w.arena, len);
                 let text = &mut part.get::<u8>()[self.sizes.headroom..][..len];
                 let (len, end) = match pipe.empty_into(text) {
                     Ok(()) => (len, end),
@@ -293,20 +319,20 @@ impl Job<'_> {
             self.tails.leave(block, start);
             return self.output.add(block, None, end);
         };
-        let part = if start.len() <= headroom {
+        let lines = if start.len() <= headroom {
             let from = headroom - head.unwrap_or(start.len());
             text[headroom - start.len()..headroom].copy_from_slice(&start);
             text[headroom + last..][..PAD].fill(0);
-            part.narrow(from..headroom + last + PAD)
+            (part, from..headroom + last + PAD)
         } else {
             let mut long = w.arena.part(start.len() + last + PAD);
             let to = long.get::<u8>();
             to[..start.len()].copy_from_slice(&start);
             to[start.len()..][..last].copy_from_slice(&text[headroom..][..last]);
             to[start.len() + last..].fill(0);
-            long
+            (long, 0..start.len() + last + PAD)
         };
-        let built = self.output.build(w, part, !matches!(end, End::No));
+        let built = self.output.build(w, lines, !matches!(end, End::No));
         self.output.add(block, built, end);
     }
 }
@@ -381,6 +407,9 @@ struct Output<'a> {
     opts: &'a IngestOptions,
     progress: &'a (dyn Fn() + Sync),
     state: Mutex<OutputState>,
+    /// Memory for blocks that is free again, and its size.
+    spare: Mutex<Vec<Part>>,
+    full_part: usize,
 }
 
 #[derive(Default)]
@@ -398,7 +427,7 @@ struct OutputState {
 struct Built {
     chunk: Chunk,
     /// The lines as they were read, if the chunk's text differs from them.
-    raw: Option<(Part, Vec<ItemSpan>)>,
+    raw: Option<(Part, Range<usize>, Vec<ItemSpan>)>,
     /// Colours that were taken to be in effect before and after.
     before: Style,
     after: Style,
@@ -412,11 +441,12 @@ impl Output<'_> {
         lock(&self.state).error.take().map_or(Ok(()), Err)
     }
 
-    /// Makes a chunk of whole lines, given as text without the last delimiter
-    /// and `PAD` zeros behind it. At the end of the input the last line does
+    /// Makes a chunk of whole lines, given as a range of `part` that holds
+    /// text without the last delimiter and `PAD` zeros behind it. At the end of the input the last line does
     /// not count if it is empty, for then there was a delimiter before it.
-    fn build(&self, w: &mut Worker, mut lines: Part, at_end: bool) -> Option<Built> {
-        let text = lines.get::<u8>();
+    fn build(&self, w: &mut Worker, lines: (Part, Range<usize>), at_end: bool) -> Option<Built> {
+        let (mut part, range) = lines;
+        let text = &part.get::<u8>()[range.clone()];
         let end = text.len() - PAD;
         w.ends.clear();
         find_all(&text[..end], self.opts.delimiter, &mut w.ends);
@@ -443,7 +473,7 @@ impl Output<'_> {
             let spans: Vec<ItemSpan> = spans.collect();
             let mut after = before;
             let chunk = self.rewrite(text, &spans, &mut after);
-            let raw = self.opts.ansi.then_some((lines, spans));
+            let raw = Some((part, range, spans));
             return Some(Built { chunk, raw, before, after });
         }
 
@@ -462,7 +492,7 @@ impl Output<'_> {
             non_ascii: non_ascii.freeze(),
             sig: sig.freeze(),
         };
-        let chunk = Chunk::new(lines.freeze(), items.freeze(), Some(meta));
+        let chunk = Chunk::new(part.narrow(range).freeze(), items.freeze(), Some(meta));
         Some(Built { chunk, raw: None, before, after: before })
     }
 
@@ -532,9 +562,17 @@ impl Output<'_> {
                 if b.before != g.style {
                     b.after = g.style;
                     b.chunk = match &mut b.raw {
-                        Some((text, lines)) => self.rewrite(text.get(), lines, &mut b.after),
+                        Some((part, range, lines)) => {
+                            let text = &part.get::<u8>()[range.clone()];
+                            self.rewrite(text, lines, &mut b.after)
+                        }
                         None => self.rewrite(b.chunk.raw(), b.chunk.items(), &mut b.after),
                     };
+                }
+                if let Some((part, ..)) = b.raw
+                    && part.len() == self.full_part
+                {
+                    lock(&self.spare).push(part);
                 }
                 g.style = b.after;
                 any |= !b.chunk.is_empty();
@@ -618,7 +656,7 @@ impl Reader {
                 None => self.can_splice = false,
             }
         }
-        let part = self.arena.part(job.sizes.headroom + job.sizes.block + PAD);
+        let part = job.part(&mut self.arena, job.sizes.block);
         self.fill(job, part, 0)
     }
 
@@ -673,7 +711,9 @@ impl Reader {
                 }
             }
         }
-        let part = self.arena.shorten(part, job.sizes.headroom + got + PAD);
+        if got < block / 2 || !job.opts.rewrites() {
+            part = self.arena.shorten(part, job.sizes.headroom + got + PAD);
+        }
         (Input::Memory(Block { part, len: got, head: None }), end)
     }
 
@@ -714,7 +754,7 @@ impl Reader {
                 Err(e @ (Errno::INVAL | Errno::AGAIN)) => {
                     self.can_splice = e != Errno::INVAL;
                     self.bulk = false;
-                    let mut part = self.arena.part(job.sizes.headroom + block + PAD);
+                    let mut part = job.part(&mut self.arena, block);
                     let text = &mut part.get::<u8>()[job.sizes.headroom..][..got];
                     if let Err(e) = pipe.empty_into(text) {
                         let none = Block { part, len: 0, head: None };

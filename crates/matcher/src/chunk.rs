@@ -98,10 +98,13 @@ fn count_ones(bits: &[u64]) -> usize {
     bits.iter().map(|w| w.count_ones() as usize).sum()
 }
 
-/// What a chunk's items look like to the search. Built on first use.
+/// What the search needs to know about a chunk, apart from its `Meta`. Built on
+/// first use.
 pub struct View {
     /// Length of the longest item.
     longest: usize,
+    /// Items with characters outside ASCII that can match ASCII ones.
+    folds: Vec<u64>,
     /// With `--nth`, one chunk per range, with the same items reduced to what
     /// that range selects.
     fields: Vec<Arc<Chunk>>,
@@ -109,8 +112,19 @@ pub struct View {
 
 impl View {
     pub fn new(chunk: &Chunk, query: &Query) -> View {
-        let opts = &query.config.opts;
         let longest = chunk.items().iter().map(|s| s.len).max().unwrap_or(0) as usize;
+        let non_ascii = &chunk.meta().non_ascii;
+        let mut folds = vec![0; non_ascii.len()];
+        for_each_bit(non_ascii, |i| {
+            let mut text = chunk.text(i);
+            while !text.is_empty() {
+                let (c, n) = chars::decode_one(text);
+                folds[i / 64] |= (chars::may_become_ascii(c) as u64) << (i % 64);
+                text = &text[n..];
+            }
+        });
+
+        let opts = &query.config.opts;
         let mut parts: Vec<ChunkBuilder> = opts.nth.iter().map(|_| ChunkBuilder::new()).collect();
         if !parts.is_empty() {
             let mut fields = Vec::new();
@@ -123,11 +137,12 @@ impl View {
             }
         }
         let build = |b| Store::new().push(b);
-        View { longest, fields: parts.into_iter().map(build).collect() }
+        View { longest, folds, fields: parts.into_iter().map(build).collect() }
     }
 
     pub fn bytes(&self) -> usize {
-        self.fields.iter().map(|c| c.raw().len() + c.len() * 24).sum::<usize>() + size_of::<View>()
+        let fields: usize = self.fields.iter().map(|c| c.raw().len() + c.len() * 24).sum();
+        size_of::<View>() + self.folds.len() * 8 + fields
     }
 
     /// Whether a kernel can deal with every item of the chunk.
@@ -254,7 +269,8 @@ fn search_sets(
             for (i, (&all, &wanted)) in known.bits.iter().zip(&w.matched).enumerate() {
                 for_each_bit(&[wanted], |bit| {
                     let rank = rank + (all & ((1 << bit) - 1)).count_ones() as usize;
-                    w.total[i * 64 + bit] += known.scores[rank] as i32;
+                    // There are no scores if the terms are inverse.
+                    w.total[i * 64 + bit] += known.scores.get(rank).map_or(0, |&s| s as i32);
                 });
                 rank += all.count_ones() as usize;
             }
@@ -357,6 +373,7 @@ fn search_term(
             set_score[i] = score.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         }
     };
+    let sieve = &t.sieves[needle];
     let needle = t.term.needles().nth(needle)?;
     let fits = |item: usize| fits_v2(text.items()[item].len as usize, needle.text.len());
 
@@ -383,28 +400,30 @@ fn search_term(
         }
         Fast::Single => ascii_left = true,
     }
+    let sigs = &text.meta().sig;
     for i in 0..left.len() {
         let ascii = if ascii_left { left[i] & !non_ascii[i] } else { 0 };
         let wide = left[i] & non_ascii[i];
-        if ascii | wide != 0 && cancel.is_cancelled() {
-            return None;
-        }
         for_each_bit(&[ascii], |bit| {
             let item = i * 64 + bit;
-            let done = matches!(t.fast, Fast::Kernel(_)) && fits(item);
-            if !done && let Some(m) = algo.find(text.text(item), &needle, None, &mut w.item.algo) {
+            let skip = matches!(t.fast, Fast::Kernel(_)) && fits(item) || cancel.is_cancelled();
+            if !skip && let Some(m) = algo.find(text.text(item), &needle, None, &mut w.item.algo) {
                 hit(item, m.score, left);
             }
         });
         for_each_bit(&[wide], |bit| {
             let item = i * 64 + bit;
+            let folds = view.folds[i] >> bit & 1 == 1;
+            if cancel.is_cancelled() || !sieve.passes(text.text(item), sigs[item], folds) {
+                return;
+            }
             chars::decode(text.text(item), &mut w.item.runes);
             if let Some(m) = algo.find(&w.item.runes[..], &needle, None, &mut w.item.algo) {
                 hit(item, m.score, left);
             }
         });
     }
-    Some(())
+    (!cancel.is_cancelled()).then_some(())
 }
 
 /// Rough time to test an item for a term, relative to other kinds of terms.

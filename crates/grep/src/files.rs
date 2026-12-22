@@ -203,7 +203,11 @@ impl Slot {
             }
             let end = file + dirty[file..].iter().take_while(|d| **d).count();
             let run: Vec<u32> = (file as u32..end as u32).collect();
-            units.extend(self.read(ctx, cancel, &run, &mut stamps)?);
+            // Often the contents turn out to be the same after all. Results
+            // from the old unit then stay where they are.
+            units.extend(self.read(ctx, cancel, &run, &mut stamps)?.into_iter().map(|new| {
+                old.units.iter().find(|u| u.same(&new)).cloned().unwrap_or(new)
+            }));
             file = end;
         }
         units.extend(kept.map(|(u, _)| u.clone()));

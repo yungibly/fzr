@@ -316,17 +316,20 @@ impl Loader {
         focus: Option<usize>,
         cancel: &Cancel,
     ) -> io::Result<Option<Doc>> {
+        let mut to_end = false;
         if visible.start > 0 {
             if !facts.reach(source, visible.end, cancel)? {
                 return Ok(None);
             }
             if let Some(total) = facts.total().filter(|&t| t < visible.end) {
                 visible = total.saturating_sub(visible.len())..total;
+                to_end = true;
             }
         }
         let first = visible.start.saturating_sub(WINDOW / 2);
         let enough = visible.end.saturating_add(2 * self.margin());
-        let last = enough.max(first + WINDOW);
+        // A file that grows may have more lines by now than were counted.
+        let last = if to_end { usize::MAX } else { enough.max(first + WINDOW) };
 
         let (from, sure) = facts.before(first);
         let head = if from.line == 0 { head } else { Vec::new() };

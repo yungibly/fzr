@@ -3,7 +3,7 @@
 //! with Latin letters reduced to ASCII. Everything here is about characters
 //! outside ASCII unless it says otherwise.
 use crate::unicode_data::{INFO, LOWER, NORMALIZED};
-use fzr_core::kernel::WHITE;
+use fzr_core::kernel::{UPPER, WHITE};
 
 const HAS_LOWER: u8 = 8;
 const HAS_NORMALIZED: u8 = 16;
@@ -75,10 +75,32 @@ pub fn normalize(c: u32) -> u32 {
     }
 }
 
-/// Whether [`to_lower`] or [`normalize`] could turn `c` into ASCII.
+/// Whether [`to_lower`] and [`normalize`] could turn `c` into ASCII.
 #[inline]
 pub fn may_become_ascii(c: u32) -> bool {
-    info(c) & (HAS_LOWER | HAS_NORMALIZED) != 0
+    c >= 128 && match info(c) {
+        i if i & HAS_NORMALIZED != 0 => true,
+        i => i & HAS_LOWER != 0 && normalize(to_lower(c)) < 128,
+    }
+}
+
+/// The characters outside ASCII whose lowercase form is `c`, except itself.
+fn uppercase_of(c: u32) -> impl Iterator<Item = u32> {
+    LOWER.iter().filter_map(move |&(first, last, delta)| {
+        let upper = c.wrapping_add_signed(-delta);
+        ((first..=last).contains(&upper) && to_lower(upper) == c).then_some(upper)
+    })
+}
+
+/// Whether no other character has the lowercase form `c`.
+pub fn is_only_lowercase_of_itself(c: u32) -> bool {
+    uppercase_of(c).next().is_none()
+}
+
+/// Whether `c` is the lowercase form of capital letters at most, and not of,
+/// say, U+2163, a numeral.
+pub fn is_lowercase_of_capitals(c: u32) -> bool {
+    uppercase_of(c).all(|upper| class(upper) == UPPER)
 }
 
 /// Decodes the character at the start of `b`, which must not be empty.
@@ -189,7 +211,9 @@ mod tests {
     }
 
     /// Narrowing a search relies on this: a letter that normalises to a
-    /// character without a lowercase form still does so once lowercased.
+    /// character without a lowercase form still does so once lowercased. And
+    /// lowercasing anything but capitals makes no difference to what is ASCII
+    /// in the end.
     #[test]
     fn lowercasing_keeps_normalised_lowercase() {
         for c in 128..0x110000 {
@@ -197,10 +221,19 @@ mod tests {
             if n < 128 && to_lower(n) == n {
                 assert_eq!(normalize(to_lower(c)), n, "{c:x}");
             }
-            if to_lower(c) < 128 || normalize(to_lower(c)) < 128 {
-                assert!(may_become_ascii(c), "{c:x}");
+            assert_eq!(may_become_ascii(c), n < 128 || normalize(to_lower(c)) < 128, "{c:x}");
+            if class(c) != UPPER && normalize(to_lower(c)) < 128 {
+                assert_eq!(normalize(to_lower(c)), n, "{c:x}");
             }
         }
+    }
+
+    #[test]
+    fn lowercase_of() {
+        let only = |c: char| is_only_lowercase_of_itself(c as u32);
+        assert!(only('日') && only('\u{301}') && !only('ß') && !only('é') && !only('ж'));
+        let capitals = |c: char| is_lowercase_of_capitals(c as u32);
+        assert!(capitals('日') && capitals('é') && capitals('ж') && !capitals('ⅳ') && !capitals('ⓐ'));
     }
 
     #[test]

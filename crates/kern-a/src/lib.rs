@@ -13,10 +13,13 @@ mod tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-use engine::{Buffers, MAX_COLUMNS, Row};
+use engine::{Buffers, Engine, Row, SHORT};
 use fzr_core::kernel::*;
 use fzr_core::{Chunk, ItemSpan, chunk::signature_bit};
 use plan::Plan;
+use simd::{Simd, Task};
+use std::marker::PhantomData;
+use std::ops::Range;
 
 /// An instruction set the engine is compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,14 +77,7 @@ pub struct Kernel {
 
 /// Buffers for [`Kernel`]; they grow with the longest items seen.
 #[derive(Default)]
-pub struct Scratch {
-    rows: Vec<Row>,
-    sorted: Vec<Row>,
-    buffers: Buffers,
-}
-
-/// Items up to this length are matched whole.
-const SHORT: usize = 1024;
+pub struct Scratch(Buffers);
 
 impl Kernel {
     /// Uses `isa` even if there is a faster one. Panics if the CPU lacks it.
@@ -114,16 +110,15 @@ impl FuzzyKernel for Kernel {
         scratch: &mut Scratch,
         out: &mut Vec<Hit>,
     ) {
-        // SAFETY: `with_isa` made sure that the CPU has the features which the
-        // functions called here are compiled for.
+        // SAFETY: `with_isa` made sure that the CPU has the instruction set.
         unsafe {
             match self.isa {
                 #[cfg(target_arch = "x86_64")]
-                Isa::Avx512 => run_avx512(self, chunk, candidates, scratch, out),
+                Isa::Avx512 => run::<x86::Avx512>(self, chunk, candidates, scratch, out),
                 #[cfg(target_arch = "x86_64")]
-                Isa::Avx2 => run_avx2(self, chunk, candidates, scratch, out),
+                Isa::Avx2 => run::<x86::Avx2>(self, chunk, candidates, scratch, out),
                 #[cfg(target_arch = "x86_64")]
-                Isa::Sse41 => run_sse41(self, chunk, candidates, scratch, out),
+                Isa::Sse41 => run::<x86::Sse41>(self, chunk, candidates, scratch, out),
                 #[cfg(target_arch = "aarch64")]
                 Isa::Neon => run::<neon::Neon>(self, chunk, candidates, scratch, out),
                 _ => run::<portable::Portable>(self, chunk, candidates, scratch, out),
@@ -132,164 +127,144 @@ impl FuzzyKernel for Kernel {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,bmi1,bmi2,popcnt")]
-fn run_avx512(k: &Kernel, c: &Chunk, cand: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
-    // SAFETY: this function's features are what the type needs.
-    unsafe { run::<x86::Avx512>(k, c, cand, s, out) }
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,bmi2,popcnt")]
-fn run_avx2(k: &Kernel, c: &Chunk, cand: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
-    // SAFETY: as above.
-    unsafe { run::<x86::Avx2>(k, c, cand, s, out) }
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse4.1")]
-fn run_sse41(k: &Kernel, c: &Chunk, cand: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
-    // SAFETY: as above.
-    unsafe { run::<x86::Sse41>(k, c, cand, s, out) }
-}
-
-#[inline(always)]
-unsafe fn run<S: simd::Simd>(
-    k: &Kernel,
+unsafe fn run<S: Simd>(
+    kernel: &Kernel,
     chunk: &Chunk,
     candidates: Option<&[u64]>,
     scratch: &mut Scratch,
     out: &mut Vec<Hit>,
 ) {
-    let Scratch { rows, sorted, buffers } = scratch;
-    let (items, meta, m) = (chunk.items(), chunk.meta(), k.pattern.bytes.len());
-    let any_dead = chunk.dead_count() > 0;
-    let start = k.plan.as_ref().map_or(0, |p| p.before_class[k.pattern.tables.initial as usize]);
-    buffers.start(items.len());
-    rows.clear();
-    // How many rows have each length.
-    let mut count = [0u32; SHORT + 1];
-    let (mut longest, mut long) = (0, 0);
-    for (w, sigs) in meta.sig.chunks(64).enumerate() {
-        let mut bits = match sigs.try_into() {
-            // SAFETY: the caller vouches for S.
-            Ok(sigs) => unsafe { S::supersets(sigs, k.signature) },
-            Err(_) => {
-                let has = |s: &u64| u64::from(k.signature & !s == 0);
-                sigs.iter().rev().fold(0, |r, s| r << 1 | has(s))
-            }
-        };
-        bits &= !meta.non_ascii[w] & candidates.map_or(!0, |c| c[w]);
-        while bits != 0 {
-            let i = w * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let ItemSpan { off, len } = items[i];
-            if (len as usize) < m || any_dead && chunk.is_dead(i) {
-                continue;
-            }
-            let mut row = Row { off, len, item: i as u32, before: start.into() };
-            if len as usize > SHORT || k.plan.is_none() {
-                match long_item(k, chunk.text(i)) {
-                    Long::Miss => continue,
-                    Long::Score(s) => {
-                        buffers.scores[i] = s;
-                        buffers.found[i / 64] |= 1 << (i % 64);
-                        continue;
-                    }
-                    Long::Window { from, len, before } => {
-                        row.off += from;
-                        row.len = len;
-                        if let Some(b) = before {
-                            row.before = b.into();
-                        }
-                        long += usize::from(len as usize > SHORT);
+    let Some(plan) = &kernel.plan else {
+        return run_scalar(kernel, chunk, candidates, out);
+    };
+    let task = Run { kernel, plan, chunk, candidates, scratch, out, s: PhantomData::<S> };
+    // SAFETY: the caller vouches for S.
+    unsafe { S::enter(task) }
+}
+
+struct Run<'a, S> {
+    kernel: &'a Kernel,
+    plan: &'a Plan,
+    chunk: &'a Chunk,
+    candidates: Option<&'a [u64]>,
+    scratch: &'a mut Scratch,
+    out: &'a mut Vec<Hit>,
+    s: PhantomData<S>,
+}
+
+impl<S: Simd> Task for Run<'_, S> {
+    type Out = ();
+    #[inline(always)]
+    unsafe fn run(self) {
+        let Run { kernel, plan, chunk, candidates, scratch, out, .. } = self;
+        let (items, meta) = (chunk.items(), chunk.meta());
+        let any_dead = chunk.dead_count() > 0;
+        let mut engine = Engine::<S>::new(plan, chunk.raw(), items.len(), &mut scratch.0);
+        for (w, sigs) in meta.sig.chunks(64).enumerate() {
+            let mut bits = match sigs.try_into() {
+                // SAFETY: the caller vouches for S.
+                Ok(sigs) => unsafe { S::supersets(sigs, kernel.signature) },
+                Err(_) => {
+                    let has = |s: &u64| u64::from(kernel.signature & !s == 0);
+                    sigs.iter().rev().fold(0, |r, s| r << 1 | has(s))
+                }
+            };
+            bits &= !meta.non_ascii[w] & candidates.map_or(!0, |c| c[w]);
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let ItemSpan { off, len } = items[i];
+                if (len as usize) < plan.pattern.len() || any_dead && chunk.is_dead(i) {
+                    continue;
+                }
+                if len as usize <= SHORT {
+                    // SAFETY: the caller vouches for S.
+                    unsafe { engine.add(off, len, i as u32) };
+                    continue;
+                }
+                match long_item(kernel, plan, chunk.text(i)) {
+                    None => {}
+                    Some(Long::Score(s)) => engine.put(i, s),
+                    Some(Long::Window { from, len, before }) => {
+                        engine.add_long(Row { off: off + from, len, item: i as u32, before });
                     }
                 }
             }
-            if row.len as usize <= SHORT {
-                count[row.len as usize] += 1;
-                longest = longest.max(row.len as usize);
-            }
-            rows.push(row);
         }
+        // SAFETY: the caller vouches for S.
+        unsafe { engine.finish(out) };
     }
-    let Some(plan) = &k.plan else {
-        buffers.hits(out);
-        return;
-    };
-    // Counting sort by length; the long ones follow at the end.
-    let mut at = 0;
-    for c in &mut count[..=longest] {
-        at += std::mem::replace(c, at);
-    }
-    if sorted.len() < rows.len() {
-        sorted.resize(rows.len(), Row::default());
-    }
-    let short = at as usize;
-    for r in rows.iter() {
-        let slot = if r.len as usize <= SHORT { &mut count[r.len as usize] } else { &mut at };
-        sorted[*slot as usize] = *r;
-        *slot += 1;
-    }
-    if long > 0 {
-        sorted[short..rows.len()].sort_unstable_by_key(|r| r.len);
-    }
-    // SAFETY: the caller vouches for S.
-    unsafe { engine::score::<S>(plan, chunk.raw(), &sorted[..rows.len()], buffers) };
-    buffers.hits(out);
 }
 
+/// For patterns that [`Plan`] does not support.
+fn run_scalar(k: &Kernel, chunk: &Chunk, candidates: Option<&[u64]>, out: &mut Vec<Hit>) {
+    let meta = chunk.meta();
+    for (i, &sig) in meta.sig.iter().enumerate() {
+        let has = |b: &[u64]| b[i / 64] >> (i % 64) & 1 == 1;
+        if k.signature & !sig != 0 || has(&meta.non_ascii) || !candidates.is_none_or(has) {
+            continue;
+        }
+        let text = chunk.text(i);
+        if chunk.is_dead(i) || k.pattern.first_match(text).is_none() {
+            continue;
+        }
+        if let Some(score) = reference_score(&k.pattern, text) {
+            out.push(Hit { item: i as u32, score });
+        }
+    }
+}
+
+/// How an item longer than [`SHORT`] matches.
 enum Long {
-    Miss,
     Score(u16),
-    /// The match lies in these bytes. `before` stands for the character ahead
-    /// of them, if there is one.
-    Window { from: u32, len: u32, before: Option<u8> },
+    /// The match lies in these bytes, which `before` precedes.
+    Window { from: u32, len: u32, before: u8 },
 }
 
-/// Deals with an item that is too long to be matched whole, or for which
-/// there is no plan.
 #[cold]
-fn long_item(k: &Kernel, text: &[u8]) -> Long {
+fn long_item(k: &Kernel, plan: &Plan, text: &[u8]) -> Option<Long> {
     let p = &k.pattern;
-    let find = |c: u8, t: &[u8]| {
-        if !p.case_sensitive && c.is_ascii_lowercase() {
-            memchr::memchr2(c, c.to_ascii_uppercase(), t)
-        } else {
-            memchr::memchr(c, t)
-        }
-    };
-    let rfind = |c: u8, t: &[u8]| {
-        if !p.case_sensitive && c.is_ascii_lowercase() {
-            memchr::memrchr2(c, c.to_ascii_uppercase(), t)
-        } else {
-            memchr::memrchr(c, t)
-        }
-    };
-    let (mut first, mut at) = (None, 0);
-    for &c in &p.bytes {
-        let Some(i) = find(c, &text[at..]) else { return Long::Miss };
-        first.get_or_insert(at + i);
-        at += i + 1;
-    }
-    let from = first.unwrap_or(0);
+    let first = p.first_match(text)?;
     let m = p.bytes.len();
     if text.len() * m > V2_MAX_CELLS || m > V2_MAX_PATTERN {
-        // The greedy algorithm: the shortest match that ends first.
-        let mut start = at;
-        for &c in p.bytes.iter().rev() {
-            start = rfind(c, &text[..start]).expect("found above");
-        }
-        return Long::Score(score_greedy(p, text, start, at));
+        // The greedy algorithm takes the shortest match that ends first.
+        let start = p.bytes.iter().rev().try_fold(first.end, |end, &c| p.rfind(c, &text[..end]))?;
+        return Some(Long::Score(score_greedy(p, text, start, first.end)));
     }
-    let end = rfind(p.bytes[m - 1], text).expect("found above") + 1;
-    match &k.plan {
-        Some(plan) if end - from <= MAX_COLUMNS => Long::Window {
-            from: from as u32,
-            len: (end - from) as u32,
-            before: (from > 0).then(|| {
-                plan.before_class[p.tables.class[text[from - 1] as usize] as usize]
-            }),
-        },
-        _ => Long::Score(reference_score(p, text).expect("found above")),
+    let from = first.start;
+    let end = p.rfind(p.bytes[m - 1], text)? + 1;
+    let class = if from == 0 { p.tables.initial } else { p.tables.class[text[from - 1] as usize] };
+    let before = plan.before_class[class as usize];
+    Some(Long::Window { from: from as u32, len: (end - from) as u32, before })
+}
+
+/// Fast searches for single characters of a pattern.
+trait Find {
+    fn find(&self, c: u8, text: &[u8]) -> Option<usize>;
+    fn rfind(&self, c: u8, text: &[u8]) -> Option<usize>;
+    /// From the first pattern character's first occurrence to the end of the
+    /// first match.
+    fn first_match(&self, text: &[u8]) -> Option<Range<usize>>;
+}
+impl Find for FuzzyPattern {
+    fn find(&self, c: u8, text: &[u8]) -> Option<usize> {
+        if !self.case_sensitive && c.is_ascii_lowercase() {
+            memchr::memchr2(c, c.to_ascii_uppercase(), text)
+        } else {
+            memchr::memchr(c, text)
+        }
+    }
+    fn rfind(&self, c: u8, text: &[u8]) -> Option<usize> {
+        if !self.case_sensitive && c.is_ascii_lowercase() {
+            memchr::memrchr2(c, c.to_ascii_uppercase(), text)
+        } else {
+            memchr::memrchr(c, text)
+        }
+    }
+    fn first_match(&self, text: &[u8]) -> Option<Range<usize>> {
+        let start = self.find(self.bytes[0], text)?;
+        let rest = |at, &c| Some(at + self.find(c, &text[at..])? + 1);
+        Some(start..self.bytes[1..].iter().try_fold(start + 1, rest)?)
     }
 }
 

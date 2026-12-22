@@ -1,0 +1,488 @@
+==> a.rs
+‹c://! Docs›
+‹p:#![allow(dead_code)]›
+‹k:use› std::io::{‹k:self›, ‹t:Read›};
+‹c:/* outer /* nested */ still */›
+‹p:#[derive(Debug, Clone)]›
+‹k:pub› ‹k:struct› ‹t:Foo›<‹v:'a›, ‹t:T›: ‹t:Send›> { name: &‹v:'a› ‹t:str›, n: [‹t:u8›; ‹n:4›] }
+‹k:impl›<‹v:'a›> ‹t:Foo›<‹v:'a›> {
+    ‹k:pub› ‹k:async› ‹k:fn› ‹f:new›(x: ‹t:u32›) -> ‹t:Self› { ‹k:let› c = ‹s:'x'›; ‹k:let› q = ‹s:'›‹e:\'›‹s:'›; ‹k:let› l = ‹v:'label›: ‹k:loop› { ‹k:break› ‹v:'label›; }; }
+    ‹k:fn› ‹f:raw›() { ‹k:let› s = ‹s:r#"a "quoted" \n thing"#›; ‹p:println!›(‹s:"{} {:?}"›, s, ‹s:b"›‹e:\x00\u{1F600}›‹s:"›); }
+}
+‹k:const› ‹C:MAX_LEN›: ‹t:usize› = ‹n:1_000u64› ‹k:as› ‹t:usize› + ‹n:0xff› + ‹n:1.5e-3› + ‹n:1›..=‹n:2›;
+‹k:let› t = ‹s:r##"multi›
+‹s:line "# still›
+‹s:"##›; x.r#type = ‹n:3›; ‹k:let› r#fn = foo.‹k:await›?; v.‹f:iter›().‹f:map›(|x| x.‹f:len›()).‹f:collect›::<‹t:Vec›<_>>();
+‹s:"a string ›‹e:\›
+‹s: continued"›; ‹k:macro_rules›! m { () => {} }
+‹k:let› a = ‹s:'›‹e:\'›‹s:'›; ‹k:let› r#type = ‹s:b'›‹e:\\›‹s:'›; ‹f:f›(‹n:1›.‹f:max›(‹n:2›), ‹n:2.0f32›, ‹n:1›..‹n:3›); ‹s:'›‹e:\u{1F600}›‹s:'›; ‹s:' '›; ‹s:'é'›; &‹v:'static› ‹t:str›; x ‹k:as› ‹t:u8› % ‹n:3›
+‹p:#[deprecated›(note = ‹s:"a]›
+‹s:  b"›)]
+‹k:fn› ‹f:f›() {}
+‹p:#[doc = "a]b"]› ‹k:struct› ‹t:A›;
+==> a.go
+‹k:package› main
+‹k:import› ( ‹s:"fmt"›; ‹s:"os"› )
+‹k:type› ‹t:Foo› ‹k:struct› { A ‹t:int› ‹s:`json:"a"`› }
+‹k:func› (f *Foo) ‹f:Bar›(x ...string) (err ‹t:error›) { ‹k:go› ‹k:func›() { ch <- ‹s:'a'› }(); ‹k:return› ‹C:nil› }
+‹k:var› s = ‹s:`raw \n›
+‹s:string`›; ‹k:const› N = ‹C:iota› + ‹n:0x1p-2›
+‹k:for› i := ‹k:range› xs { fmt.‹f:Printf›(‹s:"%d›‹e:\n›‹s:"›, i) }
+==> a.c
+‹p:#include› ‹s:<stdio.h>›
+‹p:#include› ‹s:"foo.h"›
+‹p:#define› ‹f:MAX›(a, b) ((a) > (b) ? (a) : (b))
+‹p:#  define› ‹C:BUF› ‹n:1024›
+‹p:#ifdef› __linux__
+‹p:#error› ‹s:"no # here"›
+‹k:static› ‹k:const› ‹k:struct› ‹t:foo_ops› ops = { .open = my_open, .n = ‹n:10UL› };
+‹c:/* multi›
+‹c:   line */› ‹t:int› ‹f:main›(‹t:int› argc, ‹t:char› **argv) { ‹k:return› ‹f:printf›(‹s:"%s›‹e:\n\0›‹s:"›, argv[‹n:0›]) + ‹s:'›‹e:\'›‹s:'› + ‹s:'a'›; }
+‹k:typedef› ‹t:uint32_t› ‹t:my_t›; ‹t:char› *s = ‹s:"cont›‹e:\›
+‹s:inued"›; ‹s:L"wide"›; ‹k:goto› out; out: x->y = ‹C:NULL›;
+==> a.cpp
+‹p:#pragma› ‹s:once›
+‹k:namespace› ‹t:foo›::bar { ‹k:template› <‹k:typename› ‹t:T›> ‹k:class› ‹t:Baz› ‹k:final› : ‹k:public› ‹t:Base›<‹t:T›> { }; }
+‹k:auto› s = ‹s:R"(raw "x" \n)"›; ‹k:auto› t = ‹s:R"tag(multi›
+‹s:)" not yet›
+‹s:)tag"› + ‹s:u8"x"›s; std::‹t:vector›<‹t:int›> v{‹n:1'000'000›, ‹n:0x1›.‹n:8p3›};
+[[nodiscard]] ‹k:constexpr› ‹k:auto› ‹f:f›() ‹k:noexcept› -> ‹k:decltype›(x) { ‹k:return› ‹k:static_cast›<‹t:int›>(‹n:1.f›); } ‹c:// c›
+==> a.m
+‹p:#import› ‹s:<Foundation/Foundation.h>›
+‹p:@interface› ‹t:Foo› : ‹t:NSObject› <‹t:Bar›>
+‹p:@property› (‹k:nonatomic›, ‹k:strong›) ‹t:NSString› *x;
+- (‹t:void›)f:(‹t:int›)a { [‹k:self› g:@‹s:"str"› h:‹C:YES›]; } ‹p:@end›
+==> a.swift
+‹k:import› ‹t:Foo›
+‹p:@objc› ‹k:public› ‹k:final› ‹k:class› ‹t:A›: ‹t:B› { ‹k:let› s = ‹s:"a ›‹e:\(x)›‹s: ›‹e:\n›‹s:"›; ‹k:func› ‹f:f›<‹t:T›>(_ a: ‹t:Int›?) ‹k:throws› -> ‹t:String› { ‹k:guard› ‹k:let› x = a ‹k:else› { ‹k:return› ‹s:#"raw \n"#› }; ‹p:#if› ‹t:DEBUG›
+‹c:/* a /* b */ c */› ‹k:let› m = ‹s:"""›
+‹s:  multi›
+‹s:  """› } }
+==> a.zig
+‹k:const› std = ‹p:@import›(‹s:"std"›); ‹c:// c›
+‹k:pub› ‹k:fn› ‹f:main›() !‹t:void› { ‹k:const› x: ‹t:u8› = ‹s:'a'›; ‹k:const› s = ‹s:\\multi›
+    ; ‹k:return› ‹k:error›.‹t:Foo›; }
+==> a.nim
+‹k:import› os ‹c:# c›
+‹k:proc› ‹f:f›*(x: ‹t:int›): ‹t:string› = result = ‹s:"a›‹e:\n›‹s:"› & ‹s:r"raw"› ‹c:#[ block ]#›
+==> a.java
+‹k:package› a.b; ‹k:import› java.util.*;
+‹p:@Override› ‹k:public› ‹k:final› ‹k:class› ‹t:A›<‹t:T›> ‹k:extends› ‹t:B› ‹k:implements› ‹t:C› { ‹k:private› ‹k:static› ‹k:final› ‹t:int› ‹C:MAX› = ‹n:1L›;
+  ‹p:@SuppressWarnings›(‹s:"x"›) ‹t:void› ‹f:f›(‹t:String›... s) ‹k:throws› ‹t:E› { ‹k:new› ‹f:Foo›().‹f:bar›(‹s:'c'›); ‹t:var› t = ‹s:"""›
+‹s:    text "block"›
+‹s:    """›; } }
+==> a.kt
+‹k:data› ‹k:class› ‹t:A›(‹k:val› x: ‹t:Int› = ‹n:1›) : ‹f:B›() { ‹k:fun› ‹f:f›(): ‹t:String› = ‹s:"a ›‹e:$x›‹s: ›‹e:${y.z}›‹s: ›‹e:\n›‹s:"› ; ‹k:companion› ‹k:object› { ‹k:const› ‹k:val› ‹t:N› = ‹n:1L› } }
+‹p:@Test› ‹k:fun› ‹f:g›() { ‹k:val› r = ‹s:"""raw ›‹e:$x›‹s: "q" """›; ‹k:when› (x) { ‹k:is› ‹t:Foo› -> ‹s:'c'› } }
+==> a.scala
+‹k:object› ‹t:A› ‹k:extends› ‹t:App› { ‹k:def› ‹f:f›[‹t:T›](x: ‹t:Int›): ‹t:Unit› = ‹f:println›(‹s:s"a ›‹e:$x›‹s: ›‹e:${x + 1}›‹s:"›) ; ‹k:case› ‹k:class› ‹t:B›(a: ‹t:String›) ; ‹k:val› c = ‹s:'c'› ; ‹k:val› s = 'sym }
+==> a.gradle
+plugins { id ‹s:'java'› } ‹c:// c›
+‹k:def› x = ‹s:"a ›‹e:${y}›‹s:"›; task ‹f:foo›(type: ‹t:Bar›) { doLast { println ‹s:'x'› } }
+==> a.cs
+‹p:#region› ‹s:X›
+‹k:namespace› ‹t:A› { ‹k:public› ‹k:class› ‹t:B› : ‹t:C› { [‹t:Attr›] ‹t:string› s = ‹s:@"c:\x ›‹e:""›‹s:q›‹e:""›‹s: "›; ‹t:var› t = ‹s:$"a ›‹e:{b.C}›‹s: ›‹e:{{›‹s:x}} ›‹e:\n›‹s:"›; ‹t:char› c = ‹s:'›‹e:\'›‹s:'›; ‹t:int›? ‹f:F›() => ‹C:null›; } }
+==> a.dart
+‹k:import› ‹s:'package:x/x.dart'›;
+‹k:class› ‹t:A› ‹k:extends› ‹t:B› { ‹k:final› ‹t:String› s = ‹s:'a ›‹e:$x›‹s: ›‹e:${y.z}›‹s:'›; ‹p:@override› ‹t:void› ‹f:f›() ‹k:async› { ‹k:await› ‹f:g›(); } }
+==> a.js
+‹c:#!/usr/bin/env node›
+‹k:import› { a as b } ‹k:from› ‹s:'./x.js'›;
+‹k:const› re = ‹s:/ab+c\/[/]/gi›, d = a / b / c, s = ‹s:`t ›‹e:${x + `nested`}›‹s: ›‹e:\n›
+‹s:more ›‹e:${y}›‹s:`›;
+‹k:export› ‹k:default› ‹k:class› ‹t:A› ‹k:extends› ‹t:B› { ‹k:static› #p = ‹n:1n›; ‹k:get› ‹f:x›() { ‹k:return› ‹k:this›.#p; } }
+‹k:async› ‹k:function›* ‹f:gen›(a, ...b) { ‹k:yield›* ‹f:foo›(a => a?.b ?? ‹C:null›); }
+‹k:const› $el = ‹f:$›(‹s:'div'›); ‹k:if› (x) ‹k:return› ‹s:/re/›.‹f:test›(y); ‹c:// done›
+‹k:let› t = ‹s:'it›‹e:\'›‹s:s'›, u = ‹s:"a"›, ‹C:MAX_N› = ‹n:0b101›; ‹c:// don't›
+==> b.jsx
+<a>x</a>;
+‹k:const› y = <b>‹n:1›</b>, z = a /b/ c;
+==> a.ts
+‹k:interface› ‹t:Foo›<‹t:T› ‹k:extends› ‹t:object›> { ‹k:readonly› x: ‹t:number›; y?: ‹t:string›[]; }
+‹k:type› ‹t:Fn› = (a: ‹t:unknown›) => ‹t:Promise›<‹k:void›>;
+‹p:@Component›({ selector: ‹s:'app'› })
+‹k:export› ‹k:abstract› ‹k:class› ‹t:C› ‹k:implements› ‹t:Foo›<‹t:any›> { ‹k:private› ‹f:constructor›(‹k:public› a: ‹t:string›) { ‹k:super›(); } }
+‹k:enum› ‹t:Color› { ‹t:Red› = ‹n:1› } ‹k:declare› ‹k:module› ‹s:"x"› { }
+==> a.py
+‹c:#!/usr/bin/env python3›
+‹s:"""Module›
+‹s:docstring"""›
+‹k:import› os.path ‹k:as› p
+‹p:@functools.wraps›(fn)
+‹k:class› ‹t:Foo›(‹t:Bar›):
+    ‹k:def› ‹f:__init__›(‹C:self›, x: ‹t:int› = ‹n:3›) -> ‹C:None›:
+        ‹C:self›.x = ‹s:f"›‹e:{x!r:>10}›‹s: ›‹e:{{›‹s:literal}} ›‹e:{self.y['a']}›‹s:"› + ‹s:r'\d+\''› + ‹s:b"›‹e:\x00›‹s:"› + ‹s:rb'''raw›
+‹s:bytes'''› 
+        ‹k:if› x ‹k:is› ‹C:None› ‹k:and› ‹C:True›: ‹k:raise› ‹f:ValueError›(‹s:'no "x"'›)  ‹c:# note›
+        ‹k:return› ‹n:0x1F› + ‹n:1_000› + ‹n:3.14e-10› + ‹n:5j›
+‹k:async› ‹k:def› ‹f:main›(): ‹k:await› ‹f:run›(‹n:1› @ m)
+‹f:print›(‹s:"tab›‹e:\t\N›‹s:{DASH}"›)
+match = re.‹f:match›(p)
+‹k:match› x:
+    ‹k:case› ‹n:1›: ‹t:type›(x)
+==> a.rb
+‹k:require› ‹s:'set'›
+‹k:class› ‹t:Foo›::‹t:Bar› < ‹t:Baz›
+  ‹k:attr_accessor› ‹C::name›, :‹s:"quoted"›
+  ‹k:def› ‹k:self›.‹f:call!›(x, key: ‹n:1›) = ‹v:@x› ||= {a: ‹n:1›, ‹s:"b"› => ‹C::c›}
+  s = ‹s:"in ›‹e:#{x + "y"}›‹s: ›‹e:\n›‹s:"› + ‹s:'raw'› + ‹s:%w[a b]›.‹f:join›(‹s:","›) + ‹s:%q(nested (parens))›
+  puts ‹e:<<~EOS›.strip, x << ‹n:1›
+‹s:    here #{doc}›
+  ‹e:EOS›
+  x =~ ‹s:/re[\/]x/i› ? ‹v:$1› : ‹v:@@v›; y = a / b; [‹n:1›, ‹n:2›].each { |i| i.even? && ‹C:nil› }
+‹c:=begin›
+‹c:block›
+‹c:=end›
+  ‹C:CONST› = ‹n:1_000› ‹k:unless› ‹k:defined?›(‹t:X›)
+‹k:end›
+‹k:when› ‹s:?"› ‹k:then› x.‹f:split›(‹s:/=/›, ‹n:2›); re = ‹s:/›
+‹s:  ['"] # x›
+‹s:/›x; [‹C::+›, ‹C::/›, ‹C::[]=]›; ‹s:"a"› =~ ‹s://›; ‹v:$'›
+==> a.pl
+‹c:#!/usr/bin/perl -w›
+‹k:use› strict; ‹k:use› Foo::Bar;
+‹k:my› (‹v:$x›, ‹v:@y›, ‹v:%z›) = ‹v:@_›; ‹k:my› ‹v:$n› = ‹v:$#y› % ‹n:3›;
+‹k:sub› ‹f:foo› { ‹k:my› ‹v:$s› = ‹f:shift›; ‹v:$s› =~ ‹s:s/a\/b/c/g›; ‹v:$s› =~ ‹s:tr{a}{b}›; ‹k:return› ‹v:$z›{key} || ‹s:qw(a b c)›; }
+‹f:print› ‹e:<<"END"› ‹k:if› ‹v:$x› =~ ‹s:m{^/x}i›;
+‹s:text $var›
+‹e:END›
+‹v:$h›->{y}; ‹v:$y› = ‹n:1›; s => ‹n:1›;
+
+‹c:=pod›
+
+‹c:Docs here›
+
+‹c:=cut›
+
+‹k:my› ‹v:$u› = ‹s:"a ›‹e:$x›‹s: ›‹e:\n›‹s:"› . ‹s:'b'›;
+==> a.php
+‹p:<!DOCTYPE› ‹a:html›‹T:>›
+‹T:<p› ‹a:class›=‹s:"x"›‹T:>›Hi ‹e:&amp;› ‹p:<?=› ‹v:$name› ‹p:?>›‹T:</p>›
+‹p:<?php›
+‹k:namespace› ‹t:App›\‹t:Models›;
+‹p:#[Attr(1)]›
+‹k:final› ‹k:class› ‹t:A› ‹k:extends› ‹t:B› { ‹k:public› ‹k:function› ‹f:f›(‹t:int› ‹v:$x›): ?‹t:string› { ‹k:return› ‹s:"v {›‹e:$x›‹s:['a']} ›‹e:$y›‹s: ›‹e:\n›‹s:"› . ‹s:'raw'›; } }
+‹c:# comment›
+‹v:$s› = ‹e:<<<EOT›
+‹s:heredoc $x›
+‹e:EOT›; ‹c:// c›
+‹k:foreach› (‹v:$a› ‹k:as› ‹v:$k› => ‹v:$v›) { ‹k:echo› ‹f:strlen›(‹v:$v›); }
+‹p:?>›
+‹T:<b>›done‹T:</b>›
+==> a.lua
+‹k:local› x = ‹s:[==[ long ]] still›
+‹s:]==]› ‹c:-- c›
+‹c:--[[ block›
+‹c:comment ]]› ‹k:function› ‹f:foo›.‹f:bar›(a, ...) ‹k:return› #a .. ‹s:"s›‹e:\n›‹s:"› ‹k:end›
+‹k:if› x ~= ‹C:nil› ‹k:then› ‹f:print›(x[‹n:1›], ‹n:0x1F›, t[i]) ‹k:end›
+==> a.r
+f <- ‹k:function›(x, ...) { ‹k:if› (‹f:is.null›(x)) ‹C:TRUE› ‹k:else› x$y[‹n:1›] } ‹c:# c›
+==> a.jl
+‹k:function› ‹f:f›(x::‹t:Int›)::‹t:String› ‹c:# c›
+  y = x' + ‹n:1›; ‹s:"a ›‹e:$x›‹s: ›‹e:$(y)›‹s:"›; ‹p:@assert› ‹C:true›; ‹s:'c'›; ‹C::sym›; a:b ‹c:#= x =#› ‹k:end›
+==> b.m
+‹c:% comment›
+‹k:function› ‹f:y› = ‹f:f›(x)
+  y = x' * ‹n:2›; s = ‹s:'it›‹e:''›‹s:s'›; ‹f:disp›(‹s:"a"›); ‹c:%{›
+  ‹k:if› x == ‹n:1›, ‹k:end›
+‹k:end›
+==> a.hs
+‹p:{-# LANGUAGE GADTs #-}›
+‹k:module› ‹t:Main› ‹k:where›
+‹k:import› ‹k:qualified› ‹t:Data›.‹t:Map› ‹k:as› ‹t:M›
+‹c:-- | doc›
+‹f:main› :: ‹t:IO› ()
+‹f:main› = ‹k:do› { ‹k:let› x' = ‹s:'a'›; putStrLn $ ‹s:"hi›‹e:\n›‹s:"› ++ show ‹n:1.5› } ‹c:-- c›
+‹k:data› ‹t:T› a = ‹t:A› | ‹t:B› { f :: ‹t:Int› } ‹k:deriving› (‹t:Show›) ‹c:{- n {- m -} -}›
+‹f:a› --> b
+==> a.ml
+‹k:let› ‹k:rec› f (x : 'a ‹t:list›) = ‹k:match› x ‹k:with› [] -> ‹n:0› | _ :: t -> ‹n:1› + f t ‹c:(* c (* n *) *)›
+‹k:module› ‹t:M› = ‹k:struct› ‹k:type› ‹t:t› = ‹t:Foo› ‹k:of› ‹t:int› ‹k:let› ‹f:c› = ‹s:'c'› ‹k:let› ‹f:s› = ‹s:"x›‹e:\n›‹s:"› ‹k:end›
+==> a.ex
+‹k:defmodule› ‹t:Foo›.‹t:Bar› ‹k:do›
+  ‹p:@moduledoc› ‹s:"""›
+‹s:  Doc ›‹e:#{x}›
+‹s:  """›
+  ‹k:def› ‹f:f›(%{a: ‹n:1›} = m, opts \\ []), ‹k:do›: ‹C::ok› |> ‹t:IO›.‹f:puts›(‹s:"›‹e:#{m}›‹s: x"›)
+  ‹s:~r/ab+/i› ; ‹s:~w(a b)a› ; x = :‹s:"q"› ; a::b
+‹k:end›
+==> a.erl
+‹p:-module(foo).›
+‹f:f›(‹t:X›, _) ‹k:when› ‹t:X› > ‹n:1› -> {‹C:ok›, ‹s:"s~n"›, ‹C:'Atom'›}; ‹c:% c›
+‹f:f›(_, _) -> ‹C:error›.
+==> a.clj
+(‹k:ns› foo.bar (‹C::require› [clojure.string ‹C::as› s]))
+(‹k:defn› ‹f:f› [x & more] (‹k:let› [a ‹n:1›] (‹f:println› ‹s:"hi›‹e:\n›‹s:"› ‹C::kw› a))) ‹c:; c›
+(‹f:f› ‹s:\"› ‹s:#\space› ‹s:"x"›)
+==> a.el
+‹c:;;; x -*- lexical-binding: t -*-›
+(‹k:defun› ‹f:my-fn› (‹f:a› &optional b) ‹s:"Doc."› (‹k:setq› x 'y) (‹f:foo-bar› ‹n:1› ‹C:nil›))
+==> a.sh
+‹c:#!/bin/bash›
+‹k:set› ‹a:-euo› pipefail
+‹v:FOO›=‹s:"a ›‹v:$BAR›‹s: ›‹v:${x:-def}›‹s: ›‹v:$(date +%s)›‹s:"› ; ‹k:export› ‹v:PATH›=‹v:$PATH›:/x
+‹k:if› ‹k:[[› ‹a:-f› ‹s:"›‹v:$1›‹s:"› && ‹v:$x› =~ ^a ‹k:]]›; ‹k:then› ‹f:echo› ‹s:"hi"› | ‹f:grep› ‹a:-v› ‹s:'x y'› >/dev/null ‹n:2›>&‹n:1›; ‹k:fi›
+‹k:for› f ‹k:in› *.txt; ‹k:do› ‹f:cat› ‹e:<<EOF2› > ‹s:"›‹v:$f›‹s:"›; ‹k:done›
+‹s:text ›‹v:$HOME›‹s: `cmd`›
+‹e:EOF2›
+‹k:function› ‹f:foo›() ‹k:{› ‹k:local› ‹v:a›=1; ‹k:return› $((‹n:1› << ‹n:2›)); ‹k:}›
+‹f:bar›() ‹k:{› ‹f:cat› ‹e:<<-'END'›
+‹s:	raw $x›
+	‹e:END›
+‹k:}›
+‹k:case› ‹s:"›‹v:$1›‹s:"› ‹k:in› ‹a:-h›|--help) ‹f:usage›;; *) ‹k:exit› ‹n:1›;; ‹k:esac› ‹c:# end›
+‹f:curl› ‹a:-sSL› \
+  ‹a:--fail› ‹s:"https://x"› && ‹v:FOO›=1 ‹f:make› ‹a:-j4›
+‹f:echo› ‹s:'multi›
+‹s:line'› done
+‹k:if› ‹k:[[› ‹v:$a› == b* || ‹a:-n› ‹v:$c› ‹k:]]›; ‹k:then› ((i++)); ‹f:echo› $((‹n:1› << ‹n:2›)) ‹n:2›>&‹n:1›; ‹k:fi›
+‹k:case› ‹v:$x› ‹k:in›
+  a|b) ‹f:foo› ;;
+  *) ‹f:bar›;;
+‹k:esac›
+‹v:x›=$(‹f:cat› ‹e:<<EOF2›
+‹s:hi›
+‹e:EOF2›
+)
+‹f:foo› ‹s:"›‹v:$(bar "x")›‹s:"› ‹s:'it'"'"'s'›
+‹v:a›=(‹n:1› ‹n:2› ‹n:3›); ‹f:[› ‹a:-z› ‹s:"›‹v:${x[@]}›‹s:"› ] || ‹k:{› ‹f:echo›; ‹k:}›
+‹v:arr›=(
+  one ‹s:"two"›
+  ‹a:--three›
+) ; ‹f:foo›
+a | b) ‹f:x›;;
+  ‹f:foo› bar | baz) ‹c:# end of subst›
+==> a.fish
+‹c:#!/usr/bin/env fish›
+‹k:function› ‹f:foo› ‹a:--description› ‹s:'x'› ‹a:-a› b ‹c:# c›
+  ‹k:set› ‹a:-l› x ‹v:$argv›[1]; ‹k:if› ‹f:test› ‹a:-n› ‹s:"›‹v:$x›‹s:"›; ‹k:and› ‹k:not› ‹f:contains› a#b ‹v:$y›; ‹f:echo› (‹f:date› +%s); ‹k:end›
+  ‹k:for› f ‹k:in› *.c; ‹k:switch› ‹v:$f›; ‹k:case› ‹s:'*.h'›; ‹k:end›; ‹k:end›
+‹k:end›
+==> a.ps1
+‹c:<# block #>› ‹k:function› ‹f:Get-Foo› { ‹k:param›([string]‹v:$Name›) ‹k:if› (‹v:$Name› ‹a:-eq› ‹s:'x'›) { ‹f:Write-Host› ‹s:"a ›‹e:$Name›‹s: `n"› } } ‹c:# c›
+‹f:Get-ChildItem› ‹a:-Path› ‹v:$HOME› ‹a:-Recurse› | ‹f:Where-Object› { ‹v:$_›.Name ‹a:-like› ‹s:"*.txt"› ‹a:-and› ‹v:$x› ‹a:-ne› ‹n:1› } ‹c:# $x-1›
+==> a.bat
+@‹f:echo› ‹C:off›
+‹c:rem comment›
+‹f::label›
+‹k:if› ‹s:"%1"›==‹s:""› ‹k:goto› :eof
+‹k:set› X=‹v:%PATH%›;‹n:1›
+==> a.tcl
+‹k:proc› ‹f:foo› {a} { ‹k:set› x ‹s:"b ›‹e:$a›‹s:"›; ‹k:puts› ‹v:$x› } ‹c:;# c›
+==> Makefile
+‹K:CC› ?= gcc
+‹K:SRCS› := ‹v:$(wildcard src/*.c)› \
+        extra.c
+‹c:# comment›
+‹f:.PHONY›: all clean
+‹f:all›: ‹v:$(OBJS)› lib.a
+	‹m:@›‹f:echo› ‹s:"Building ›‹v:$@›‹s: from ›‹v:$<›‹s:"›
+	‹v:$(CC)› ‹a:-o› ‹v:$@› ‹v:$^› ‹v:$$HOME› && ‹k:for› i ‹k:in› a b; ‹k:do› ‹f:echo› ‹v:$$i›; ‹k:done›
+‹k:ifeq› (‹v:$(DEBUG)›,1)
+‹K:CFLAGS› += -g
+‹k:endif›
+‹k:define› X
+foo ‹v:$(1)›
+‹k:endef›
+‹f:%.o›: %.c ; ‹v:$(CC)› -c ‹v:$<›
+==> Dockerfile
+‹c:# syntax=docker/dockerfile:1›
+‹k:ARG› ‹K:V›=1.2
+‹k:FROM› ‹a:--platform=linux/amd64› rust:‹v:${V}› ‹k:AS› build
+‹k:ENV› ‹K:A›=b ‹K:C›=‹s:"d ›‹v:$V›‹s:"›
+‹k:RUN› ‹f:apt-get› update \
+    ‹c:# comment›
+    && ‹f:apt-get› install ‹a:-y› curl
+‹k:COPY› ‹a:--from=build› /a /b
+‹k:CMD› [‹s:"foo"›, ‹s:"--bar"›]
+‹k:EXPOSE› ‹n:8080›
+==> CMakeLists.txt
+‹f:cmake_minimum_required›(VERSION ‹n:3.10›) ‹c:# c›
+‹k:if›(‹k:NOT› WIN32 ‹k:AND› FOO) ‹f:set›(X ‹s:"›‹e:${Y}›‹s:/a"› ‹v:$ENV›{Z}) ‹k:endif›()
+‹c:#[[ block›
+‹c:]]› ‹f:add_library›(foo STATIC a.c)
+==> a.vim
+‹c:" comment›
+‹k:function!› ‹f:s:Foo›(a) ‹k:abort›
+  ‹k:let› g:x = ‹s:"str"› | ‹k:if› ‹f:exists›(‹s:'b'›) | ‹k:endif›
+‹k:endfunction›
+‹k:nnoremap› <leader>x :‹k:call› ‹f:Foo›()<CR> ‹c:" trailing›
+==> a.nix
+{ pkgs ? ‹f:import› ‹s:<nixpkgs>› {}, ... }:
+‹k:let› x = ‹s:"a ›‹e:${toString 1}›‹s: ›‹e:\n›‹s:"›; ‹k:in› pkgs.stdenv.mkDerivation ‹k:rec› {
+  buildPhase = ‹s:''›
+‹s:    echo ›‹e:${x}›‹s: ›‹e:''$›‹s:{not} "$out"›
+‹s:  ''›;
+  a-b = ‹k:if› ‹C:true› ‹k:then› ‹C:null› ‹k:else› ./foo; ‹c:# c›
+}
+==> a.tf
+‹k:resource› ‹s:"aws_x"› ‹s:"y"› { count = var.n ? ‹n:1› : ‹n:0›
+  name = ‹s:"a-›‹e:${var.x}›‹s:"› ‹c:# c›
+  p = ‹e:<<EOF2›
+‹s:  text›
+‹e:EOF2›
+  for_each = ‹f:toset›([]) }
+==> a.proto
+‹k:syntax› = ‹s:"proto3"›; ‹k:message› ‹t:Foo› { ‹k:repeated› ‹t:string› x = ‹n:1›; } ‹k:service› ‹t:S› { ‹k:rpc› ‹f:Get›(‹t:A›) ‹k:returns› (‹t:B›); } ‹c:// c›
+==> a.graphql
+‹k:type› ‹t:A› ‹k:implements› ‹t:B› ‹p:@key›(fields: ‹s:"id"›) { ‹f:x›(a: ‹t:Int›! = ‹n:1›): [‹t:String›!]! } ‹c:# c›
+‹k:query› ‹f:Q›(‹v:$id›: ‹t:ID›!) { ‹f:a›(id: ‹v:$id›) { ...‹t:F› } }
+==> a.sol
+‹k:contract› ‹t:A› ‹k:is› ‹t:B› { ‹t:mapping›(‹t:address› => ‹t:uint256›) ‹k:public› x; ‹k:function› ‹f:f›() ‹k:external› ‹k:view› ‹k:returns› (‹t:uint›) { ‹k:emit› ‹f:E›(‹n:1› ‹C:ether›); } }
+==> a.sql
+‹c:-- c›
+‹k:SELECT› u.id, ‹f:count›(*) ‹k:AS› n ‹k:FROM› users u ‹k:WHERE› name = ‹s:'it›‹e:''›‹s:s'› ‹k:AND› x ‹k:IS› ‹k:NOT› ‹C:NULL› ‹k:LIMIT› ‹n:10›;
+‹k:create› ‹k:table› ‹s:"t"› (id ‹t:INTEGER› ‹k:PRIMARY› ‹k:KEY›, s ‹t:VARCHAR›(‹n:20›) ‹k:default› ‹s:'x'›); ‹c:/* a›
+‹c:b */› ‹k:CREATE› ‹k:OR› ‹k:REPLACE› ‹k:FUNCTION› ‹f:f›() ‹k:RETURNS› ‹t:int›;
+==> a.S
+‹p:#include› ‹s:"x.h"›
+‹p:.globl› main
+‹f:main›:
+	‹k:mov› ‹C:$1›, ‹v:%eax›  ‹c:# c›
+	‹k:ldr› x0, [sp, #‹n:16›] ‹c:// c2›
+‹f:.Lfoo›:
+	‹p:.ascii› ‹s:"x›‹e:\n›‹s:"›
+==> a.ll
+‹c:; c›
+‹k:define› ‹t:i32› ‹v:@main›(‹t:ptr› ‹v:%x›) { ‹v:%1› = ‹k:add› ‹k:nsw› ‹t:i32› ‹v:%a.b›, ‹n:1›  ‹k:ret› ‹t:i32› ‹n:0› }
+==> a.v
+‹k:module› ‹t:m›(‹k:input› ‹t:wire› clk, ‹k:output› ‹t:reg› [‹n:7›:‹n:0›] q); ‹k:always› @(‹k:posedge› clk) q <= ‹n:8'hFF›; ‹p:`define› X ‹n:1›
+‹k:endmodule› ‹c:// c›
+==> a.vhd
+‹k:architecture› ‹t:rtl› ‹k:of› x ‹k:is› ‹k:begin› q <= ‹s:'1'› ‹k:when› a = ‹s:"00"› ‹k:else› ‹s:x"FF"›; ‹k:end›; ‹c:-- c›
+==> a.f90
+‹k:program› ‹t:main› ‹c:! c›
+  ‹t:integer› :: i; ‹k:if› (i .eq. ‹n:1›) ‹k:print› *, ‹s:'it›‹e:''›‹s:s'›, ‹n:1.0d0›
+‹k:end› ‹k:program›
+==> a.json
+{ ‹K:"key"›: ‹s:"va›‹e:\"›‹s:l›‹e:\n›‹s:"›, ‹K:"n"›: [‹n:1›, -‹n:2.5e3›, ‹C:true›, ‹C:null›], ‹c:// c›
+  ‹K:"nested"›: {‹K:"a"›: {}} }
+==> a.yaml
+‹p:%YAML 1.2›
+‹p:---›
+‹c:# comment›
+‹K:name›: hello world ‹c:# c›
+‹K:on›: [push, ‹s:"pull"›]
+‹K:anchors›: ‹v:&a› {‹K:x›: ‹n:1›, ‹K:y›: ‹C:yes›}
+‹K:ref›: ‹v:*a›
+‹K:list›:
+  ‹m:-› ‹K:name›: x
+    ‹K:run›: ‹m:|›
+      ‹s:echo "$X"›
+      ‹s:# not a comment›
+
+      ‹s:more›
+    ‹K:next›: ‹n:1.5›
+  ‹m:-› ‹K:"quoted key"›: ‹s:'it''s'›
+  ‹m:-› ‹K:plain text›: here
+‹K:folded›: ‹m:>-›
+  ‹s:text›
+‹K:url›: http://x.y/z#frag
+‹K:date›: ‹n:2024-01-02›
+‹K:str›: ‹s:"multi›
+‹s:  line"›
+‹K:tag›: ‹t:!!str› ‹n:1›
+==> a.toml
+‹c:# c›
+‹H:[package]›
+‹K:name› = ‹s:"x"› ‹c:# c›
+‹K:version› = ‹s:"1.0"›
+‹H:[[bin]]›
+‹K:"quoted.key"› = ‹n:1›
+‹K:a.b› = { ‹K:path› = ‹s:"../x"›, ‹K:features› = [‹s:"a"›, ‹s:'b'›], ‹K:opt› = ‹C:true› }
+‹K:date› = ‹n:1979-05-27T07:32:00Z›
+‹K:arr› = [
+  ‹s:"x"›, ‹c:# c›
+  ‹n:2›,
+]
+‹K:s› = ‹s:"""›
+‹s:multi # not›
+‹s:"""›
+==> a.ini
+‹c:; comment›
+‹H:[section "x"]›
+‹K:key› = value ‹c:# c›
+‹K:path›=/usr/‹v:${x}›/bin
+‹K:on› = ‹C:true›
+‹K:it's› = don't
+‹k:export ›‹K:FOO›=bar
+‹K:name›: value
+==> a.html
+‹p:<!DOCTYPE› ‹a:html›‹T:>›
+‹T:<html› ‹a:lang›=‹s:"en"›‹T:>› ‹c:<!-- c›
+‹c: -->› ‹T:<head>›
+‹T:<style>›
+  ‹T:body› { ‹a:color›: red; }
+‹T:</style>›
+‹T:<script› ‹a:type›=‹s:"module"›‹T:>›
+  ‹k:const› x = ‹s:"</b>"›; ‹c:// hi›
+‹T:</script>›
+‹T:</head>›
+‹T:<a› ‹a:href›=‹s:"x?a=1&b=2"› ‹a:disabled›
+   ‹a:class›=‹s:'y'›‹T:>›T ‹e:&lt;› ‹e:&#x20;› 1 < 2‹T:</a><br/>›
+‹T:</html>›
+==> a.svelte
+‹T:<script› ‹a:lang›=‹s:"ts"›‹T:>›
+  ‹k:export› ‹k:let› x: ‹t:number› = ‹n:1›;
+‹T:</script>›
+‹T:<p› ‹a:on:click›={‹a:f›}‹T:>›{x}‹T:</p>›
+==> a.xml
+‹p:<?xml› ‹a:version›=‹s:"1.0"›‹T:?>›
+‹T:<a:b› ‹a:xmlns:a›=‹s:"x"› ‹a:y›=‹s:'z'›‹T:>›‹s:<![CDATA[ <x> ]]>›‹T:</a:b>›
+==> a.css
+‹k:@import› ‹f:url›(‹s:"x.css"›);
+‹k::root› { ‹v:--main›: ‹n:#ff0›; }
+‹T:a›‹t:.b›‹C:#c›‹k::hover› > ‹T:li›‹k:::before›, [‹T:x›=‹s:"y"›] { ‹a:color›: ‹f:var›(‹v:--main›); ‹a:margin›: ‹n:0› ‹n:-1.5em› ‹n:10%›; ‹c:/* c */› ‹a:background›: ‹n:#fff› ‹f:url›(x.png) ‹k:!important› }
+‹k:@media› (max-width: ‹n:100px›) {
+  ‹t:.x›, ‹t:.y› {
+    ‹a:transition›: all ‹n:0.2s›,
+      color ‹n:1s›;
+  }
+}
+==> a.scss
+‹v:$v›: ‹n:10px›; ‹c:// c›
+‹k:@mixin› ‹f:foo›(‹v:$a›) { ‹a:width›: ‹v:$a› * ‹n:2›; }
+‹t:.a› { ‹t:&›‹k::hover› { ‹k:@include› ‹f:foo›(‹v:$v›); } ‹t:.b› { ‹a:color›: ‹f:darken›(red, ‹n:10%›); } }
+==> a.md
+‹m:---›
+‹K:title›: x
+‹m:---›
+‹H:# Heading *x*›
+Text with ‹S:**bold**›, ‹E:*em*›, ‹`:`code`›, ‹`:``a`b``›, snake_case_name and [‹s:link›](‹L:http://x›) ‹T:<b>›x‹T:</b>›.
+‹m:-› ‹m:[ ]› task
+‹m:1.› one ‹L:https://a.b/c›.
+‹m:> ›quote
+‹m:```rust›
+‹k:fn› ‹f:main›() {}
+‹m:```›
+‹m:|› a ‹m:|› b ‹m:|›
+Setext
+‹H:======›
+‹m:```›
+‹`:plain›
+‹m:```›
+==> a.rst
+Title
+‹H:=====›
+‹m:..› ‹k:code-block::› python
+   ‹a::linenos:›
+‹m:..› ‹c:comment here›
+   ‹c:more›
+Text ‹`:``code``› ‹E:*em*› ‹S:**b**› ‹k::ref:›‹L:`x`› ‹L:`link`_›
+‹m:-› item
+==> a.tex
+‹k:\documentclass›‹m:{›article‹m:}› ‹c:% c›
+‹k:\section›{‹H:Title›‹m:}› ‹s:$a+b$› 100‹e:\%› ‹k:\begin›{‹f:verbatim›‹m:}›
+‹s:raw $x›
+‹k:\end›{‹f:verbatim›‹m:}› ‹s:$$x›
+‹s:y$$› done
+==> a.diff
+‹H:diff --git a/x b/x›
+‹c:index 1..2 100644›
+‹S:--- a/x›
+‹S:+++ b/x›
+‹@:@@ -1,2 +1,2 @@› fn foo()
+ ctx
+‹-:-old›
+‹+:+new›
+‹c:\ No newline at end of file›

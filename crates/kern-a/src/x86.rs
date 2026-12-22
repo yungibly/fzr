@@ -10,13 +10,22 @@ pub struct Avx512;
 // pointers are valid as each method's documentation demands.
 impl Simd for Avx512 {
     const LANES: usize = 64;
+    const ROWS: usize = 4;
     type V = __m512i;
     type M = __mmask64;
     /// The bonus, valid only in the lanes of the mask.
     type Run = (__m512i, __mmask64);
     const INDEX_BIAS: u8 = 0x70;
-    const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8) = (run_from, run_restart);
 
+    #[inline(always)]
+    fn run_columns(t: &RunTables) -> [&[u8; 16]; 2] {
+        t.by_choice()
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,bmi1,bmi2,lzcnt,popcnt")]
+    unsafe fn enter<T: Task>(t: T) -> T::Out {
+        unsafe { t.run() }
+    }
     #[inline(always)]
     unsafe fn splat(b: u8) -> __m512i {
         unsafe { _mm512_set1_epi8(b as i8) }
@@ -85,6 +94,14 @@ impl Simd for Avx512 {
         unsafe { _mm512_cmpeq_epi8_mask(a, b) }
     }
     #[inline(always)]
+    unsafe fn eq_in(m: __mmask64, a: __m512i, b: __m512i) -> __mmask64 {
+        unsafe { _mm512_mask_cmpeq_epi8_mask(m, a, b) }
+    }
+    #[inline(always)]
+    unsafe fn either(a: __mmask64, b: __mmask64) -> __mmask64 {
+        a | b
+    }
+    #[inline(always)]
     unsafe fn eq_and_gt(a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __mmask64 {
         unsafe { _mm512_mask_cmpeq_epi8_mask(_mm512_cmpgt_epu8_mask(c, d), a, b) }
     }
@@ -101,8 +118,16 @@ impl Simd for Avx512 {
         unsafe { _mm512_maskz_mov_epi8(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: __mmask64, a: __m512i) -> __m512i {
-        unsafe { _mm512_mask_add_epi8(a, m, a, _mm512_set1_epi8(1)) }
+    unsafe fn one() -> __m512i {
+        unsafe {
+            let mut one = _mm512_set1_epi8(1);
+            core::arch::asm!("/* {0} */", inout(zmm_reg) one, options(pure, nomem, nostack, preserves_flags));
+            one
+        }
+    }
+    #[inline(always)]
+    unsafe fn inc(m: __mmask64, a: __m512i, one: __m512i) -> __m512i {
+        unsafe { _mm512_mask_add_epi8(a, m, a, one) }
     }
     #[inline(always)]
     unsafe fn bits(m: __mmask64) -> u64 {
@@ -187,9 +212,9 @@ impl Simd for Avx512 {
         }
     }
     #[inline(always)]
-    unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [__m512i; BLOCK]) {
+    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [__m512i; BLOCK]) {
         unsafe {
-            let row = |i: usize| _mm_loadu_si128(rows[i].wrapping_add(at).cast());
+            let row = |i: usize| _mm_loadu_si128(text.add(rows[i] as usize).cast());
             let mut a = [_mm512_setzero_si512(); 16];
             for i in 0..16 {
                 let z = _mm512_castsi128_si512(row(i));
@@ -206,6 +231,19 @@ impl Simd for Avx512 {
                 a = b;
             }
             *out = a;
+        }
+    }
+    #[inline(always)]
+    unsafe fn prefetch(p: *const u8) {
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn nonzero(v: &[u16; 64]) -> u64 {
+        unsafe {
+            let a = _mm512_loadu_si512(v.as_ptr().cast());
+            let b = _mm512_loadu_si512(v.as_ptr().add(32).cast());
+            let (a, b) = (_mm512_test_epi16_mask(a, a), _mm512_test_epi16_mask(b, b));
+            u64::from(a) | u64::from(b) << 32
         }
     }
     #[inline(always)]
@@ -235,7 +273,7 @@ unsafe fn largest_128(v: __m128i) -> u8 {
 }
 
 macro_rules! no_mask_registers {
-    ($name:ident, $lanes:expr, $v:ty, $set1:ident, $set1w:ident, $load:ident, $store:ident,
+    ($name:ident, $features:literal, $lanes:expr, $v:ty, $set1:ident, $set1w:ident, $load:ident, $store:ident,
      $table:expr, $shuffle:ident, $srli:ident, $and:ident, $or:ident, $zero:ident, $add:ident,
      $sub:ident, $subs:ident, $max:ident, $cmpeq:ident, $cmpgt:ident, $blendv:ident,
      $movemask:ident, $lo:ident, $hi:ident, $addw:ident, $subsw:ident, $maxw:ident,
@@ -246,13 +284,22 @@ macro_rules! no_mask_registers {
         // SAFETY (all blocks): the trait's contract, as for `Avx512`.
         impl Simd for $name {
             const LANES: usize = $lanes;
+            const ROWS: usize = 2;
             type V = $v;
             type M = $v;
             /// The bonus, 0 for none.
             type Run = $v;
             const INDEX_BIAS: u8 = 0x70;
-            const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8) = (run_key, run_key);
 
+            #[inline(always)]
+            fn run_columns(t: &RunTables) -> [&[u8; 16]; 2] {
+                t.by_lookup()
+            }
+
+            #[target_feature(enable = $features)]
+            unsafe fn enter<T: Task>(t: T) -> T::Out {
+                unsafe { t.run() }
+            }
             #[inline(always)]
             unsafe fn splat(b: u8) -> $v {
                 unsafe { $set1(b as i8) }
@@ -320,6 +367,14 @@ macro_rules! no_mask_registers {
                 unsafe { $cmpeq(a, b) }
             }
             #[inline(always)]
+            unsafe fn eq_in(m: $v, a: $v, b: $v) -> $v {
+                unsafe { $and(m, $cmpeq(a, b)) }
+            }
+            #[inline(always)]
+            unsafe fn either(a: $v, b: $v) -> $v {
+                unsafe { $or(a, b) }
+            }
+            #[inline(always)]
             unsafe fn eq_and_gt(a: $v, b: $v, c: $v, d: $v) -> $v {
                 unsafe { $and($cmpeq(a, b), $cmpgt(c, d)) }
             }
@@ -336,7 +391,7 @@ macro_rules! no_mask_registers {
                 unsafe { $and(m, a) }
             }
             #[inline(always)]
-            unsafe fn inc(m: $v, a: $v) -> $v {
+            unsafe fn inc(m: $v, a: $v, _: $v) -> $v {
                 unsafe { $sub(a, m) }
             }
             #[inline(always)]
@@ -361,15 +416,18 @@ macro_rules! no_mask_registers {
             #[inline(always)]
             unsafe fn settle_wide(eq: $v, s: [$v; 2], gap: [$v; 2]) -> ([$v; 2], $v, [$v; 2]) {
                 unsafe {
-                    let one = |eq: $v, s: $v, gap: $v| {
-                        let s = $and(s, eq);
-                        let h = $maxw(s, gap);
-                        let won = $and($cmpeqw(h, s), eq);
-                        (h, won, $subsw($subsw(h, $set1w(1)), $and(won, $set1w(2))))
-                    };
-                    let a = one($lo(eq, eq), s[0], gap[0]);
-                    let b = one($hi(eq, eq), s[1], gap[1]);
-                    ([a.0, b.0], $packs(a.1, b.1), [a.2, b.2])
+                    let eq = [$lo(eq, eq), $hi(eq, eq)];
+                    let s = [$and(s[0], eq[0]), $and(s[1], eq[1])];
+                    let h = Self::max_wide(s, gap);
+                    let won = [
+                        $and($cmpeqw(h[0], s[0]), eq[0]),
+                        $and($cmpeqw(h[1], s[1]), eq[1]),
+                    ];
+                    let next = [
+                        $subsw($subsw(h[0], $set1w(1)), $and(won[0], $set1w(2))),
+                        $subsw($subsw(h[1], $set1w(1)), $and(won[1], $set1w(2))),
+                    ];
+                    (h, $packs(won[0], won[1]), next)
                 }
             }
             #[inline(always)]
@@ -417,11 +475,30 @@ macro_rules! no_mask_registers {
                 unsafe { Self::store(p, r) }
             }
             #[inline(always)]
-            unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [$v; BLOCK]) {
+            unsafe fn prefetch(p: *const u8) {
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(p.cast()) }
+            }
+            #[inline(always)]
+            unsafe fn nonzero(v: &[u16; 64]) -> u64 {
+                unsafe {
+                    let mut r = 0;
+                    for (i, v) in v.chunks_exact(16).enumerate() {
+                        let a = _mm_loadu_si128(v.as_ptr().cast());
+                        let b = _mm_loadu_si128(v.as_ptr().add(8).cast());
+                        let zero = _mm_setzero_si128();
+                        // A mask of zeros keeps its sign bits when packed.
+                        let z = _mm_packs_epi16(_mm_cmpeq_epi16(a, zero), _mm_cmpeq_epi16(b, zero));
+                        r |= u64::from(!_mm_movemask_epi8(z) as u16) << (16 * i);
+                    }
+                    r
+                }
+            }
+            #[inline(always)]
+            unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [$v; BLOCK]) {
                 unsafe {
                     let mut a = [$zero(); 16];
                     for i in 0..16 {
-                        a[i] = $row(rows, i, at);
+                        a[i] = $row(text, rows, i);
                     }
                     for _ in 0..4 {
                         let mut b = [$zero(); 16];
@@ -439,16 +516,16 @@ macro_rules! no_mask_registers {
 }
 
 #[inline(always)]
-unsafe fn row_128(rows: &[*const u8; MAX_LANES], i: usize, at: usize) -> __m128i {
+unsafe fn row_128(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m128i {
     // SAFETY: `Simd::transpose` demands 16 readable bytes here.
-    unsafe { _mm_loadu_si128(rows[i].wrapping_add(at).cast()) }
+    unsafe { _mm_loadu_si128(text.add(rows[i] as usize).cast()) }
 }
 #[inline(always)]
-unsafe fn row_256(rows: &[*const u8; MAX_LANES], i: usize, at: usize) -> __m256i {
+unsafe fn row_256(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m256i {
     // SAFETY: as for `row_128`; the CPU has AVX2.
     unsafe {
-        let low = _mm256_castsi128_si256(row_128(rows, i, at));
-        _mm256_inserti128_si256(low, row_128(rows, i + 16, at), 1)
+        let low = _mm256_castsi128_si256(row_128(text, rows, i));
+        _mm256_inserti128_si256(low, row_128(text, rows, i + 16), 1)
     }
 }
 #[inline(always)]
@@ -462,7 +539,7 @@ fn same(v: __m128i) -> __m128i {
 }
 
 no_mask_registers!(
-    Avx2, 32, __m256i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_load_si256, _mm256_store_si256,
+    Avx2, "avx2,bmi1,bmi2,lzcnt,popcnt", 32, __m256i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_load_si256, _mm256_store_si256,
     _mm256_broadcastsi128_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_and_si256,
     _mm256_or_si256, _mm256_setzero_si256, _mm256_add_epi8, _mm256_sub_epi8, _mm256_subs_epu8,
     _mm256_max_epu8, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_blendv_epi8,
@@ -471,7 +548,7 @@ no_mask_registers!(
     _mm256_packus_epi16, fold_256, row_256
 );
 no_mask_registers!(
-    Sse41, 16, __m128i, _mm_set1_epi8, _mm_set1_epi16, _mm_load_si128, _mm_store_si128,
+    Sse41, "sse4.1", 16, __m128i, _mm_set1_epi8, _mm_set1_epi16, _mm_load_si128, _mm_store_si128,
     same, _mm_shuffle_epi8, _mm_srli_epi16, _mm_and_si128,
     _mm_or_si128, _mm_setzero_si128, _mm_add_epi8, _mm_sub_epi8, _mm_subs_epu8,
     _mm_max_epu8, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_blendv_epi8,

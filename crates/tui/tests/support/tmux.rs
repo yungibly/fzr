@@ -57,15 +57,11 @@ impl Tmux {
     }
 
     /// Fails unless tmux comes to show what the emulator does.
-    pub fn compare(&self, s: &Session, context: &str) {
+    pub fn compare(&self, s: &mut Session, context: &str) {
         let end = Instant::now() + Duration::from_secs(20);
-        loop {
-            let difference = self.difference(&s.term);
-            match difference {
-                None => return,
-                Some(d) if Instant::now() > end => panic!("{context}: {d}\nwanted {:#?}", s.term.text()),
-                _ => std::thread::sleep(Duration::from_millis(10)),
-            }
+        while let Some(difference) = self.difference(&s.term) {
+            assert!(Instant::now() < end, "{context}: {difference}\nwanted {:#?}", s.term.text());
+            s.pump_for(Duration::from_millis(10));
         }
     }
 

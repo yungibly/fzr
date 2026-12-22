@@ -196,14 +196,9 @@ impl Theme {
 
     /// What fzf uses when `--color` names no base scheme.
     pub fn for_terminal() -> Theme {
-        if std::env::var("TERM").is_ok_and(|t| t.contains("256")) {
-            return Theme::dark256();
-        }
-        let colors = std::process::Command::new("tput").arg("colors").output();
-        let colors = colors.ok().and_then(|o| String::from_utf8(o.stdout).ok());
-        match colors.and_then(|s| s.trim().parse::<u32>().ok()) {
-            Some(n) if n > 16 => Theme::dark256(),
-            _ => Theme::base16(),
+        match fzr_tui::Colors::palette() {
+            fzr_tui::Colors::Ansi16 => Theme::base16(),
+            _ => Theme::dark256(),
         }
     }
 }

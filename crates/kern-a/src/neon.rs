@@ -27,13 +27,22 @@ unsafe fn bytes(v: [uint16x8_t; 2]) -> [V; 2] {
 // valid as each method's documentation demands.
 impl Simd for Neon {
     const LANES: usize = 16;
+    const ROWS: usize = 4;
     type V = V;
     type M = V;
     /// The bonus, 0 for none.
     type Run = V;
     const INDEX_BIAS: u8 = 0;
-    const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8) = (run_from, run_restart);
 
+    #[inline(always)]
+    fn run_columns(t: &RunTables) -> [&[u8; 16]; 2] {
+        t.by_choice()
+    }
+
+    #[inline(never)]
+    unsafe fn enter<T: Task>(t: T) -> T::Out {
+        unsafe { t.run() }
+    }
     #[inline(always)]
     unsafe fn splat(b: u8) -> V {
         unsafe { vdupq_n_u8(b) }
@@ -98,6 +107,14 @@ impl Simd for Neon {
         unsafe { vceqq_u8(a, b) }
     }
     #[inline(always)]
+    unsafe fn eq_in(m: V, a: V, b: V) -> V {
+        unsafe { Self::and(m, Self::eq(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn either(a: V, b: V) -> V {
+        unsafe { Self::or(a, b) }
+    }
+    #[inline(always)]
     unsafe fn eq_and_gt(a: V, b: V, c: V, d: V) -> V {
         unsafe { vandq_u8(vceqq_u8(a, b), vcgtq_u8(c, d)) }
     }
@@ -114,7 +131,7 @@ impl Simd for Neon {
         unsafe { vandq_u8(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: V, a: V) -> V {
+    unsafe fn inc(m: V, a: V, _: V) -> V {
         unsafe { vsubq_u8(a, m) }
     }
     #[inline(always)]
@@ -204,11 +221,29 @@ impl Simd for Neon {
         unsafe { vst1q_u8(p, r) }
     }
     #[inline(always)]
-    unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [V; BLOCK]) {
+    unsafe fn prefetch(p: *const u8) {
+        unsafe {
+            core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly));
+        }
+    }
+    #[inline(always)]
+    unsafe fn nonzero(v: &[u16; 64]) -> u64 {
+        let mut r = 0;
+        for (i, v) in v.chunks_exact(16).enumerate() {
+            unsafe {
+                let (a, b) = (vld1q_u16(v.as_ptr()), vld1q_u16(v.as_ptr().add(8)));
+                let m = vcombine_u8(vmovn_u16(vtstq_u16(a, a)), vmovn_u16(vtstq_u16(b, b)));
+                r |= Self::bits(m) << (16 * i);
+            }
+        }
+        r
+    }
+    #[inline(always)]
+    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [V; BLOCK]) {
         unsafe {
             let mut a = [vdupq_n_u8(0); 16];
             for i in 0..16 {
-                a[i] = vld1q_u8(rows[i].wrapping_add(at));
+                a[i] = vld1q_u8(text.add(rows[i] as usize));
             }
             for _ in 0..4 {
                 let mut b = [vdupq_n_u8(0); 16];

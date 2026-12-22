@@ -226,9 +226,10 @@ fn name_test(p: &[u8], fold: bool) -> Option<Test> {
         let mut name = Vec::with_capacity(p.len());
         let mut it = p.iter();
         while let Some(&b) = it.next() {
-            name.push(if b == b'\\' { *it.next()? } else { b });
+            // As in `Glob::new`, escaped letters are not folded.
+            name.push(if b == b'\\' { *it.next()? } else { literal(&[b], fold)[0] });
         }
-        return Some(Test::Name(literal(&name, fold)));
+        return Some(Test::Name(name));
     }
     Glob::new(p, fold).map(Test::NameGlob)
 }
@@ -372,5 +373,17 @@ mod tests {
         assert_eq!(check("*.tar.gz\n", "a.gz"), None);
         assert_eq!(check("*.\n", "a."), Some(true));
         assert_eq!(check("*\n", ".x"), Some(true));
+    }
+
+    /// Git's `core.ignoreCase`, for which names come in lower case.
+    #[test]
+    fn folding_case() {
+        let hit = |rule: &str, name: &str| {
+            let set = RuleSet::parse(rule.as_bytes(), 1, true);
+            set.check(&Subject::new(format!("/{name}").as_bytes(), name.len(), false)).is_some()
+        };
+        assert!(hit("Foo", "foo") && hit("*.O", "x.o") && hit("F?o", "foo") && hit("/D/F*", "d/f"));
+        assert!(hit("[A-F]oo", "foo") && !hit("[F]oo", "foo"));
+        assert!(!hit("\\Foo", "foo") && !hit("*\\O", "foo") && hit("\\fOO", "foo"));
     }
 }

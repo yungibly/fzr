@@ -3,7 +3,8 @@
 //!
 //! against_rg [--check] [--budget MB] DIR [QUERY...]
 use fzr_core::{Cancel, ChunkBuilder, Pool, Store};
-use fzr_grep::{Case, GrepOptions, GrepSession, GrepStats};
+use fzr_grep::{Case, GrepOptions, GrepSession, GrepStats, Lister};
+use fzr_walk::WalkOptions;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -100,6 +101,22 @@ fn check(s: &GrepSession, dir: &str, q: &str, o: &GrepOptions) -> bool {
     good
 }
 
+/// The files rg would search, so that differences come from searching.
+fn list_by_rg(dir: String) -> Lister {
+    Box::new(move |store, _, progress| {
+        let out = Command::new("rg").args(["--no-config", "--files", &dir]).output()?;
+        let mut paths: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+        paths.sort_unstable();
+        for some in paths[1..].chunks(4000) {
+            let mut b = ChunkBuilder::new();
+            some.iter().for_each(|p| b.push(p));
+            store.push(b);
+            progress();
+        }
+        Ok(())
+    })
+}
+
 fn ms(d: Option<Duration>) -> String {
     d.map_or("-".into(), |d| format!("{:.2}", d.as_secs_f64() * 1e3))
 }
@@ -119,32 +136,26 @@ fn main() {
     let queries: Vec<&str> =
         if args.is_empty() { QUERIES.to_vec() } else { args.iter().map(|s| &**s).collect() };
 
-    // The files rg would search, so that differences come from searching.
     let begin = Instant::now();
-    let list_dir = dir.clone();
-    let session = GrepSession::with_list(
-        Box::new(move |store, _, progress| {
-            let out = Command::new("rg").args(["--no-config", "--files", &list_dir]).output()?;
-            let mut lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
-            lines.sort_unstable();
-            for some in lines.chunks(4000) {
-                let mut b = ChunkBuilder::new();
-                some.iter().for_each(|l| b.push(l));
-                store.push(b);
-                progress();
-            }
-            Ok(())
-        }),
-        false,
-        Pool::new(0),
-        budget,
-    );
-    let listing = begin.elapsed();
+    let session = if checking {
+        GrepSession::with_list(list_by_rg(dir.clone()), false, Pool::new(0), budget)
+    } else {
+        let walk = WalkOptions {
+            roots: vec![dir.clone().into()],
+            hidden: false,
+            follow: false,
+            ignore_files: true,
+            skip: Vec::new(),
+            ..WalkOptions::default()
+        };
+        GrepSession::new(walk, Pool::new(0), budget)
+    };
+    let created = begin.elapsed();
     let (_, stats, t) = search(&session, queries[0], &GrepOptions::default());
     println!(
         "cold: {:?} until the session exists, then {} ms to the first and {} ms to the last of {} \
          matches in {} files",
-        listing,
+        created,
         ms(t.first),
         ms(t.shown),
         stats.matches,

@@ -37,7 +37,9 @@ impl Glob {
             match p[i] {
                 b'\\' => {
                     i += 1;
-                    tokens.push(Token::Byte(lower(*p.get(i)?)));
+                    // Git does not fold these, though it folds the text: with
+                    // `fold`, an escaped capital matches nothing.
+                    tokens.push(Token::Byte(*p.get(i)?));
                 }
                 b'?' => tokens.push(Token::Any),
                 b'[' => {

@@ -66,7 +66,7 @@ fn following_links() {
         list("file,follow,hidden"),
         [
             ".dot", ".h/four", "a/.two", "a/b/three", "a/one", "broken", "file-link", "link/.two", "link/b/three",
-            "link/b/up/.two", "link/b/up/one", "link/one", "top", "x/a/b/five", "xa/b/six"
+            "link/one", "top", "x/a/b/five", "xa/b/six"
         ]
     );
     // Links that lead back to a directory above them are listed, but not

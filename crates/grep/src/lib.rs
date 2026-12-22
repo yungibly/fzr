@@ -16,7 +16,7 @@ mod scan;
 mod session;
 mod text;
 
-pub use session::GrepSession;
+pub use session::{GrepSession, Lister};
 
 /// When upper and lower case are the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

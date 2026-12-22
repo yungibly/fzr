@@ -1,4 +1,6 @@
 //! What the engine needs to know about a pattern, worked out once.
+use crate::engine::Line;
+use crate::simd::RunTables;
 use fzr_core::kernel::*;
 
 /// Longest pattern the vector code takes: indexes into it stay below 128.
@@ -33,8 +35,11 @@ pub struct Plan {
     pub after: [u8; 16],
     /// The bonus plus SCORE_MATCH.
     pub bonus: [u8; 16],
-    /// `before` by class, for the first character of an item.
+    pub run: RunTables,
+    /// `before` by class.
     pub before_class: [u8; 7],
+    /// The same for what is assumed ahead of an item, in every lane.
+    pub before_item: Line,
 }
 
 // Tables for looking up classes and bonuses with 16-entry shuffles. A solver
@@ -74,7 +79,10 @@ impl Plan {
     /// None if the vector code cannot handle the pattern.
     pub fn new(p: &FuzzyPattern) -> Option<Plan> {
         let m = p.bytes.len();
-        if m > MAX_PATTERN || p.bytes.iter().any(|&b| b < 2 || b >= 128) {
+        let supported = |&b: &u8| {
+            (2..128).contains(&b) && (p.case_sensitive || !b.is_ascii_uppercase())
+        };
+        if m > MAX_PATTERN || !p.bytes.iter().all(supported) {
             return None;
         }
         let code = CLASS_CODES.iter().find(|c| c.describes(&p.tables))?;
@@ -98,8 +106,10 @@ impl Plan {
             classes: (code.low, code.high),
             before: code.class.map(|c| BEFORE[c as usize]),
             after: code.class.map(|c| AFTER[c as usize]),
+            run: RunTables::new(&bonus),
             bonus,
             before_class: BEFORE,
+            before_item: Line([BEFORE[p.tables.initial as usize]; 64]),
             pattern: p.bytes.clone(),
         })
     }
@@ -122,7 +132,7 @@ fn bonus_table(t: &Tables) -> Option<[u8; 16]> {
         for cur in classes() {
             let b = t.bonus[prev][cur];
             let slot = &mut table[usize::from(BEFORE[prev] & AFTER[cur])];
-            // The engine relies on this set of values, see `simd::run_from`.
+            // The engine relies on this set of values, see `simd::RunTables`.
             if ![0, 7, 8, 9, 10].contains(&b) || slot.is_some_and(|s| s != b) {
                 return None;
             }
@@ -148,6 +158,7 @@ mod tests {
             assert!(Plan::new(&p(&[b'a'; MAX_PATTERN])).is_some());
             assert!(Plan::new(&p(&[b'a'; MAX_PATTERN + 1])).is_none());
             assert!(Plan::new(&p(b"a\x01")).is_none());
+            assert!(Plan::new(&p(b"aB")).is_none());
         }
     }
 

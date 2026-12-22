@@ -13,15 +13,10 @@ use crate::style::{Attr, Color, Span, Style};
 /// One difference from fzf: text keeps its colour when a sequence without
 /// effect ends the line, as in `ESC[31mred ESC[K`. fzf forgets it there.
 pub fn strip(line: &[u8], state: &mut Style, out: &mut Vec<u8>, spans: &mut Vec<Span>) {
-    let plain = Style::default();
-    // Newlines matter only to coloured text.
-    let first = if *state == plain { find_escape(line) } else { find_control(line) };
     let base = out.len();
-    if first.is_none() {
+    if find_control(line).is_none() {
         out.extend_from_slice(line);
-        if *state != plain && !line.is_empty() {
-            spans.push(Span { start: 0, end: line.len() as u32, style: *state });
-        }
+        LineSpans { first: spans.len(), list: spans }.text(0, line.len() as u32, *state);
         return;
     }
     out.reserve(line.len());
@@ -80,26 +75,29 @@ impl LineSpans<'_> {
 /// Whether [`strip`] would leave unstyled `text` as it is, for any number of
 /// lines at once.
 pub fn is_plain(text: &[u8]) -> bool {
-    find_escape(text).is_none()
+    // Written so that the compiler checks many bytes at once.
+    text.chunks(4096).all(|c| {
+        let hit = |b: u8| (b == 0x1b) as u8 | (b == 0x08) as u8 | (b & 0xfe == 0x0e) as u8;
+        c.iter().fold(0, |any, &b| any | hit(b)) == 0
+    })
 }
 
-fn find_escape(s: &[u8]) -> Option<usize> {
-    find(s, |b| (b == 0x1b) | (b == 0x08) | (b == 0x0e) | (b == 0x0f))
-}
+/// Position of the first byte that may start or end a sequence.
+#[inline]
 fn find_control(s: &[u8]) -> Option<usize> {
-    find(s, |b| (b == 0x1b) | (b == 0x08) | (b == 0x0e) | (b == 0x0f) | (b == b'\n'))
-}
-/// Written so that the compiler checks many bytes at once.
-#[inline(always)]
-fn find(s: &[u8], hit: impl Fn(u8) -> bool) -> Option<usize> {
-    let mut at = 0;
-    for c in s.chunks(64) {
-        if c.iter().fold(false, |any, &b| any | hit(b)) {
-            return c.iter().position(|&b| hit(b)).map(|i| at + i);
+    const ONES: u64 = u64::MAX / 255;
+    let hit = |b: u8| matches!(b, 0x08 | b'\n' | 0x0e | 0x0f | 0x1b);
+    let (words, rest) = s.as_chunks::<8>();
+    for (i, w) in words.iter().enumerate() {
+        let w = u64::from_le_bytes(*w);
+        // Exact for the lowest byte below 0x20; bytes above it are looked at.
+        if w.wrapping_sub(ONES * 0x20) & !w & (ONES * 0x80) != 0 {
+            if let Some(k) = words[i].iter().position(|&b| hit(b)) {
+                return Some(i * 8 + k);
+            }
         }
-        at += c.len();
     }
-    None
+    rest.iter().position(|&b| hit(b)).map(|k| words.len() * 8 + k)
 }
 
 /// The first sequence to remove, equivalent to this expression:
@@ -175,15 +173,22 @@ fn last_char_len(s: &[u8]) -> usize {
 
 /// Takes one parameter off the front of `s`, with the separator behind it.
 /// `None` if it is empty or not a number.
+#[inline]
 fn next_param(s: &mut &[u8]) -> (Option<u32>, u8) {
-    let i = s.iter().position(|b| matches!(b, b';' | b':')).unwrap_or(s.len());
-    let (num, sep) = (&s[..i], s.get(i).copied().unwrap_or(0));
-    *s = s.get(i + 1..).unwrap_or(&[]);
-    let digits = !num.is_empty() && num.iter().all(u8::is_ascii_digit);
-    let value = || {
-        num.iter().fold(0u32, |n, b| n.saturating_mul(10).saturating_add((b - b'0') as u32))
-    };
-    (digits.then(value), sep)
+    let (mut n, mut digits) = (0u32, true);
+    for (i, &b) in s.iter().enumerate() {
+        match b {
+            b'0'..=b'9' => n = n.saturating_mul(10).saturating_add((b - b'0') as u32),
+            b';' | b':' => {
+                *s = &s[i + 1..];
+                return ((digits && i > 0).then_some(n), b);
+            }
+            _ => digits = false,
+        }
+    }
+    let some = digits && !s.is_empty();
+    *s = &[];
+    (some.then_some(n), 0)
 }
 
 /// The style after `code`. A request to fill the line sets `fill`.

@@ -1,7 +1,7 @@
 //! What the finder knows and shows: the list, the cursor, the selection and
 //! everything options and actions can change. Knows nothing about terminals
 //! or threads. Behaviour ported from fzf's terminal.go.
-use crate::actions::{Action, Kind};
+use crate::actions::Action;
 use crate::border::Border;
 use crate::item::{Flow, count_rows};
 use crate::layout::{Areas, Spec, resolve_borders};
@@ -131,6 +131,8 @@ pub struct State {
     pub areas: Areas,
 
     pub line: LineEditor,
+    /// The part of the query in view, before and after the cursor.
+    pub query_view: [String; 2],
     /// Set by `search(…)` until the query is edited.
     pub query_override: Option<String>,
     /// Edits do not start a search.
@@ -139,6 +141,9 @@ pub struct State {
     pub found: Option<Found>,
     /// More items may come.
     pub reading: bool,
+    reading_since: Instant,
+    /// Reading is so quick, usually, that the spinner had better wait.
+    pub calm: bool,
     pub count: usize,
     pub limited: bool,
     pub error: Option<String>,
@@ -155,13 +160,14 @@ pub struct State {
     pub filter_selection: bool,
     pub jump: Jump,
     pub waiting: Waiting,
-    /// A search is under way or about to be.
+    /// The results of something the user did are still to come.
     pub searching: bool,
 
     pub header_visible: bool,
     pub header_click: Clicked,
     pub footer_click: Clicked,
-    pub last_action: Kind,
+    /// The last action, as `$FZF_ACTION` calls it.
+    pub action_name: String,
     pub last_key: String,
     pub last_active: Instant,
     /// The `--expect` key that ended the session.
@@ -204,10 +210,13 @@ impl State {
             borders,
             areas: Areas::default(),
             line: LineEditor::new(&o.query, o.filepath_word),
+            query_view: Default::default(),
             query_override: None,
             paused: o.disabled,
             found: None,
             reading: true,
+            reading_since: now,
+            calm: false,
             count: 0,
             limited: false,
             error: None,
@@ -221,11 +230,11 @@ impl State {
             filter_selection: false,
             jump: Jump::Off,
             waiting: Waiting::default(),
-            searching: true,
+            searching: false,
             header_visible: true,
             header_click: Clicked::default(),
             footer_click: Clicked::default(),
-            last_action: Kind::Ignore,
+            action_name: "start".to_owned(),
             last_key: String::new(),
             last_active: now,
             pressed: String::new(),
@@ -625,12 +634,13 @@ impl State {
             let first = first.max(found.items.shown.total.saturating_sub(self.o.tail));
             self.selected.retain(|i| i >= first);
         }
+        let current_load = found.load == load.id;
         let old = self.found.replace(found);
         if std::mem::take(&mut self.filter_selection) {
             self.drop_unmatched();
         }
 
-        if self.following.key.is_some() && (!self.following.sync || !self.reading) {
+        if self.following.key.is_some() && current_load && (!self.following.sync || !self.reading) {
             self.find_followed();
         } else if let Some(index) = keep {
             let row = self.cursor as i64 - self.offset as i64;
@@ -674,8 +684,8 @@ impl State {
         self.following.known = known;
         if let Some(position) = position {
             self.cursor = position;
-            if let Track::Current(index) = &mut self.track {
-                *index = self.listed().and_then(|l| l.get(position));
+            if let Track::Current(_) = self.track {
+                self.track = Track::Current(self.at(position));
             }
         }
         if position.is_some() || !self.reading {
@@ -704,6 +714,19 @@ impl State {
             self.following.key = None;
             self.following.known.clear();
         }
+    }
+
+    pub fn begin_reading(&mut self) {
+        self.reading = true;
+        self.reading_since = Instant::now();
+        self.error = None;
+    }
+    /// Whether the spinner spins.
+    pub fn spins(&self) -> bool {
+        self.reading && !(self.calm && self.reading_since.elapsed() < PATIENCE)
+    }
+    pub fn shows_info(&self) -> bool {
+        !self.o.no_input && self.o.info != InfoStyle::Hidden
     }
 
     /// Whether to show that actions are being held back.
@@ -760,17 +783,25 @@ impl State {
         }
     }
     pub fn window_mut(&mut self) -> &mut PreviewWindow {
-        match &mut self.preview.window.alternative {
-            Some(w) if self.areas.alternative => w,
-            _ => &mut self.preview.window,
+        if self.areas.alternative && self.preview.window.alternative.is_some() {
+            return self.preview.window.alternative.as_mut().expect("just checked");
         }
+        &mut self.preview.window
     }
 
     /// Whether a preview command should run: its window is visible, or is
     /// kept at size zero for the command's side effects.
     pub fn previews(&self) -> bool {
-        self.preview.command != PreviewCommand::None
-            && (self.areas.preview.is_some() || !self.window().visible() && !self.window().hidden)
+        self.areas.preview.is_some() || !self.window().visible() && !self.window().hidden
+    }
+
+    /// The fewest rows that make sense.
+    pub fn min_height(&self) -> i32 {
+        let spec = self.spec();
+        let w = &self.preview.window;
+        let preview = spec.preview_active && w.above_or_below();
+        let preview = if preview { 1 + w.border(self.o.layout).lines() } else { 0 };
+        1 + spec.input_rows().max(1) + preview + self.borders[0].lines()
     }
 
     /// Rows that `count` items and everything around them take, for

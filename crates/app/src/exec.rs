@@ -3,10 +3,13 @@
 use crate::shellwords;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::Mutex;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quoting {
@@ -74,6 +77,29 @@ pub fn kill_group(child: &Child) {
     // SAFETY: kill has no memory effects. The child leads its own group, and
     // its id stays reserved until it is waited for, which its owner does last.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+}
+
+/// Waits for a child that others may signal in the meantime.
+pub fn wait(slot: &Mutex<Option<Child>>) -> Option<ExitStatus> {
+    loop {
+        let mut child = slot.lock().unwrap();
+        let status = child.as_mut()?.try_wait();
+        if !matches!(status, Ok(None)) {
+            *child = None;
+            return status.ok().flatten();
+        }
+        drop(child);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until there is something to read, or an end or error to find out about.
+/// Gives up after `timeout`.
+pub fn readable(fd: BorrowedFd, timeout: Duration) -> bool {
+    let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `poll` is one valid pollfd for the duration of the call.
+    unsafe { libc::poll(&mut poll, 1, ms) != 0 }
 }
 
 /// Removed when dropped.

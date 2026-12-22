@@ -102,12 +102,12 @@ GO = Code {
 };
 PYTHON = Code {
     words: "and as assert async await break case continue del elif else except finally for from global if import \
-        in is lambda match nonlocal not or pass raise return try while with yield type \
+        in is lambda match nonlocal not or pass raise return try while with yield \
         | def | class \
         | int float str bytes bytearray bool list dict set frozenset tuple object complex range type \
         | True False None NotImplemented Ellipsis __name__ __file__ self cls",
     rules: &[Rule::line("#"), Rule::text("\"\"\""), Rule::text("'''"), Rule::str("\""), Rule::str("'")],
-    prefixes: "r u b f t rb br fr rf tr rt", flags: CALLS | AT | CAPS | UPPER, ..BASE
+    prefixes: "r u b f t rb br fr rf tr rt", flags: CALLS | AT | CAPS | UPPER | SOFT, ..BASE
 };
 STARLARK = Code {
     words: "and break continue elif else for if in lambda load not or pass return | def | | \

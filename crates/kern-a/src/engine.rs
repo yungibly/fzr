@@ -1,102 +1,191 @@
 //! Scores items in groups, one item per vector lane.
 //!
-//! A group's text is transposed, so that a vector holds the same column of
-//! every item. A first pass finds out which items contain the pattern as a
-//! subsequence; items that do not are dropped, and if they were many, the rest
-//! are collected into new groups. The scoring recurrence then runs over the
-//! band of cells that can be part of a match.
-use crate::plan::{Fold, Plan};
+//! Items of similar length are gathered into groups, whose text is
+//! transposed: a vector then holds the same column of every item. A state
+//! machine finds out which items contain the pattern as a subsequence. Where
+//! many do not, those that do are gathered into groups again. The scoring
+//! recurrence then runs down the columns, several pattern characters at a
+//! time so that most intermediate results never leave the registers.
+use crate::plan::{Fold, MAX_PATTERN, Plan};
 use crate::simd::*;
 use fzr_core::kernel::Hit;
+use std::marker::PhantomData;
 
-/// Most columns a group may have.
-pub const MAX_COLUMNS: usize = 8192;
+/// Items longer than this are matched only from their first to their last
+/// possible match, and are not binned.
+pub const SHORT: usize = 1024;
 /// The columns that share one bound of the band.
 const STEP: usize = 4;
+/// Patterns up to this length are scored without storing anything.
+const SMALL: usize = 4;
+/// From this length on it pays to find out where each row can end.
+const BOUND_ABOVE: usize = 7;
 
-/// Part of an item to be matched.
-#[derive(Clone, Copy, Default)]
+/// A long item, known to match.
+#[derive(Clone, Copy)]
 pub struct Row {
-    /// Where it starts in the chunk's text.
+    /// Where the part to be matched starts in the chunk's text.
     pub off: u32,
     pub len: u32,
     /// The item's position in the chunk.
     pub item: u32,
-    /// `Plan::before_class` of the character before it.
-    pub before: u32,
+    /// `Plan::before_class` of the character before that part.
+    pub before: u8,
 }
 
+/// A byte per lane.
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
-struct Line([u8; 64]);
+pub struct Line(pub [u8; 64]);
+
+/// Up to one item per lane.
+#[repr(C, align(64))]
+#[derive(Clone)]
+struct Group {
+    off: [u32; MAX_LANES],
+    len: [u32; MAX_LANES],
+    item: [u32; MAX_LANES],
+    n: usize,
+    /// Bounds on the items' lengths.
+    shortest: usize,
+    longest: usize,
+}
+
+impl Group {
+    const EMPTY: Group = Group {
+        off: [0; MAX_LANES],
+        len: [0; MAX_LANES],
+        item: [0; MAX_LANES],
+        n: 0,
+        shortest: 0,
+        longest: 0,
+    };
+
+    #[inline(always)]
+    fn push(&mut self, off: u32, len: u32, item: u32) {
+        let n = self.n % MAX_LANES;
+        self.off[n] = off;
+        self.len[n] = len;
+        self.item[n] = item;
+        self.n = n + 1;
+    }
+}
+
+/// Groups by length: bin i holds lengths from `16 * i + 1` to `16 * i + 16`.
+struct Bins(Vec<Group>);
+impl Default for Bins {
+    fn default() -> Self {
+        let mut bins = vec![Group::EMPTY; SHORT / BLOCK];
+        for (i, b) in bins.iter_mut().enumerate() {
+            (b.shortest, b.longest) = (i * BLOCK + 1, (i + 1) * BLOCK);
+        }
+        Bins(bins)
+    }
+}
 
 #[derive(Default)]
 pub struct Buffers {
-    memory: Vec<Line>,
-    won: Vec<u64>,
-    /// Matching items from groups that had few of them.
-    again: Vec<Row>,
-    /// Items whose score is too low for 8-bit lanes to be sure of it.
-    wide: Vec<Row>,
-    pub scores: Vec<u16>,
-    pub found: Vec<u64>,
+    /// Items that passed the prefilter.
+    fresh: Bins,
+    /// Items known to match.
+    matching: Bins,
+    /// Items too long for a bin, known to match.
+    long: Vec<Row>,
+    shared: Shared,
 }
 
-/// One vector per column in each array.
+/// What processing a group leaves behind.
+#[derive(Default)]
+struct Shared {
+    work: Work,
+    out: Output,
+    /// Items whose score is too low for 8-bit lanes to be sure of it.
+    unsure: Vec<Row>,
+}
+
+/// Scores by item, 0 for no match.
+#[derive(Default)]
+struct Output {
+    scores: Vec<u16>,
+    /// Matches whose score may be 0.
+    zeros: Vec<u64>,
+}
+
+#[derive(Default)]
+struct Work {
+    memory: Vec<Line>,
+    won: Vec<u64>,
+    /// The share of recent fresh items that matched, of 256.
+    density: usize,
+}
+
+/// One vector per column in each array. Column -1 exists as well.
 #[derive(Clone, Copy)]
 struct Columns {
     raw: *mut u8,
+    /// Case-folded text, save for what `Fold::Letters` leaves to its users.
     text: *mut u8,
     /// How many pattern characters each item has matched, in order, up to and
     /// including this column.
     state: *mut u8,
-    own: *mut u8,
-    x: *mut u8,
-    y: *mut u8,
-    /// The latest row of the recurrence. Column -1 exists as well.
+    /// Index into `Plan::bonus`.
+    bonus: *mut u8,
+    /// The latest row of the recurrence.
     run: *mut u8,
     won: *mut u64,
     /// Two vectors per column when scores are 16 bits wide.
     score: *mut u8,
 }
 
-struct Group {
-    rows: [*const u8; MAX_LANES],
-    len: [u32; MAX_LANES],
-    before: Line,
-    /// Length of the shortest and the longest row.
-    shortest: usize,
-    longest: usize,
-    /// The last address from which 16 bytes can be read.
-    end: *const u8,
-    lanes: u64,
-}
-
-impl Buffers {
-    pub fn start(&mut self, items: usize) {
-        self.scores.resize(items.max(self.scores.len()), 0);
-        self.found.clear();
-        self.found.resize(items.div_ceil(64), 0);
+impl Output {
+    #[inline(always)]
+    fn start(&mut self, items: usize) {
+        self.scores.clear();
+        self.scores.resize(items.next_multiple_of(64), 0);
+        self.zeros.clear();
+        self.zeros.resize(items.div_ceil(64), 0);
     }
-
-    pub fn hits(&self, out: &mut Vec<Hit>) {
-        out.reserve(self.found.iter().map(|w| w.count_ones() as usize).sum());
-        for (w, &bits) in self.found.iter().enumerate() {
-            let mut bits = bits;
-            while bits != 0 {
-                let i = w * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                out.push(Hit { item: i as u32, score: self.scores[i] });
-            }
+    #[inline(always)]
+    fn put(&mut self, g: &Group, scores: &[u16; MAX_LANES]) {
+        for (&i, &s) in g.item[..g.n].iter().zip(scores) {
+            self.scores[i as usize] = s;
         }
     }
+    #[inline(always)]
+    unsafe fn hits<S: Simd>(&self, out: &mut Vec<Hit>) {
+        out.reserve(self.scores.len());
+        for (w, scores) in self.scores.chunks_exact(64).enumerate() {
+            let scores: &[u16; 64] = scores.try_into().unwrap();
+            // SAFETY: the caller vouches for S.
+            let mut bits = unsafe { S::nonzero(scores) } | self.zeros[w];
+            let hit = |i: usize| Hit { item: (w * 64 + i) as u32, score: scores[i] };
+            let n = bits.count_ones() as usize;
+            let free = &mut out.spare_capacity_mut()[..64];
+            if n > 20 {
+                let mut at = 0;
+                for i in 0..64 {
+                    free[at % 64].write(hit(i));
+                    at += (bits >> i & 1) as usize;
+                }
+            } else {
+                for slot in &mut free[..n] {
+                    slot.write(hit(bits.trailing_zeros() as usize));
+                    bits &= bits - 1;
+                }
+            }
+            // SAFETY: both branches wrote the first `n` slots.
+            unsafe { out.set_len(out.len() + n) };
+        }
+    }
+}
 
+impl Work {
     fn columns(&mut self, n: usize, lanes: usize) -> Columns {
         // One more column in front for each array, and whole blocks.
         let n = n.next_multiple_of(BLOCK) + 1;
         let lines = (n * lanes).div_ceil(64);
-        if self.memory.len() < 9 * lines {
-            self.memory.resize(9 * lines, Line([0; 64]));
+        if self.memory.len() < 7 * lines {
+            self.memory.resize(7 * lines, Line([0; 64]));
         }
         if self.won.len() < n {
             self.won.resize(n, 0);
@@ -108,63 +197,58 @@ impl Buffers {
             raw: array(0),
             text: array(1),
             state: array(2),
-            own: array(3),
-            x: array(4),
-            y: array(5),
-            run: array(6),
+            bonus: array(3),
+            run: array(4),
             won: self.won.as_mut_ptr().wrapping_add(1),
-            score: base.wrapping_add(7 * lines * 64 + 2 * lanes),
+            score: base.wrapping_add(5 * lines * 64 + 2 * lanes),
         }
     }
 }
 
-impl Group {
-    /// `rows` holds 1 to `lanes` rows, by increasing length. `text` ends in
-    /// PAD bytes that belong to no row.
+/// A group on its way through the engine.
+struct Input<'a> {
+    plan: &'a Plan,
+    text: &'a [u8],
+    group: &'a mut Group,
+    /// `Plan::before_class` of the character before each item.
+    before: &'a Line,
+}
+
+impl Input<'_> {
+    /// Lanes to spare repeat the last item.
     #[inline(always)]
-    fn new(text: &[u8], rows: &[Row], lanes: usize) -> Group {
-        let end = &text[text.len() - 16..];
-        let mut g = Group {
-            rows: [text.as_ptr(); MAX_LANES],
-            len: [0; MAX_LANES],
-            before: Line([0; 64]),
-            shortest: rows[0].len as usize,
-            longest: rows[rows.len() - 1].len as usize,
-            end: end.as_ptr(),
-            lanes: u64::MAX >> (64 - rows.len()),
-        };
-        debug_assert!(rows.is_sorted_by_key(|r| r.len));
-        for l in 0..lanes {
-            // Lanes to spare repeat the last row.
-            let r = rows[l.min(rows.len() - 1)];
-            g.rows[l] = text[r.off as usize..].as_ptr();
-            g.len[l] = r.len;
-            g.before.0[l] = r.before as u8;
+    fn fill_up(&mut self, lanes: usize) {
+        let g = &mut *self.group;
+        for l in g.n..lanes {
+            (g.off[l], g.len[l]) = (g.off[g.n - 1], g.len[g.n - 1]);
         }
-        g
+        debug_assert!(g.len[..g.n].iter().all(|&l| {
+            (g.shortest..=g.longest).contains(&(l as usize))
+        }));
     }
 
     /// Transposes the 16 columns from `at`. Those past an item's end are 255.
     #[inline(always)]
     unsafe fn block<S: Simd>(&self, at: usize) -> [S::V; BLOCK] {
-        // SAFETY: the caller vouches for S. Rows shorter than `at + 16` by no
-        // more than PAD - 16 are read into the padding that follows the text;
+        // SAFETY: the caller vouches for S. Items shorter than `at + 16` by no
+        // more than PAD are read into the padding that follows the text;
         // beyond that, reads are moved to where they stay inside of it.
         unsafe {
+            let g = &*self.group;
             let mut cols = [S::splat(0); BLOCK];
-            if at + BLOCK <= self.shortest {
-                S::transpose(&self.rows, at, &mut cols);
-                return cols;
-            }
-            if at + BLOCK <= self.shortest + fzr_core::PAD {
-                S::transpose(&self.rows, at, &mut cols);
+            if at + BLOCK <= g.shortest + fzr_core::PAD {
+                S::transpose(self.text.as_ptr().add(at), &g.off, &mut cols);
+                if at + BLOCK <= g.shortest {
+                    return cols;
+                }
             } else {
-                let rows = self.rows.map(|r| r.wrapping_add(at).min(self.end));
-                S::transpose(&rows, 0, &mut cols);
+                let last = self.text.len() - BLOCK;
+                let off = g.off.map(|o| (o as usize + at).min(last) as u32);
+                S::transpose(self.text.as_ptr(), &off, &mut cols);
             }
             let mut left = Line([0; 64]);
             for l in 0..S::LANES {
-                left.0[l] = self.len[l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
+                left.0[l] = g.len[l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
             }
             let left = S::load(left.0.as_ptr());
             for (c, col) in cols.iter_mut().enumerate() {
@@ -173,9 +257,14 @@ impl Group {
             cols
         }
     }
+
+    #[inline(always)]
+    fn lanes(&self) -> u64 {
+        u64::MAX >> (64 - self.group.n)
+    }
 }
 
-/// Splats and tables that both passes use.
+/// Tables in registers.
 struct Lookups<S: Simd> {
     classes: (S::V, S::V),
     before: S::V,
@@ -190,25 +279,39 @@ impl<S: Simd> Lookups<S> {
     unsafe fn new(p: &Plan) -> Self {
         // SAFETY: the caller vouches for S.
         unsafe {
+            let [x, y] = S::run_columns(&p.run);
             Lookups {
                 classes: (S::table(&p.classes.0), S::table(&p.classes.1)),
                 before: S::table(&p.before),
                 after: S::table(&p.after),
                 bonus: S::table(&p.bonus),
-                x: S::table(&p.bonus.map(S::RUN_TABLES.0)),
-                y: S::table(&p.bonus.map(S::RUN_TABLES.1)),
+                x: S::table(x),
+                y: S::table(y),
             }
         }
     }
+    /// The index of the bonus of a column, given what came `before` it.
+    /// Replaces that with what the next column needs.
     #[inline(always)]
-    unsafe fn class(&self, raw: S::V) -> S::V {
+    unsafe fn index(&self, before: &mut S::V, raw: S::V) -> S::V {
         // SAFETY: the caller vouches for S.
-        unsafe { S::and(S::lut_low(self.classes.0, raw), S::lut_high(self.classes.1, raw)) }
+        unsafe {
+            let class = S::and(S::lut_low(self.classes.0, raw), S::lut_high(self.classes.1, raw));
+            let index = S::and(*before, S::lut(self.after, class));
+            *before = S::lut(self.before, class);
+            index
+        }
     }
     #[inline(always)]
-    unsafe fn bonus_index(&self, before: S::V, class: S::V) -> S::V {
+    unsafe fn bonus(&self, index: S::V) -> Bonus<S::V> {
         // SAFETY: the caller vouches for S.
-        unsafe { S::and(before, S::lut(self.after, class)) }
+        unsafe {
+            Bonus {
+                own: S::lut(self.bonus, index),
+                x: S::lut(self.x, index),
+                y: S::lut(self.y, index),
+            }
+        }
     }
 }
 
@@ -230,55 +333,54 @@ unsafe fn folded<S: Simd>(p: &Plan, raw: S::V) -> S::V {
 unsafe fn next_char<S: Simd>(tables: &[[u8; 16]], state: S::V) -> S::V {
     // SAFETY: the caller vouches for S.
     unsafe {
-        let look = |k: usize| {
-            let bias = S::splat(S::INDEX_BIAS.wrapping_sub(16 * k as u8));
-            S::lut(S::table(&tables[k]), S::add(state, bias))
-        };
-        let mut c = look(0);
-        for k in 1..tables.len() {
-            c = S::select(S::gt(state, S::splat(16 * k as u8 - 1)), look(k), c);
+        let mut c = S::lut(S::table(&tables[0]), S::add(state, S::splat(S::INDEX_BIAS)));
+        for (k, t) in tables.iter().enumerate().skip(1) {
+            let first = 16 * k as u8;
+            let i = S::add(state, S::splat(S::INDEX_BIAS.wrapping_sub(first)));
+            c = S::select(S::gt(state, S::splat(first - 1)), S::lut(S::table(t), i), c);
         }
         c
     }
 }
 
-/// Fills `raw`, `text` and `state`. Gives the lanes that match.
+/// Finds the lanes that match. With `KEEP`, fills `raw`, `text` and `state`.
 #[inline(always)]
-unsafe fn scan<S: Simd>(p: &Plan, g: &Group, c: &Columns) -> u64 {
-    // SAFETY: the caller vouches for S and made `c` for `g.longest` columns.
+unsafe fn scan<S: Simd, const KEEP: bool>(i: &Input, c: Option<&Columns>) -> u64 {
+    // SAFETY: the caller vouches for S and made `c` for this group.
     unsafe {
-        let mut state = S::splat(0);
-        for at in (0..g.longest).step_by(BLOCK) {
-            let raw = g.block::<S>(at);
-            for (i, &raw) in raw.iter().enumerate() {
-                S::store(c.raw.add((at + i) * S::LANES), raw);
-                S::store(c.text.add((at + i) * S::LANES), folded::<S>(p, raw));
-            }
-            for j in at..at + BLOCK {
-                let t = S::load(c.text.add(j * S::LANES));
-                state = S::inc(S::eq(t, next_char::<S>(&p.forward, state)), state);
-                S::store(c.state.add(j * S::LANES), state);
+        let p = i.plan;
+        let (mut state, one) = (S::splat(0), S::one());
+        for at in (0..i.group.longest).step_by(BLOCK) {
+            let raw = i.block::<S>(at);
+            for (k, &raw) in raw.iter().enumerate() {
+                let t = folded::<S>(p, raw);
+                state = S::inc(S::eq(t, next_char::<S>(&p.forward, state)), state, one);
+                if let (true, Some(c)) = (KEEP, c) {
+                    let j = (at + k) * S::LANES;
+                    S::store(c.raw.add(j), raw);
+                    S::store(c.text.add(j), t);
+                    S::store(c.state.add(j), state);
+                }
             }
         }
-        S::bits(S::eq(state, S::splat(p.pattern.len() as u8))) & g.lanes
+        S::bits(S::eq(state, S::splat(p.pattern.len() as u8))) & i.lanes()
     }
 }
 
 /// The columns `[low, high)` of each row that can be part of a match.
 struct Band {
-    low: [u16; crate::plan::MAX_PATTERN + 1],
-    high: [u16; crate::plan::MAX_PATTERN + 1],
+    low: [u16; MAX_PATTERN],
+    high: [u16; MAX_PATTERN],
 }
 
-/// Finds the band for the items in `lanes`, all of which match, and fills
-/// `own`, `x` and `y` where it needs them.
+/// Finds the band for the items in `lanes`, all of which match.
 #[inline(always)]
-unsafe fn prepare<S: Simd>(p: &Plan, g: &Group, c: &Columns, lanes: S::V) -> Band {
-    // SAFETY: the caller vouches for S and made `c` for `g.longest` columns.
+unsafe fn band<S: Simd>(i: &Input, c: &Columns, lanes: S::V) -> Band {
+    // SAFETY: the caller vouches for S and `scan` filled `c`.
     unsafe {
-        let m = p.pattern.len();
-        let mut band = Band { low: [0; _], high: [0; _] };
-        let columns = g.longest.next_multiple_of(BLOCK);
+        let m = i.plan.pattern.len();
+        let columns = i.group.longest.next_multiple_of(BLOCK);
+        let mut band = Band { low: [0; _], high: [columns as u16; _] };
         let (mut j, mut row) = (0, 0);
         while row < m {
             let state = S::load(c.state.add((j + STEP - 1) * S::LANES));
@@ -289,29 +391,17 @@ unsafe fn prepare<S: Simd>(p: &Plan, g: &Group, c: &Columns, lanes: S::V) -> Ban
             }
             j += STEP;
         }
-
-        let k = Lookups::<S>::new(p);
-        let mut state = S::splat(0);
+        if m < BOUND_ABOVE {
+            return band;
+        }
+        let (mut state, one) = (S::splat(0), S::one());
         let mut left = 0;
-        let start = band.low[0] as usize;
-        let mut class = k.class(S::load(c.raw.add((columns - 1) * S::LANES)));
         let mut j = columns;
-        while j > start {
+        while left < m {
             for _ in 0..STEP {
                 j -= 1;
-                let own = class;
-                let before = if j == 0 {
-                    S::load(g.before.0.as_ptr())
-                } else {
-                    class = k.class(S::load(c.raw.add((j - 1) * S::LANES)));
-                    S::lut(k.before, class)
-                };
-                let index = k.bonus_index(before, own);
-                S::store(c.own.add(j * S::LANES), S::lut(k.bonus, index));
-                S::store(c.x.add(j * S::LANES), S::lut(k.x, index));
-                S::store(c.y.add(j * S::LANES), S::lut(k.y, index));
                 let t = S::load(c.text.add(j * S::LANES));
-                state = S::inc(S::eq(t, next_char::<S>(&p.backward, state)), state);
+                state = S::inc(S::eq(t, next_char::<S>(&i.plan.backward, state)), state, one);
             }
             let most = S::largest(S::and(state, lanes)) as usize;
             while left < most {
@@ -334,12 +424,13 @@ unsafe fn prepare<S: Simd>(p: &Plan, g: &Group, c: &Columns, lanes: S::V) -> Ban
 /// How the recurrence holds its scores.
 trait Score<S: Simd> {
     type H: Copy;
+    const WIDE: bool;
     unsafe fn zero() -> Self::H;
     unsafe fn load(p: *const u8, j: usize) -> Self::H;
     unsafe fn store(p: *mut u8, j: usize, h: Self::H);
     unsafe fn max(a: Self::H, b: Self::H) -> Self::H;
-    /// `h - down + bonus`
-    unsafe fn arrive(h: Self::H, down: Option<S::V>, bonus: S::V) -> Self::H;
+    unsafe fn lower(h: Self::H, by: S::V) -> Self::H;
+    unsafe fn add(h: Self::H, bonus: S::V) -> Self::H;
     unsafe fn settle(eq: S::M, s: Self::H, gap: Self::H) -> (Self::H, S::M, Self::H);
     /// `settle` where the match wins over any gap.
     unsafe fn first(eq: S::M, s: S::V, gap: Self::H) -> (Self::H, Self::H);
@@ -350,6 +441,7 @@ struct Narrow;
 // SAFETY (all blocks): the caller vouches for S and the columns.
 impl<S: Simd> Score<S> for Narrow {
     type H = S::V;
+    const WIDE: bool = false;
     #[inline(always)]
     unsafe fn zero() -> S::V {
         unsafe { S::splat(0) }
@@ -367,11 +459,12 @@ impl<S: Simd> Score<S> for Narrow {
         unsafe { S::max(a, b) }
     }
     #[inline(always)]
-    unsafe fn arrive(h: S::V, down: Option<S::V>, bonus: S::V) -> S::V {
-        unsafe {
-            let h = if let Some(d) = down { S::subs(h, d) } else { h };
-            S::add(h, bonus)
-        }
+    unsafe fn lower(h: S::V, by: S::V) -> S::V {
+        unsafe { S::subs(h, by) }
+    }
+    #[inline(always)]
+    unsafe fn add(h: S::V, bonus: S::V) -> S::V {
+        unsafe { S::add(h, bonus) }
     }
     #[inline(always)]
     unsafe fn settle(eq: S::M, s: S::V, gap: S::V) -> (S::V, S::M, S::V) {
@@ -400,6 +493,7 @@ struct Wide;
 // SAFETY (all blocks): the caller vouches for S and the columns.
 impl<S: Simd> Score<S> for Wide {
     type H = [S::V; 2];
+    const WIDE: bool = true;
     #[inline(always)]
     unsafe fn zero() -> [S::V; 2] {
         unsafe { [S::splat(0); 2] }
@@ -424,7 +518,11 @@ impl<S: Simd> Score<S> for Wide {
         unsafe { S::max_wide(a, b) }
     }
     #[inline(always)]
-    unsafe fn arrive(h: [S::V; 2], _: Option<S::V>, bonus: S::V) -> [S::V; 2] {
+    unsafe fn lower(h: [S::V; 2], _: S::V) -> [S::V; 2] {
+        h
+    }
+    #[inline(always)]
+    unsafe fn add(h: [S::V; 2], bonus: S::V) -> [S::V; 2] {
         unsafe { S::add_wide(h, bonus) }
     }
     #[inline(always)]
@@ -434,11 +532,11 @@ impl<S: Simd> Score<S> for Wide {
     #[inline(always)]
     unsafe fn first(eq: S::M, s: S::V, gap: [S::V; 2]) -> ([S::V; 2], [S::V; 2]) {
         unsafe {
-            // Clears the gap where the match wins, so that `settle` agrees.
-            let zero = [S::splat(0); 2];
-            let keep = S::add_wide(zero, S::select(eq, S::splat(0), S::splat(255)));
+            // `settle` agrees once the gap is cleared where the match wins.
             // Row 0 scores at most 36, so its gaps fit in the low byte.
-            let gap = [S::and(gap[0], keep[0]), S::and(gap[1], keep[1])];
+            let zero = [S::splat(0); 2];
+            let clear = S::add_wide(zero, S::select(eq, S::splat(0), S::splat(255)));
+            let gap = [S::and(gap[0], clear[0]), S::and(gap[1], clear[1])];
             let (h, _, next) = S::settle_wide(eq, S::add_wide(zero, s), gap);
             (h, next)
         }
@@ -462,251 +560,524 @@ fn base(row: usize) -> usize {
 }
 const UNSURE: u16 = 26;
 
-/// Runs the recurrence and gives each lane's best score, less `base` if H is
-/// `Narrow`.
-#[inline(always)]
-unsafe fn recurrence<S: Simd, H: Score<S>>(
-    p: &Plan,
-    c: &Columns,
-    band: &Band,
-    out: &mut [u16; MAX_LANES],
-) {
-    // SAFETY: the caller vouches for S and filled `c` over the whole band.
-    unsafe {
-        let m = p.pattern.len();
-        let mut best = H::zero();
-        // An odd row out goes first, where it costs least.
-        let mut row = m % 2;
-        if row == 1 {
-            let (chr, sixteen) = (S::splat(p.pattern[0]), S::splat(16));
-            let mut gap = H::zero();
-            for j in band.low[0] as usize..band.high[0] as usize {
-                let b = load_bonus::<S>(c, j);
-                let eq = S::eq(S::load(c.text.add(j * S::LANES)), chr);
-                let s = S::add(b.own, S::sub(b.own, sixteen));
-                let (h, next) = H::first(eq, s, gap);
-                gap = next;
-                H::store(c.score, j, h);
-                S::run_store(c.run.add(j * S::LANES), c.won.add(j), S::run_start(eq, b));
-            }
-        }
-        while row < m {
-            let narrow = size_of::<H::H>() == size_of::<S::V>();
-            let shift = narrow && base(row + 1) > 0;
-            best = match (row, shift, row + 2 == m) {
-                (0, _, false) => pair::<S, H, true, false, false>(p, c, band, row, best),
-                (0, _, true) => pair::<S, H, true, false, true>(p, c, band, row, best),
-                (_, false, false) => pair::<S, H, false, false, false>(p, c, band, row, best),
-                (_, false, true) => pair::<S, H, false, false, true>(p, c, band, row, best),
-                (_, true, false) => pair::<S, H, false, true, false>(p, c, band, row, best),
-                (_, true, true) => pair::<S, H, false, true, true>(p, c, band, row, best),
-            };
-            row += 2;
-        }
-        H::read(best, out);
-    }
+/// R rows of the recurrence, with the cells of the latest column.
+struct Rows<S: Simd, H: Score<S>, const R: usize> {
+    gap: [H::H; R],
+    score: [H::H; R],
+    run: [S::Run; R],
 }
 
-#[inline(always)]
-unsafe fn load_bonus<S: Simd>(c: &Columns, j: usize) -> Bonus<S::V> {
-    // SAFETY: the caller vouches for S, and `c` has column j.
-    unsafe {
-        Bonus {
-            own: S::load(c.own.add(j * S::LANES)),
-            x: S::load(c.x.add(j * S::LANES)),
-            y: S::load(c.y.add(j * S::LANES)),
+impl<S: Simd, H: Score<S>, const R: usize> Rows<S, H, R> {
+    #[inline(always)]
+    unsafe fn new(b: Bonus<S::V>) -> Self {
+        // SAFETY: the caller vouches for S.
+        unsafe {
+            let nowhere = S::eq(S::splat(0), S::splat(1));
+            Rows { gap: [H::zero(); R], score: [H::zero(); R], run: [S::run_start(nowhere, b); R] }
+        }
+    }
+    /// The next column of row r, where the text equals the pattern in the
+    /// lanes of `eq`. `above` is the cell diagonally before it. Rows must be
+    /// updated from the last to the first.
+    #[inline(always)]
+    unsafe fn step(
+        &mut self,
+        r: usize,
+        eq: S::M,
+        b: Bonus<S::V>,
+        above: (H::H, S::Run),
+        lower: Option<S::V>,
+    ) {
+        // SAFETY: the caller vouches for S.
+        unsafe {
+            let from = if let Some(by) = lower { H::lower(above.0, by) } else { above.0 };
+            let s = H::add(from, S::run_bonus(above.1, b));
+            let (h, won, gap) = H::settle(eq, s, self.gap[r]);
+            self.gap[r] = gap;
+            self.score[r] = h;
+            self.run[r] = S::run_extend(above.1, won, b);
+        }
+    }
+    /// The next column of row 0 if that is the pattern's first character.
+    #[inline(always)]
+    unsafe fn step_first(&mut self, eq: S::M, b: Bonus<S::V>) {
+        // SAFETY: the caller vouches for S.
+        unsafe {
+            let s = S::add(b.own, S::sub(b.own, S::splat(16)));
+            (self.score[0], self.gap[0]) = H::first(eq, s, self.gap[0]);
+            self.run[0] = S::run_start(eq, b);
         }
     }
 }
 
-/// Two rows of the recurrence at once, which keeps the first one's results in
-/// registers. Updates the arrays in place, unless this is the LAST pair.
+/// Runs rows `row..row + R` over their band, updating the arrays in place.
+/// The FIRST pass also fills `bonus`.
 ///
-/// Both rows cover the union of their bands. Cells outside a row's own band
+/// All rows cover the union of their bands. Cells outside a row's own band
 /// may hold stale values, but nothing that counts depends on them: to the
 /// left, `state` rules out matches; to the right, no match can follow.
 #[inline(always)]
-unsafe fn pair<S: Simd, H: Score<S>, const FIRST: bool, const SHIFT: bool, const LAST: bool>(
-    p: &Plan,
+unsafe fn pass<
+    S: Simd,
+    H: Score<S>,
+    const R: usize,
+    const FIRST: bool,
+    const LAST: bool,
+    const LOWER: bool,
+>(
+    i: &Input,
+    k: &Lookups<S>,
     c: &Columns,
     band: &Band,
     row: usize,
-    mut best: H::H,
 ) -> H::H {
     // SAFETY: the caller vouches for S and filled `c` over the whole band.
     unsafe {
-        let (low, high) = (band.low[row] as usize, band.high[row + 1] as usize);
-        let chars = (S::splat(p.pattern[row]), S::splat(p.pattern[row + 1]));
-        let rows = (S::splat(row as u8), S::splat(row as u8 + 1));
-        let down = |row: usize| {
-            SHIFT.then(|| S::splat((base(row) - base(row - 1)) as u8))
-        };
-        let down = if FIRST { (None, None) } else { (down(row), down(row + 1)) };
-        let none = S::run_start(S::eq(S::splat(0), S::splat(1)), load_bonus::<S>(c, low));
-        let mut gap = (H::zero(), H::zero());
-        // The cells diagonally before the current ones.
-        let mut above = (H::zero(), none);
-        let mut upper = (H::zero(), none);
-        if !FIRST {
-            let j = low as isize - 1;
+        let p = i.plan;
+        let (low, high) = (band.low[row] as usize, band.high[row + R - 1] as usize);
+        let mut chars = [S::splat(0); R];
+        let mut numbers = [S::splat(0); R];
+        let mut lower = [None; R];
+        for r in 0..R {
+            chars[r] = S::splat(p.pattern[row + r]);
+            numbers[r] = S::splat((row + r) as u8);
+            if LOWER {
+                lower[r] = Some(S::splat((base(row + r) - base(row + r - 1)) as u8));
+            }
+        }
+        let fold = S::splat(if p.fold == Fold::Letters { 32 } else { 0 });
+        let mut rows = Rows::<S, H, R>::new(k.bonus(S::splat(0)));
+        let mut best = H::zero();
+        let mut above = (H::zero(), rows.run[0]);
+        let mut before = S::load(i.before.0.as_ptr());
+        if FIRST {
+            if low > 0 {
+                k.index(&mut before, S::load(c.raw.add((low - 1) * S::LANES)));
+            }
+        } else {
+            let back = |n: usize| (low * n) as isize - n as isize;
+            let score = c.score.offset(back(size_of::<H::H>()));
             above = (
-                H::load(c.score.offset(-(size_of::<H::H>() as isize)), low),
-                S::run_load(c.run.offset(j * S::LANES as isize), c.won.offset(j)),
+                H::load(score, 0),
+                S::run_load(c.run.offset(back(S::LANES)), c.won.offset(back(1))),
             );
         }
         for j in low..high {
-            let t = S::load(c.text.add(j * S::LANES));
-            let state = S::load(c.state.add(j * S::LANES));
-            let b = load_bonus::<S>(c, j);
-
-            let eq = S::eq_and_gt(t, chars.1, state, rows.1);
-            let s = H::arrive(upper.0, down.1, S::run_bonus(upper.1, b));
-            let (h, won, next) = H::settle(eq, s, gap.1);
-            let lower = (h, S::run_extend(upper.1, won, b));
-            gap.1 = next;
-
-            if FIRST {
-                let eq = S::eq(t, chars.0);
-                let s = S::add(b.own, S::sub(b.own, S::splat(16)));
-                let (h, next) = H::first(eq, s, gap.0);
-                upper = (h, S::run_start(eq, b));
-                gap.0 = next;
+            let at = j * S::LANES;
+            let t = S::or(S::load(c.text.add(at)), fold);
+            let state = S::load(c.state.add(at));
+            let index = if FIRST {
+                let index = k.index(&mut before, S::load(c.raw.add(at)));
+                S::store(c.bonus.add(at), index);
+                index
             } else {
-                let eq = S::eq_and_gt(t, chars.0, state, rows.0);
-                let s = H::arrive(above.0, down.0, S::run_bonus(above.1, b));
-                let (h, won, next) = H::settle(eq, s, gap.0);
-                upper = (h, S::run_extend(above.1, won, b));
-                gap.0 = next;
-                above = (H::load(c.score, j), S::run_load(c.run.add(j * S::LANES), c.won.add(j)));
+                S::load(c.bonus.add(at))
+            };
+            let b = k.bonus(index);
+            for r in (1..R).rev() {
+                let eq = S::eq_and_gt(t, chars[r], state, numbers[r]);
+                rows.step(r, eq, b, (rows.score[r - 1], rows.run[r - 1]), lower[r]);
             }
-
-            if LAST {
-                best = H::max(best, lower.0);
+            if FIRST {
+                rows.step_first(S::eq(t, chars[0]), b);
             } else {
-                H::store(c.score, j, lower.0);
-                S::run_store(c.run.add(j * S::LANES), c.won.add(j), lower.1);
+                let eq = S::eq_and_gt(t, chars[0], state, numbers[0]);
+                rows.step(0, eq, b, above, lower[0]);
+                above = (H::load(c.score, j), S::run_load(c.run.add(at), c.won.add(j)));
+            }
+            if LAST {
+                best = H::max(best, rows.score[R - 1]);
+            } else {
+                H::store(c.score, j, rows.score[R - 1]);
+                S::run_store(c.run.add(at), c.won.add(j), rows.run[R - 1]);
+            }
+        }
+        if FIRST {
+            // Later rows reach further.
+            for j in high..band.high[p.pattern.len() - 1] as usize {
+                let raw = S::load(c.raw.add(j * S::LANES));
+                S::store(c.bonus.add(j * S::LANES), k.index(&mut before, raw));
             }
         }
         best
     }
 }
 
-/// Scores `rows`, which are sorted by length. The best scores of patterns of
-/// one character come from this simpler pass.
+/// Runs the recurrence and gives each lane's best score, less `base` unless
+/// H is `Wide`. The pattern is longer than `SMALL`.
 #[inline(always)]
-unsafe fn single<S: Simd>(p: &Plan, text: &[u8], rows: &[Row], b: &mut Buffers) {
+unsafe fn recurrence<S: Simd, H: Score<S>>(
+    i: &Input,
+    c: &Columns,
+    band: &Band,
+) -> [u16; MAX_LANES] {
+    // SAFETY: the caller vouches for S and filled `c`.
+    unsafe {
+        let m = i.plan.pattern.len();
+        let k = Lookups::<S>::new(i.plan);
+        // The odd rows out go first, where they cost least.
+        let mut row = (m - 1) % S::ROWS + 1;
+        match row {
+            1 => pass::<S, H, 1, true, false, false>(i, &k, c, band, 0),
+            2 => pass::<S, H, 2, true, false, false>(i, &k, c, band, 0),
+            3 => pass::<S, H, 3, true, false, false>(i, &k, c, band, 0),
+            _ => pass::<S, H, 4, true, false, false>(i, &k, c, band, 0),
+        };
+        let mut best = H::zero();
+        while row < m {
+            let next = row + S::ROWS;
+            let lower = !H::WIDE && base(next - 1) > 0;
+            macro_rules! pass {
+                ($r:literal) => {
+                    match (lower, next == m) {
+                        (false, false) => pass::<S, H, $r, false, false, false>(i, &k, c, band, row),
+                        (false, true) => pass::<S, H, $r, false, true, false>(i, &k, c, band, row),
+                        (true, false) => pass::<S, H, $r, false, false, true>(i, &k, c, band, row),
+                        (true, true) => pass::<S, H, $r, false, true, true>(i, &k, c, band, row),
+                    }
+                };
+            }
+            best = if S::ROWS == 2 { pass!(2) } else { pass!(4) };
+            row = next;
+        }
+        let mut out = [0; MAX_LANES];
+        H::read(best, &mut out);
+        out
+    }
+}
+
+/// Scores a pattern of M characters, 0 for no match.
+#[inline(always)]
+unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
     // SAFETY: the caller vouches for S.
     unsafe {
-        let g = Group::new(text, rows, S::LANES);
+        let p = i.plan;
+        let k = Lookups::<S>::new(p);
+        let mut chars = [S::splat(0); M];
+        for (v, &c) in chars.iter_mut().zip(&p.pattern) {
+            *v = S::splat(c);
+        }
+        let mut rows = Rows::<S, Narrow, M>::new(k.bonus(S::splat(0)));
+        // The lanes in which each row has a match.
+        let mut begun = [S::eq(S::splat(0), S::splat(1)); M];
+        let mut best = S::splat(0);
+        let mut before = S::load(i.before.0.as_ptr());
+        for at in (0..i.group.longest).step_by(BLOCK) {
+            for raw in i.block::<S>(at) {
+                let t = folded::<S>(p, raw);
+                let b = k.bonus(k.index(&mut before, raw));
+                for r in (1..M).rev() {
+                    let eq = S::eq_in(begun[r - 1], t, chars[r]);
+                    begun[r] = S::either(begun[r], eq);
+                    rows.step(r, eq, b, (rows.score[r - 1], rows.run[r - 1]), None);
+                }
+                let eq = S::eq(t, chars[0]);
+                begun[0] = S::either(begun[0], eq);
+                rows.step_first(eq, b);
+                best = S::max(best, rows.score[M - 1]);
+            }
+        }
+        let mut out = [0; MAX_LANES];
+        <Narrow as Score<S>>::read(best, &mut out);
+        out
+    }
+}
+
+/// Scores a pattern of one character, 0 for no match.
+#[inline(always)]
+unsafe fn single<S: Simd>(i: &Input) -> [u16; MAX_LANES] {
+    // SAFETY: the caller vouches for S.
+    unsafe {
+        let p = i.plan;
         let k = Lookups::<S>::new(p);
         let chr = S::splat(p.pattern[0]);
         // A bonus of 8 or more decides the score, even if a greater follows.
         let decided = S::splat(16 + 8);
-        let mut before = S::load(g.before.0.as_ptr());
+        let mut before = S::load(i.before.0.as_ptr());
         let mut best = S::splat(0);
-        for at in (0..g.longest).step_by(BLOCK) {
-            for raw in g.block::<S>(at) {
-                let class = k.class(raw);
-                let own = S::lut(k.bonus, k.bonus_index(before, class));
-                before = S::lut(k.before, class);
+        for at in (0..i.group.longest).step_by(BLOCK) {
+            for raw in i.block::<S>(at) {
+                let own = S::lut(k.bonus, k.index(&mut before, raw));
                 let eq = S::eq_and_gt(folded::<S>(p, raw), chr, decided, best);
                 best = S::max(best, S::keep(eq, own));
             }
-            if S::bits(S::gt(decided, best)) & g.lanes == 0 {
+            if S::bits(S::gt(decided, best)) & i.lanes() == 0 {
                 break;
             }
         }
-        let mut found = Line([0; 64]);
-        S::store(found.0.as_mut_ptr(), best);
-        for (r, &best) in rows.iter().zip(&found.0) {
-            if best != 0 {
-                b.hit(r.item, 2 * u16::from(best) - 16);
-            }
-        }
+        // 16 + bonus becomes 16 + 2 * bonus, and 0 stays 0.
+        let score = S::add(best, S::subs(best, S::splat(16)));
+        let mut out = [0; MAX_LANES];
+        <Narrow as Score<S>>::read(score, &mut out);
+        out
     }
 }
 
-impl Buffers {
+/// Scores a group. FRESH items may not match; if few do, those that do are
+/// left for another group.
+struct Process<'a, S, const FRESH: bool> {
+    input: Input<'a>,
+    shared: &'a mut Shared,
+    wide: bool,
+    s: PhantomData<S>,
+}
+
+impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
+    /// Lanes that match but were not scored.
+    type Out = u64;
     #[inline(always)]
-    fn hit(&mut self, item: u32, score: u16) {
-        self.scores[item as usize] = score;
-        self.found[item as usize / 64] |= 1 << (item % 64);
+    unsafe fn run(mut self) -> u64 {
+        // SAFETY: the caller vouches for S.
+        unsafe {
+            self.input.fill_up(S::LANES);
+            let i = &self.input;
+            let Shared { work, out, unsure } = self.shared;
+            let m = i.plan.pattern.len();
+            if m == 1 {
+                out.put(i.group, &single::<S>(i));
+                return 0;
+            }
+            // The share of matches, of 256, that makes up for the lanes lost
+            // to other items.
+            let enough = if m <= SMALL { 140 } else { 190 };
+            if FRESH && work.density < enough {
+                let found = scan::<S, false>(i, None);
+                work.saw::<S>(found);
+                return found;
+            }
+            if m <= SMALL {
+                let scores = match m {
+                    2 => small::<S, 2>(i),
+                    3 => small::<S, 3>(i),
+                    _ => small::<S, 4>(i),
+                };
+                if FRESH {
+                    work.saw::<S>(S::nonzero(&scores) & i.lanes());
+                }
+                out.put(i.group, &scores);
+                return 0;
+            }
+            let columns = work.columns(i.group.longest, S::LANES);
+            let found = scan::<S, true>(i, Some(&columns));
+            if FRESH {
+                work.saw::<S>(found);
+                if found.count_ones() as usize * 256 < S::LANES * enough {
+                    return found;
+                }
+            }
+            let mut lanes = Line([0; 64]);
+            for l in 0..S::LANES {
+                lanes.0[l] = if found >> l & 1 == 1 { 255 } else { 0 };
+            }
+            let band = band::<S>(i, &columns, S::load(lanes.0.as_ptr()));
+            let (mut scores, base) = if self.wide {
+                (recurrence::<S, Wide>(i, &columns, &band), 0)
+            } else {
+                (recurrence::<S, Narrow>(i, &columns, &band), base(m - 1) as u16)
+            };
+            let g = &*i.group;
+            for l in 0..g.n {
+                if found >> l & 1 == 0 {
+                    scores[l] = 0;
+                } else if base > 0 && scores[l] <= UNSURE {
+                    let (off, len, item) = (g.off[l], g.len[l], g.item[l]);
+                    unsure.push(Row { off, len, item, before: i.before.0[l] });
+                } else {
+                    scores[l] += base;
+                }
+            }
+            out.put(g, &scores);
+            0
+        }
     }
 }
 
-/// Scores one group. With `FRESH`, a group with few matches passes them on to
-/// `b.again` instead.
-#[inline(always)]
-unsafe fn group<S: Simd, H: Score<S>, const FRESH: bool>(
-    p: &Plan,
-    text: &[u8],
-    rows: &[Row],
-    b: &mut Buffers,
-) {
-    // SAFETY: the caller vouches for S.
-    unsafe {
-        let g = Group::new(text, rows, S::LANES);
-        let c = b.columns(g.longest, S::LANES);
-        let mut found = scan::<S>(p, &g, &c);
-        if found == 0 {
-            return;
-        }
-        if FRESH && found.count_ones() as usize * 4 < S::LANES * 3 {
-            while found != 0 {
-                b.again.push(rows[found.trailing_zeros() as usize]);
-                found &= found - 1;
+impl Work {
+    /// Takes note of how many items of a group matched.
+    #[inline(always)]
+    fn saw<S: Simd>(&mut self, found: u64) {
+        let share = found.count_ones() as usize * 256 / S::LANES;
+        self.density = (self.density * 7 + share) / 8;
+    }
+}
+
+/// Where items come from.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    plan: &'a Plan,
+    text: &'a [u8],
+    /// `Plan::before_class` of the character before each item.
+    before: &'a Line,
+}
+
+/// Takes in a chunk's items one by one.
+pub struct Engine<'a, S: Simd> {
+    source: Source<'a>,
+    b: &'a mut Buffers,
+    s: PhantomData<S>,
+}
+
+// SAFETY (all blocks): whoever calls an unsafe method vouches for S.
+impl<'a, S: Simd> Engine<'a, S> {
+    /// `text` is a chunk's text with its padding.
+    #[inline(always)]
+    pub fn new(plan: &'a Plan, text: &'a [u8], items: usize, b: &'a mut Buffers) -> Self {
+        assert!(text.len() >= fzr_core::PAD);
+        b.shared.out.start(items);
+        let before = &plan.before_item;
+        Engine { source: Source { plan, text, before }, b, s: PhantomData }
+    }
+
+    /// Adds an item of 1 to `SHORT` bytes that may match.
+    #[inline(always)]
+    pub unsafe fn add(&mut self, off: u32, len: u32, item: u32) {
+        let start = self.source.text.as_ptr().wrapping_add(off as usize);
+        let bin = bin(len);
+        let g = &mut self.b.fresh.0[bin];
+        g.push(off, len, item);
+        unsafe {
+            S::prefetch(start);
+            S::prefetch(start.wrapping_add(len as usize - 1));
+            if g.n == S::LANES {
+                self.fresh(bin);
             }
-            return;
         }
-        let mut lanes = Line([0; 64]);
-        for l in 0..S::LANES {
-            lanes.0[l] = if found >> l & 1 == 1 { 255 } else { 0 };
+    }
+
+    /// Adds an item that is known to match.
+    pub fn add_long(&mut self, row: Row) {
+        self.b.long.push(row);
+    }
+
+    /// Takes the score of an item that was dealt with elsewhere.
+    pub fn put(&mut self, item: usize, score: u16) {
+        let out = &mut self.b.shared.out;
+        out.scores[item] = score;
+        out.zeros[item / 64] |= 1 << (item % 64);
+    }
+
+    /// Scores what is left and lists the matches.
+    #[inline(always)]
+    pub unsafe fn finish(mut self, out: &mut Vec<Hit>) {
+        unsafe {
+            // Neighbouring bins now share groups.
+            let mut rest = Group::EMPTY;
+            for bin in 0..self.b.fresh.0.len() {
+                while rest.take_from(&mut self.b.fresh.0[bin], S::LANES) {
+                    self.fresh_rest(&mut rest);
+                }
+            }
+            if rest.n > 0 {
+                self.fresh_rest(&mut rest);
+            }
+            for bin in &mut self.b.matching.0 {
+                while rest.take_from(bin, S::LANES) {
+                    self.source.process::<S, false>(&mut rest, &mut self.b.shared, false);
+                    rest.n = 0;
+                }
+            }
+            if rest.n > 0 {
+                self.source.process::<S, false>(&mut rest, &mut self.b.shared, false);
+            }
+            let shared = &mut self.b.shared;
+            self.source.rows::<S>(&mut self.b.long, shared, false);
+            let mut unsure = std::mem::take(&mut shared.unsure);
+            self.source.rows::<S>(&mut unsure, shared, true);
+            shared.unsure = unsure;
+            shared.out.hits::<S>(out);
         }
-        let band = prepare::<S>(p, &g, &c, S::load(lanes.0.as_ptr()));
-        let mut scores = [0; MAX_LANES];
-        recurrence::<S, H>(p, &c, &band, &mut scores);
-        let narrow = size_of::<H::H>() == size_of::<S::V>();
-        let base = if narrow { base(p.pattern.len() - 1) as u16 } else { 0 };
+    }
+
+    unsafe fn fresh(&mut self, bin: usize) {
+        let Buffers { fresh, matching, shared, .. } = &mut *self.b;
+        let g = &mut fresh.0[bin];
+        unsafe {
+            let found = self.source.process::<S, true>(g, shared, false);
+            self.source.regroup::<S>(g, found, matching, shared);
+        }
+        g.n = 0;
+    }
+
+    unsafe fn fresh_rest(&mut self, g: &mut Group) {
+        let Buffers { matching, shared, .. } = &mut *self.b;
+        unsafe {
+            let found = self.source.process::<S, true>(g, shared, false);
+            self.source.regroup::<S>(g, found, matching, shared);
+        }
+        g.n = 0;
+    }
+}
+
+#[inline(always)]
+fn bin(len: u32) -> usize {
+    (len as usize - 1) / BLOCK % (SHORT / BLOCK)
+}
+
+impl Group {
+    /// Moves items over until this group is full, which gives true, or `from`
+    /// is empty. `from` holds longer items than any so far.
+    fn take_from(&mut self, from: &mut Group, lanes: usize) -> bool {
+        while from.n > 0 && self.n < lanes {
+            if self.n == 0 {
+                self.shortest = from.shortest;
+            }
+            self.longest = from.longest;
+            from.n -= 1;
+            self.push(from.off[from.n], from.len[from.n], from.item[from.n]);
+        }
+        self.n == lanes
+    }
+}
+
+// SAFETY (all blocks): the caller vouches for S.
+impl Source<'_> {
+    #[inline(always)]
+    unsafe fn process<S: Simd, const FRESH: bool>(
+        self,
+        group: &mut Group,
+        shared: &mut Shared,
+        wide: bool,
+    ) -> u64 {
+        let Source { plan, text, before } = self;
+        let input = Input { plan, text, group, before };
+        unsafe { S::enter(Process::<S, FRESH> { input, shared, wide, s: PhantomData }) }
+    }
+
+    /// Collects the lanes in `found` in the bins of matching items.
+    #[inline(always)]
+    unsafe fn regroup<S: Simd>(
+        self,
+        from: &Group,
+        mut found: u64,
+        matching: &mut Bins,
+        shared: &mut Shared,
+    ) {
         while found != 0 {
             let l = found.trailing_zeros() as usize;
             found &= found - 1;
-            if base > 0 && scores[l] <= UNSURE {
-                b.wide.push(rows[l]);
-            } else {
-                b.hit(rows[l].item, base + scores[l]);
+            let g = &mut matching.0[bin(from.len[l])];
+            g.push(from.off[l], from.len[l], from.item[l]);
+            if g.n == S::LANES {
+                unsafe { self.process::<S, false>(g, shared, false) };
+                g.n = 0;
             }
         }
     }
-}
 
-/// Scores `rows`, sorted by length, none longer than `MAX_COLUMNS`. The
-/// results go to `b.scores` and `b.found`.
-///
-/// # Safety
-/// The CPU must have the instruction set S stands for.
-#[inline(always)]
-pub unsafe fn score<S: Simd>(p: &Plan, text: &[u8], rows: &[Row], b: &mut Buffers) {
-    // SAFETY: passed on to the caller.
-    unsafe {
-        if p.pattern.len() == 1 {
-            rows.chunks(S::LANES).for_each(|r| single::<S>(p, text, r, b));
-            return;
-        }
+    #[inline(always)]
+    unsafe fn rows<S: Simd>(self, rows: &mut Vec<Row>, shared: &mut Shared, wide: bool) {
+        rows.sort_unstable_by_key(|r| r.len);
         for r in rows.chunks(S::LANES) {
-            group::<S, Narrow, true>(p, text, r, b);
+            let mut g = Group::EMPTY;
+            let mut before = Line([r[r.len() - 1].before; 64]);
+            for (l, r) in r.iter().enumerate() {
+                g.push(r.off, r.len, r.item);
+                before.0[l] = r.before;
+            }
+            (g.shortest, g.longest) = (r[0].len as usize, r[r.len() - 1].len as usize);
+            let source = Source { before: &before, ..self };
+            unsafe { source.process::<S, false>(&mut g, shared, wide) };
         }
-        let again = std::mem::take(&mut b.again);
-        for r in again.chunks(S::LANES) {
-            group::<S, Narrow, false>(p, text, r, b);
-        }
-        b.again = again;
-        b.again.clear();
-        let mut wide = std::mem::take(&mut b.wide);
-        wide.sort_unstable_by_key(|r| r.len);
-        for r in wide.chunks(S::LANES) {
-            group::<S, Wide, false>(p, text, r, b);
-        }
-        b.wide = wide;
-        b.wide.clear();
+        rows.clear();
     }
 }

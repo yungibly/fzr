@@ -77,10 +77,31 @@ pub(crate) fn summarize(text: &[u8], items: &[ItemSpan], out: &mut Summary) {
 }
 
 fn summarize_scalar(text: &[u8], items: &[ItemSpan], out: &mut Summary) {
+    /// Eight bytes at a time, in a tree, as a single chain of ORs is what
+    /// limits the plain loop.
+    #[inline(always)]
+    fn word(w: u64) -> u64 {
+        let s = |i: u32| SIGNATURES[(w >> (8 * i)) as u8 as usize];
+        ((s(0) | s(1)) | (s(2) | s(3))) | ((s(4) | s(5)) | (s(6) | s(7)))
+    }
     for (i, s) in items.iter().enumerate() {
         let t = &text[s.off as usize..][..s.len as usize];
-        let (sig, or) = t.iter().fold((0, 0), |(s, o), &b| (s | SIGNATURES[b as usize], o | b));
-        out.set(i, t, sig, or >= 128);
+        let (words, _) = t.as_chunks::<8>();
+        let (mut sig, mut or) = (0, 0);
+        for w in words {
+            let w = u64::from_le_bytes(*w);
+            (sig, or) = (sig | word(w), or | w);
+        }
+        if let Some(w) = t.last_chunk::<8>() {
+            // Overlaps the words above, which changes nothing.
+            let w = u64::from_le_bytes(*w);
+            (sig, or) = (sig | word(w), or | w);
+        } else {
+            for &b in t {
+                (sig, or) = (sig | SIGNATURES[b as usize], or | b as u64);
+            }
+        }
+        out.set(i, t, sig, or & 0x8080_8080_8080_8080 != 0);
     }
 }
 

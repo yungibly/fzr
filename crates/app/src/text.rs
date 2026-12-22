@@ -1,5 +1,5 @@
 //! Small helpers on top of `fzr_tui::text`.
-pub use fzr_tui::text::{clusters, fit, fit_end, width};
+pub use fzr_tui::text::{clusters, fit, width};
 use std::borrow::Cow;
 
 /// Bytes as text; invalid sequences become U+FFFD, as fzf shows them.

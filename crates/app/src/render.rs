@@ -121,7 +121,14 @@ impl State {
         }
     }
 
-    pub fn draw(&self, canvas: &mut dyn Canvas) {
+    pub fn draw(&mut self, canvas: &mut dyn Canvas) {
+        let room = self.query_room();
+        let view = self.line.view(room);
+        self.query_view = [view.before.to_owned(), view.after.to_owned()];
+        self.draw_all(canvas);
+    }
+
+    fn draw_all(&self, canvas: &mut dyn Canvas) {
         let now = Instant::now();
         let (w, h) = self.size;
         canvas.fill(0, 0, w.max(0) as u16, h.max(0) as u16, Style::default());
@@ -254,7 +261,9 @@ impl State {
             return;
         }
         if text.spans.is_empty() && !text.text.contains('\t') {
-            win.put_until(x, y, x + columns, &repeat(&text.text, columns.max(0) as usize), pair.style());
+            // The last copy may be cut off.
+            let line = repeat(&text.text, (columns.max(0) + own) as usize);
+            win.put_until(x, y, x + columns, &line, pair.style());
             return;
         }
         let mut at = x;
@@ -448,7 +457,7 @@ impl State {
         let end = prompt.text.len();
         let x = draw_text(&mut part.win, 0, y, w, 0, &prompt.text, 0..end, &runs, p.prompt, self.o.tabstop);
 
-        let view = self.line.view(self.query_room());
+        let [before, following] = &self.query_view;
         let mut after = x;
         let mut cursor = x;
         if self.line.is_empty() {
@@ -459,8 +468,8 @@ impl State {
             if !self.paused && (self.following.blocked || self.waits_visibly()) {
                 pair = pair.with_attr(Attr::DIM.0);
             }
-            cursor = part.win.put(x, y, view.before, pair.style());
-            after = part.win.put(cursor, y, view.after, pair.style()).max(after);
+            cursor = part.win.put(x, y, before, pair.style());
+            after = part.win.put(cursor, y, following, pair.style()).max(after);
         }
         self.draw_info(&mut part, after + 1, now);
         if !self.following.blocked && !self.waits_visibly() && w > 0 {
@@ -540,7 +549,7 @@ impl State {
             _ => None,
         };
         let columns = output.as_ref().map_or(width(&numbers) as i32, |o| self.columns(&o.text));
-        let mut print = |part: &mut Part, x: i32, row: i32, room: i32| -> i32 {
+        let print = |part: &mut Part, x: i32, row: i32, room: i32| -> i32 {
             let y = part.row(row);
             match &output {
                 Some(text) => self.print(&mut part.win, x, y, x + room, text, p.info),
@@ -561,7 +570,7 @@ impl State {
                 if !below {
                     return;
                 }
-                if self.reading {
+                if self.spins() {
                     part.put(0, 1, &picture, spin);
                 }
                 (x, row) = (spinner_room, 1);
@@ -570,7 +579,7 @@ impl State {
                 if !below {
                     return;
                 }
-                let spinning = self.reading && spinner > 0;
+                let spinning = self.spins() && spinner > 0;
                 let room = w - 1 - if spinning { spinner_room } else { 0 };
                 let shown = if output.is_some() { columns } else { columns.min(room.max(0)) };
                 let fill = w - shown - 2;
@@ -596,7 +605,7 @@ impl State {
             InfoStyle::Inline => {
                 let prefix = &self.o.info_prefix;
                 let (n, _) = fit(prefix, (w - after_query).max(0) as usize);
-                let pair = if self.reading { p.spinner } else { p.prompt };
+                let pair = if self.spins() { p.spinner } else { p.prompt };
                 (x, row) = (part.put(after_query, 0, &prefix[..n], pair.style()), 0);
             }
             InfoStyle::InlineRight => {
@@ -605,7 +614,7 @@ impl State {
                 if prefix.is_empty() {
                     x = after_query.max(w - columns - spinner_room - 1);
                     if spinner > 0 && x + spinner <= w {
-                        if self.reading {
+                        if self.spins() {
                             part.put(x, 0, &picture, spin);
                         }
                         x += spinner;
@@ -614,7 +623,7 @@ impl State {
                 } else {
                     x = after_query.max(w - columns - width(prefix) as i32 - 1);
                     let (n, _) = fit(prefix, (w - x).max(0) as usize);
-                    let pair = if self.reading { p.spinner } else { p.prompt };
+                    let pair = if self.spins() { p.spinner } else { p.prompt };
                     x = part.put(x, 0, &prefix[..n], pair.style());
                 }
             }
@@ -623,7 +632,7 @@ impl State {
         let room = w - x - 1;
         let start = x;
         x = print(part, x, row, room);
-        if style == InfoStyle::Inline && self.reading && spinner_room > 0 && columns + spinner < room {
+        if style == InfoStyle::Inline && self.spins() && spinner_room > 0 && columns + spinner < room {
             part.put(x + 1, row, &picture, spin);
             x += spinner_room;
         }
@@ -984,7 +993,7 @@ impl State {
 
     /// Something on the screen moves by itself.
     pub fn animated(&self) -> bool {
-        self.reading && !self.o.no_input && self.o.info != InfoStyle::Hidden
+        self.reading && self.shows_info()
     }
 }
 

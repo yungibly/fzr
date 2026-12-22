@@ -43,31 +43,30 @@ impl Builder {
     /// Handles printable ASCII after any indentation, which is nearly every
     /// line there is. Offsets move by a constant, so spans are only shifted.
     fn simple(&mut self, raw: &[u8], styles: &[Span]) -> bool {
-        let mut column = 0;
-        let mut lead = 0;
-        for &b in raw {
-            match b {
-                b'\t' => column += self.tabstop - column % self.tabstop,
-                b' ' => column += 1,
-                _ => break,
-            }
-            lead += 1;
-        }
+        let lead = raw.iter().position(|b| !matches!(b, b' ' | b'\t')).unwrap_or(raw.len());
+        // The column where `raw[..n]` ends, for an `n` up to `lead`.
+        let after = |n: usize| {
+            let stop = |column, &b: &u8| match b {
+                b'\t' => column + self.tabstop - column % self.tabstop,
+                _ => column + 1,
+            };
+            raw[..n].iter().fold(0, stop)
+        };
+        let column = after(lead);
         let rest = &raw[lead..];
         // No early exit: the compiler turns this into wide comparisons.
         if !rest.iter().fold(true, |ok, &b| ok & (b.wrapping_sub(b' ') < 0x5f)) {
             return false;
         }
         let Ok(rest) = std::str::from_utf8(rest) else { return false };
+        let at = |n: u32| {
+            let n = n as usize;
+            (if n < lead { after(n) } else { n - lead + column }) as u32
+        };
+        let filled = styles.iter().filter(|s| s.start < s.end);
+        self.spans.extend(filled.map(|s| Span { start: at(s.start), end: at(s.end), style: s.style }));
         self.text.extend(std::iter::repeat_n(' ', column));
         self.text.push_str(rest);
-        let at = |raw: u32| if raw as usize <= lead { None } else { Some(raw as usize - lead + column) };
-        for s in styles.iter().filter(|s| s.start < s.end) {
-            if let Some(end) = at(s.end) {
-                let start = at(s.start).unwrap_or(column);
-                self.spans.push(Span { start: start as u32, end: end as u32, style: s.style });
-            }
-        }
         true
     }
 

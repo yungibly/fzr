@@ -35,6 +35,11 @@ impl Term {
         if other.case_sensitive && !self.case_sensitive || self.normalize && !other.normalize {
             return false;
         }
+        // Where fuzzy terms alone tell characters from their lowercase forms.
+        let is_peculiar = |c: &u32| *c >= 128 && !chars::is_lowercase_of_capitals(*c);
+        if other.kind == Kind::Fuzzy && other.needles().any(|n| n.text.iter().any(is_peculiar)) {
+            return false;
+        }
         let covers = |a: &[u32], b: &[u32]| match (self.kind, other.kind) {
             (_, Fuzzy) => {
                 let mut rest = a.iter();

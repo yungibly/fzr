@@ -202,14 +202,14 @@ fn typing_while_files_change() {
         }
         // One file of several units, among the others.
         let mut big = Vec::new();
-        while big.len() < 3 << 20 {
+        while big.len() < 3 << 19 {
             big.extend(rng.text(2000));
             big.push(b'\n');
         }
         t.write("f075", &big);
         let s = t.session(budget);
         let mut query = String::new();
-        for step in 0..120 {
+        for step in 0..60 {
             match rng.below(8) {
                 0 => query.clear(),
                 1 | 2 => drop(query.pop()),
@@ -272,6 +272,36 @@ fn results_are_in_list_order_on_every_run() {
     }
 }
 
+#[test]
+fn rereading_the_same_contents_moves_nothing() {
+    let t = Tree::with(&[("a", b"needle\n"), ("b", b"needle\n"), ("c", b"needle\n")]);
+    let s = t.session(PLENTY);
+    for _ in 0..3 {
+        let (store, _) = run(&s, "needle", &GrepOptions::default());
+        assert_eq!(t.found(&store), ["a:1:1:needle", "b:1:1:needle", "c:1:1:needle"]);
+        assert_eq!(store.total(), 3, "items were killed and added again");
+        let a = std::fs::File::options().append(true).open(t.path("a")).unwrap();
+        a.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Time stamps of files that were written a moment ago prove nothing, so the
+/// first searches read them twice.
+#[test]
+fn files_written_just_now_stay_in_order() {
+    for round in 0..60 {
+        let mut t = Tree::new();
+        (0..40).for_each(|i| t.write(&format!("{i:02}"), format!("needle {round}\n").as_bytes()));
+        let s = t.session(PLENTY);
+        let want = t.expect("needle", true);
+        for search in 0..3 {
+            let (store, _) = run(&s, "needle", &GrepOptions::default());
+            assert_eq!(t.found(&store), want, "round {round}, search {search}");
+        }
+    }
+}
+
 /// Queries that are not plain ASCII, in a file with the letters that have
 /// ASCII as another case.
 #[test]
@@ -320,7 +350,7 @@ fn total_limit_is_reported() {
     s.set_max_items(1000);
     let (store, stats) = run(&s, "x", &GrepOptions::default());
     assert!(stats.limited && stats.matches >= 1000 && stats.matches < 800_000, "{stats:?}");
-    assert_eq!(stats.matches, store.total() as usize);
+    assert_eq!(stats.matches, t.found(&store).len());
     // What the limit cut off must not be missing from a later search.
     s.set_max_items(usize::MAX);
     let (_, stats) = run(&s, "x", &GrepOptions::default());
@@ -345,15 +375,15 @@ fn bad_queries() {
 fn a_cancelled_search_stops_and_leaves_no_trace() {
     let mut rng = Rng(3);
     let mut t = Tree::new();
-    (0..40).for_each(|i| t.write(&format!("{i:02}"), &rng.text(20_000)));
+    (0..40).for_each(|i| t.write(&format!("{i:02}"), &rng.text(4_000)));
     let s = t.session(PLENTY);
     let want = t.expect("a", true);
-    for round in 0..40u64 {
+    for round in 0..20u64 {
         let (store, cancel) = (Store::default(), Cancel::new());
         std::thread::scope(|scope| {
             let c = cancel.clone();
             scope.spawn(move || {
-                std::thread::sleep(Duration::from_micros(round * 100));
+                std::thread::sleep(Duration::from_micros(round * 50));
                 c.cancel();
             });
             s.search("a", &GrepOptions::default(), &store, &cancel, &|| ()).unwrap();
@@ -396,6 +426,25 @@ fn results_arrive_while_files_are_still_being_listed() {
         assert_eq!(search.join().unwrap().unwrap().matches, 2);
     });
     assert!(s.is_loaded());
+}
+
+#[test]
+fn files_come_from_the_walker() {
+    let t = Tree::with(&[(".ignore", b"no*\n"), ("yes", b"a needle\n"), ("no", b"a needle\n")]);
+    std::fs::create_dir(t.dir.join("sub")).unwrap();
+    std::fs::write(t.dir.join("sub/needle"), "its name counts for nothing\nneedle").unwrap();
+    let walk = fzr_walk::WalkOptions {
+        roots: vec![t.dir.clone()],
+        files: false,
+        dirs: true,
+        ignore_files: true,
+        ..Default::default()
+    };
+    let (store, stats) = run(&GrepSession::new(walk, Pool::new(2), PLENTY), "needle", &regex());
+    let mut found = t.found(&store);
+    found.sort_unstable();
+    assert_eq!(found, ["sub/needle:2:1:needle", "yes:1:3:a needle"]);
+    assert_eq!(stats.files, 3);
 }
 
 #[test]

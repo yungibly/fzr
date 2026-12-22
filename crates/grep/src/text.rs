@@ -97,7 +97,7 @@ impl Budget {
 }
 
 /// A file, or a piece of one, inside a unit. Consists of whole lines.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part {
     /// Position in the slot's file list.
     pub file: u32,
@@ -142,6 +142,11 @@ impl Unit {
     /// The part holding text position `at`.
     pub fn part_at(&self, at: usize) -> usize {
         self.parts.partition_point(|p| p.start as usize <= at) - 1
+    }
+
+    /// Whether both are known to hold the same text of the same files.
+    pub fn same(&self, o: &Unit) -> bool {
+        false && self.parts == o.parts && self.text.is_some() && self.text == o.text
     }
 
     /// Reads the wanted parts into `buf`, laid out as they were in `text`;

@@ -59,6 +59,14 @@ impl Needle<'_> {
         let c = if self.case_sensitive { c } else { chars::to_lower(c) };
         if self.normalize { chars::normalize(c) } else { c }
     }
+
+    /// The same as fzf's dynamic programming algorithm does it, which leaves
+    /// alone what has a lowercase form but is not a capital letter, like U+2163.
+    #[inline(always)]
+    fn fold_v2(&self, c: u32, class: u8) -> u32 {
+        let c = if !self.case_sensitive && class == UPPER { chars::to_lower(c) } else { c };
+        if self.normalize { chars::normalize(c) } else { c }
+    }
 }
 
 /// A match, in characters.
@@ -151,6 +159,9 @@ impl Algo {
         if n * m > V2_MAX_CELLS || m > V2_MAX_PATTERN {
             return self.fuzzy_v1(text, needle, pos);
         }
+        if m == 1 {
+            return self.single(text, needle, pos);
+        }
         s.folded.clear();
         s.bonus.clear();
         s.first.clear();
@@ -158,14 +169,9 @@ impl Algo {
         let mut prev = self.tables.initial;
         let mut last = 0;
         for i in 0..n {
-            let mut c = text.at(i);
+            let c = text.at(i);
             let class = self.class(c);
-            if !needle.case_sensitive && class == UPPER {
-                c = chars::to_lower(c);
-            }
-            if needle.normalize {
-                c = chars::normalize(c);
-            }
+            let c = needle.fold_v2(c, class);
             s.folded.push(c);
             s.bonus.push(self.bonus(prev, class));
             prev = class;
@@ -179,35 +185,37 @@ impl Algo {
         if s.first.len() < m {
             return None;
         }
-        if m == 1 {
-            return Some(self.single(s, pat[0], pos));
-        }
-        self.align(needle.text, last, pos, s)
+        Some(self.align(needle.text, last, pos, s))
     }
 
     /// The best occurrence of a single character.
-    fn single(&self, s: &Scratch, c: u32, pos: Option<&mut Vec<u32>>) -> Match {
-        let (mut best, mut at) = (0, 0);
-        for i in s.first[0]..s.folded.len() {
-            if s.folded[i] != c {
+    fn single<T: Text>(&self, text: T, needle: &Needle, pos: Option<&mut Vec<u32>>) -> Option<Match> {
+        let mut best = None;
+        for i in 0..text.len() {
+            let c = text.at(i);
+            let class = self.class(c);
+            if needle.fold_v2(c, class) != needle.text[0] {
                 continue;
             }
-            let bonus = s.bonus[i];
-            let score = SCORE_MATCH + bonus * FIRST_CHAR_MULTIPLIER;
-            if score > best || !self.forward && score >= best {
-                (best, at) = (score, i);
+            let prev = if i == 0 { self.tables.initial } else { self.class(text.at(i - 1)) };
+            let bonus = self.bonus(prev, class);
+            if best.is_none_or(|(b, _)| bonus > b || !self.forward && bonus == b) {
+                best = Some((bonus, i));
                 if self.forward && bonus >= BONUS_BOUNDARY {
                     break;
                 }
             }
         }
+        let (bonus, at) = best?;
         if let Some(pos) = pos {
             pos.push(at as u32);
         }
-        Match { start: at, end: at + 1, score: best as i64 }
+        let score = (SCORE_MATCH + bonus * FIRST_CHAR_MULTIPLIER) as i64;
+        Some(Match { start: at, end: at + 1, score })
     }
 
-    fn align(&self, pat: &[u32], last: usize, pos: Option<&mut Vec<u32>>, s: &mut Scratch) -> Option<Match> {
+    /// Aligns `pat` with the text that `s` describes, up to position `last`.
+    fn align(&self, pat: &[u32], last: usize, pos: Option<&mut Vec<u32>>, s: &mut Scratch) -> Match {
         let m = pat.len();
         let f0 = s.first[0];
         let width = last + 1 - f0;
@@ -274,7 +282,7 @@ impl Algo {
             None => f0,
             Some(pos) => trace(s, width, m, last, best_at, |j| pos.push(j as u32)),
         };
-        Some(Match { start, end: best_at + 1, score: best as i64 })
+        Match { start, end: best_at + 1, score: best as i64 }
     }
 
     /// The greedy algorithm: the shortest tail of the first match.

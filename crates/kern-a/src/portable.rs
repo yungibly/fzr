@@ -33,13 +33,22 @@ fn join(v: [u16; N]) -> [A; 2] {
 // demands. No instruction set is assumed.
 impl Simd for Portable {
     const LANES: usize = N;
+    const ROWS: usize = 2;
     type V = A;
     type M = A;
     /// The bonus, 0 for none.
     type Run = A;
     const INDEX_BIAS: u8 = 0x70;
-    const RUN_TABLES: (fn(u8) -> u8, fn(u8) -> u8) = (run_from, run_restart);
 
+    #[inline(always)]
+    fn run_columns(t: &RunTables) -> [&[u8; 16]; 2] {
+        t.by_choice()
+    }
+
+    #[inline(never)]
+    unsafe fn enter<T: Task>(t: T) -> T::Out {
+        unsafe { t.run() }
+    }
     #[inline(always)]
     unsafe fn splat(b: u8) -> A {
         A([b; N])
@@ -101,6 +110,14 @@ impl Simd for Portable {
         map(a, b, |a, b| truth(a == b))
     }
     #[inline(always)]
+    unsafe fn eq_in(m: A, a: A, b: A) -> A {
+        unsafe { Self::and(m, Self::eq(a, b)) }
+    }
+    #[inline(always)]
+    unsafe fn either(a: A, b: A) -> A {
+        unsafe { Self::or(a, b) }
+    }
+    #[inline(always)]
     unsafe fn eq_and_gt(a: A, b: A, c: A, d: A) -> A {
         unsafe { Self::and(Self::eq(a, b), Self::gt(c, d)) }
     }
@@ -117,7 +134,7 @@ impl Simd for Portable {
         unsafe { Self::and(m, a) }
     }
     #[inline(always)]
-    unsafe fn inc(m: A, a: A) -> A {
+    unsafe fn inc(m: A, a: A, _: A) -> A {
         unsafe { Self::sub(a, m) }
     }
     #[inline(always)]
@@ -182,9 +199,11 @@ impl Simd for Portable {
         unsafe { Self::store(p, r) }
     }
     #[inline(always)]
-    unsafe fn transpose(rows: &[*const u8; MAX_LANES], at: usize, out: &mut [A; BLOCK]) {
-        for (i, row) in rows[..N].iter().enumerate() {
-            let r = unsafe { row.wrapping_add(at).cast::<[u8; BLOCK]>().read() };
+    unsafe fn prefetch(_: *const u8) {}
+    #[inline(always)]
+    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [A; BLOCK]) {
+        for (i, &row) in rows[..N].iter().enumerate() {
+            let r = unsafe { text.add(row as usize).cast::<[u8; BLOCK]>().read() };
             for c in 0..BLOCK {
                 out[c].0[i] = r[c];
             }

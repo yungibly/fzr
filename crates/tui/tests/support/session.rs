@@ -159,9 +159,12 @@ impl Session {
         }
     }
 
+    /// Waits for a condition to hold when no frame is half received. Reports
+    /// and the screen come by separate ways, so a report says nothing about
+    /// what is on the screen.
     pub fn until(&mut self, what: &str, condition: impl Fn(&Session) -> bool) {
         let end = Instant::now() + PATIENCE;
-        while !condition(self) {
+        while !(condition(self) && self.term.is_settled() && !self.term.modes.contains(&2026)) {
             let left = end.saturating_duration_since(Instant::now());
             if !self.pump(left) && Instant::now() >= end {
                 panic!("still no {what}\nscreen: {:#?}\nreports: {:#?}", self.term.text(), self.lines);
@@ -178,12 +181,7 @@ impl Session {
 
     pub fn until_drawn(&mut self) {
         self.until_line("drawn");
-        self.until("the first frame", |s| s.term.text().iter().any(|r| r.starts_with("bottom")) && s.idle());
-    }
-
-    /// Not halfway through a frame.
-    pub fn idle(&self) -> bool {
-        self.term.is_settled() && !self.term.modes.contains(&2026)
+        self.until("the first frame", |s| s.term.text().iter().any(|r| r.starts_with("bottom")));
     }
 
     pub fn resize(&mut self, columns: usize, rows: usize) {
@@ -193,7 +191,8 @@ impl Session {
 
     /// Sends a signal to the application.
     pub fn signal(&mut self, signal: libc::c_int) {
-        let report = self.lines.iter().find_map(|l| l.strip_prefix("pid ")).expect("the process id");
+        self.until("the process id", |s| s.lines.iter().any(|l| l.starts_with("pid ")));
+        let report = self.lines.iter().find_map(|l| l.strip_prefix("pid ")).unwrap();
         // SAFETY: no pointers involved.
         check(unsafe { libc::kill(report.parse().unwrap(), signal) });
     }
@@ -211,7 +210,7 @@ impl Session {
     pub fn finish(&mut self, end: &str) {
         self.until_line(&format!("{end}, restored"));
         self.until_line("all ended");
-        self.until("the prompt", |s| s.idle() && s.term.x >= 2 && s.term.cell(s.term.x - 2, s.term.y).text == "$");
+        self.until("the prompt", |s| s.term.x >= 2 && s.term.cell(s.term.x - 2, s.term.y).text == "$");
         let mut modes = self.term.modes.clone();
         modes.remove(&1049);
         assert_eq!(modes, [7, 25].into(), "modes left behind");
@@ -242,7 +241,8 @@ pub fn shell(args: &[String]) {
     // SAFETY: changes how this process treats signals. No pointers involved.
     unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--app", &args[0]]).process_group(0);
+    // As in real life, what it says when it fails goes to the terminal.
+    command.args(["--app", &args[0]]).stderr(tty.try_clone().unwrap()).process_group(0);
     // SAFETY: only makes system calls between fork and exec.
     unsafe {
         command.pre_exec(move || {

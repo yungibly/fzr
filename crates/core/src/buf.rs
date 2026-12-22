@@ -101,6 +101,9 @@ impl Part {
         assert!(p.is_aligned());
         p
     }
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
     /// Ends the writing.
     pub(crate) fn freeze<T: Plain>(self) -> Buf<T> {
         let (ptr, len) = (self.ptr::<T>(), self.len / size_of::<T>());

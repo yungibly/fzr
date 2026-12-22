@@ -761,7 +761,7 @@ fn parse_marker_multi(s: &str) -> Result<[String; 3], String> {
     Ok(out)
 }
 
-fn lines(s: &str) -> Vec<String> {
+pub fn lines(s: &str) -> Vec<String> {
     s.strip_suffix('\n').unwrap_or(s).split('\n').map(str::to_owned).collect()
 }
 

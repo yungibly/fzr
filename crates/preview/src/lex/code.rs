@@ -71,6 +71,9 @@ pub(crate) const OPTIONS: u32 = 1 << 25;
 /// A backquote before a name makes a directive, and `8'hFF` is a number.
 pub(crate) const TICKS: u32 = 1 << 24;
 
+/// `match` and `case` are keywords only at the head of a block.
+pub(crate) const SOFT: u32 = 1 << 26;
+
 /// A comment or string form. Rules are tried in order, so longer openings
 /// come first.
 #[derive(Clone, Copy)]
@@ -501,6 +504,7 @@ impl Lexer<'_, '_> {
         let word = match *prev {
             Prev::Dot if w == b"await" => Some(Word::Keyword),
             Prev::Dot => None,
+            _ if self.has(SOFT) && matches!(w, b"match" | b"case") && !(i == first && s.contains(&b':')) => None,
             _ => self.table.word(w, self.has(NOCASE)),
         };
         let was = std::mem::replace(prev, Prev::Value);

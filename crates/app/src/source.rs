@@ -1,6 +1,6 @@
 //! Where items come from: standard input, a command, the directory walker or
 //! a content search. Each load fills a store of its own on its own thread.
-use crate::exec::{Shell, TempFile, kill_group};
+use crate::exec::{Shell, TempFile, kill_group, wait};
 use crate::options::{self, Options};
 use fzr_core::ingest::{IngestOptions, read_fd};
 use fzr_core::{Cancel, Pool, Store};
@@ -12,7 +12,6 @@ use std::os::fd::AsFd;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 /// Called from any thread when a load has more items, or is done.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -129,18 +128,8 @@ impl Reading {
         let read = read_fd(out.as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &|| notify());
         drop(out);
         // The process can still run after closing its output.
-        let status = loop {
-            let mut child = state.child.lock().unwrap();
-            let status = child.as_mut().expect("nobody else takes it").try_wait();
-            if !matches!(status, Ok(None)) {
-                *child = None;
-                break status;
-            }
-            drop(child);
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        match status.map(|s| s.unwrap_or_default()) {
-            Ok(s) if s.success() && read.is_ok() => Ok(()),
+        match wait(&state.child) {
+            Some(s) if s.success() && read.is_ok() => Ok(()),
             _ => Err(failed()),
         }
     }
@@ -239,7 +228,7 @@ pub fn grep_budget() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn reading() -> Reading {
         Reading { delimiter: b'\n', ansi: false, shell: Shell::new("sh -c"), pool: Pool::new(2) }

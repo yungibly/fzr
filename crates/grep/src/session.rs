@@ -69,16 +69,16 @@ struct Files {
     error: Option<String>,
     /// Next slot for the background threads, which rest during searches.
     next: usize,
-    loading: usize,
     searches: usize,
 }
 
-type Lister = Box<dyn FnOnce(&Store, &Cancel, &(dyn Fn() + Sync)) -> io::Result<()> + Send>;
+/// Appends paths to the store and calls the function after each append.
+pub type Lister = Box<dyn FnOnce(&Store, &Cancel, &(dyn Fn() + Sync)) -> io::Result<()> + Send>;
 
 impl GrepSession {
-    #[cfg(any())]
     /// Starts listing and reading files. Contents beyond `memory_budget` bytes
-    /// are read from disk again by every search that needs them.
+    /// are read from disk again by every search that needs them. `walk.files`
+    /// and `walk.dirs` are ignored.
     pub fn new(walk: fzr_walk::WalkOptions, pool: Arc<Pool>, memory_budget: usize) -> GrepSession {
         let walk = fzr_walk::WalkOptions { files: true, dirs: false, ..walk };
         let follow = walk.follow;
@@ -126,7 +126,7 @@ impl GrepSession {
     /// Whether every file has been read.
     pub fn is_loaded(&self) -> bool {
         let f = self.0.files.lock().unwrap();
-        f.listed && f.next >= f.slots.len() && f.loading == 0
+        f.listed && f.slots.iter().all(|s| s.ready().is_some())
     }
 
     /// Memory held by file contents and their indexes, in bytes.
@@ -253,11 +253,9 @@ impl Inner {
             let next = f.next;
             if let Some(slot) = f.slot(next) {
                 f.next += 1;
-                f.loading += 1;
                 drop(f);
                 slot.load(&self.ctx, &self.stop);
                 f = self.files.lock().unwrap();
-                f.loading -= 1;
             } else if f.listed {
                 return;
             } else {
@@ -351,7 +349,8 @@ impl Search<'_> {
     /// checked recently before `start`, and corrects the results.
     fn correct(&mut self, seen: &mut [Contents], start: u64) {
         let (ctx, pool) = (&self.inner.ctx, &self.inner.pool);
-        let since = start.saturating_sub(self.inner.check_age.load(Ordering::Relaxed));
+        // Never 0, which is how slots say that they must be checked.
+        let since = start.saturating_sub(self.inner.check_age.load(Ordering::Relaxed)).max(1);
         let stale: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].0.unchecked_since(since)).collect();
         let changed: Mutex<Vec<(usize, Arc<Loaded>)>> = Mutex::default();
         let (begin, done) = (Instant::now(), AtomicUsize::new(0));
@@ -493,5 +492,43 @@ impl Search<'_> {
             *want = ranges.iter().any(|&(a, b)| (a..b).contains(&(p.start as usize)));
         }
         wanted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fzr_core::ChunkBuilder;
+
+    /// Contents that are not kept are read again by each search, which then
+    /// notices a change even while no check is due.
+    #[test]
+    fn a_failed_read_makes_a_check_due() {
+        let path = std::env::temp_dir().join(format!("fzr-grep-check-{}", std::process::id()));
+        std::fs::write(&path, "needle one\n").unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        let name = path.to_str().unwrap().to_string();
+        let list = move |store: &Store, _: &Cancel, _: &(dyn Fn() + Sync)| {
+            let mut b = ChunkBuilder::new();
+            b.push(name.as_bytes());
+            store.push(b);
+            Ok(())
+        };
+        let s = GrepSession::with_list(Box::new(list), false, Pool::new(2), 0);
+        let found = || -> Vec<String> {
+            let store = Store::default();
+            s.search("needle", &GrepOptions::default(), &store, &Cancel::new(), &|| ()).unwrap();
+            let chunks = store.snapshot().chunks;
+            let live = chunks.iter().flat_map(|c| (0..c.len()).map(move |i| (c, i)));
+            live.filter(|(c, i)| !c.is_dead(*i))
+                .map(|(c, i)| String::from_utf8_lossy(&c.text(i)[path.as_os_str().len()..]).into())
+                .collect()
+        };
+        assert_eq!(found(), [":1:1:needle one"]);
+        // As if checking all files took very long.
+        s.0.check_age.store(3_600_000_000, Ordering::Relaxed);
+        std::fs::write(&path, "\nneedle two\n").unwrap();
+        assert_eq!(found(), [":2:1:needle two"]);
+        std::fs::remove_file(&path).unwrap();
     }
 }
