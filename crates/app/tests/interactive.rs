@@ -356,7 +356,8 @@ fn idle() {
 /// Input that comes in steadily must not be drawn more often than useful.
 #[test]
 fn few_frames_while_loading() {
-    let mut s = Session::start("seq 3000000 | $FZR");
+    // Not `seq`, which rounds numbers this large on macOS.
+    let mut s = Session::start("yes | head -n 3000000 | $FZR");
     s.see("3000000/3000000");
     assert!(s.term.bytes < 200_000, "{} bytes", s.term.bytes);
     s.keys(ESC);
