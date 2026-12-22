@@ -240,14 +240,14 @@ fn keys_reach_the_application() {
     s.type_keys("a\x1b[1;5A");
     s.until_line("key a");
     s.until_line("key ctrl-up");
-    // One character in two reads
+    // One character in two reads, further apart than the delay for Esc
     s.send(&[0xed, 0x95]);
-    s.pump_for(Duration::from_millis(50));
+    s.pump_for(Duration::from_millis(200));
     s.send(&[0x9c]);
     s.until_line("key 한");
-    // One key in two reads
+    // One key in two reads, likewise
     s.type_keys("\x1b[1;");
-    s.pump_for(Duration::from_millis(50));
+    s.pump_for(Duration::from_millis(200));
     s.type_keys("5B");
     s.until_line("key ctrl-down");
     s.type_keys("\x1b");

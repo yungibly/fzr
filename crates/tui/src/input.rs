@@ -482,18 +482,28 @@ fn unfinished(b: &[u8]) -> bool {
         [ESC] => true,
         [ESC, ESC, second, ..] if introduces_csi(*second) => csi_end(&b[1..]) == Frame::Unfinished,
         [ESC, second, ..] if introduces_csi(*second) => csi_end(b) == Frame::Unfinished,
-        [ESC, ESC, rest @ ..] | [ESC, rest @ ..] | rest => {
-            !rest.is_empty() && matches!(std::str::from_utf8(&rest[..rest.len().min(4)]),
-                Err(e) if e.valid_up_to() == 0 && e.error_len().is_none())
-        }
+        [ESC, ESC, rest @ ..] | [ESC, rest @ ..] | rest => unfinished_char(rest),
     }
 }
 
-/// Whether `b` is an unfinished CSI or SS3 sequence and nothing else.
+/// Whether `b` is the beginning of a character that takes more bytes.
+fn unfinished_char(b: &[u8]) -> bool {
+    !b.is_empty()
+        && matches!(std::str::from_utf8(&b[..b.len().min(4)]),
+            Err(e) if e.valid_up_to() == 0 && e.error_len().is_none())
+}
+
+/// Whether `b` is an unfinished character, CSI or SS3 sequence and nothing
+/// else. Slow connections split them, sometimes for longer than any delay
+/// that is right for the Esc key.
 fn still_arriving(b: &[u8]) -> bool {
     let b = if b.starts_with(&[ESC, ESC]) { &b[1..] } else { b };
-    matches!(b, [ESC, second, rest @ ..] if introduces_csi(*second) && !rest.contains(&ESC))
-        && csi_end(b) == Frame::Unfinished
+    match b {
+        [ESC, second, rest @ ..] if introduces_csi(*second) => {
+            !rest.contains(&ESC) && csi_end(b) == Frame::Unfinished
+        }
+        [ESC, rest @ ..] | rest => unfinished_char(rest),
+    }
 }
 
 /// Whether the byte after ESC starts a CSI or SS3 sequence. Parameters are
@@ -715,6 +725,10 @@ mod tests {
             (b"\x1b[", b"x", &["alt-[", "x"]),
             (b"\x1b[", b"\x1b[A", &["alt-[", "up"]),
             (b"\x1bO", b"P", &["f1"]),
+            (b"\xed\x95", b"\x9c", &["한"]),
+            (b"\x1b\xed", b"\x95\x9c", &["alt-한"]),
+            (b"\xed\x95", b"x", &["x"]),
+            (b"\xed\x95", b"\x1b[A", &["up"]),
         ] {
             let mut d = decoder();
             let mut items = Vec::new();
