@@ -2,7 +2,7 @@
 //! `regex` crate. The two dialects differ in what `\d`, `\s` and `\w` cover, in
 //! which characters are special inside brackets, in how a stray `{` is read,
 //! and in what counts as an error.
-use regex::bytes::Regex;
+use regex::Regex;
 use std::fmt::Write;
 
 /// `None` if Go would reject the pattern.
@@ -224,6 +224,12 @@ impl<'a> Parser<'a> {
             if self.rest.starts_with("[:")
                 && let Some(end) = self.rest.find(":]")
             {
+                const NAMES: &str = "alnum alpha ascii blank cntrl digit graph lower print punct \
+                    space upper word xdigit";
+                let name = self.rest[2..end].trim_start_matches('^');
+                if end - 2 - name.len() > 1 || !NAMES.split(' ').any(|n| n == name) {
+                    return None;
+                }
                 self.out.push_str(&self.rest[..end + 2]);
                 self.rest = &self.rest[end + 2..];
             } else if let Some((set, negated)) = self.perl_class() {
@@ -257,7 +263,7 @@ mod tests {
 
     fn all(pattern: &str, text: &str) -> Vec<(usize, usize)> {
         let re = compile(pattern).unwrap_or_else(|| panic!("{pattern} rejected"));
-        re.find_iter(text.as_bytes()).map(|m| (m.start(), m.end())).collect()
+        re.find_iter(text).map(|m| (m.start(), m.end())).collect()
     }
 
     #[test]
@@ -268,7 +274,7 @@ mod tests {
         assert_eq!(all(r"\w+", "aé1"), [(0, 1), (3, 4)]);
         assert_eq!(all(r"[^\W\d]+", "ab1_"), [(0, 2), (3, 4)]);
         // Brackets hold no operators and no nested classes.
-        assert_eq!(all(r"[[&&~~--]+", "a[&-~b"), [(1, 5)]);
+        assert_eq!(all(r"[[&&~~-]+", "a[&-~b"), [(1, 5)]);
         assert_eq!(all(r"[]a]", "]b"), [(0, 1)]);
         assert_eq!(all(r"[[:digit:]-]+", "a1-2"), [(1, 4)]);
         // A brace that is no repetition is a character.
@@ -279,13 +285,15 @@ mod tests {
         assert_eq!(all(r"(?i)x+\b", "aXx xy"), [(1, 3)]);
         assert_eq!(all(r"\p{Greek}|\PL", "aβ1"), [(1, 3), (3, 4)]);
         assert_eq!(all(r"\<", "a<"), [(1, 2)]);
-        assert_eq!(all("x*", "axb"), [(0, 0), (1, 2), (3, 3)]);
+        // Empty matches never fall between the bytes of a character.
+        assert_eq!(all("x*", "axé"), [(0, 0), (1, 2), (4, 4)]);
+        assert_eq!(all(r"\B", "é "), [(0, 0), (2, 2), (3, 3)]);
     }
 
     #[test]
     fn rejected_like_go() {
         for p in ["a**", "a{2}{3}", "a{1001}", "a{3,2}", "(", "a)", "[", "[z-a]", r"\1", r"\y", "*a",
-                  "(?x)a", "[[:foo:]]", r"\C", r"\x{110000}", "(?=a)"] {
+                  "(?x)a", "[[:foo:]]", "[~--]", r"\C", r"\x{110000}", "(?=a)"] {
             assert!(compile(p).is_none(), "{p}");
         }
     }

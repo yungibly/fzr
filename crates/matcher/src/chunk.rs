@@ -1,7 +1,6 @@
 //! Runs a query over one chunk of items.
 use crate::algo::Kind;
 use crate::chars;
-use crate::fields::Delimiter;
 use crate::kernel::Kernel;
 use crate::query::{Fast, FastTerm, ItemScratch, Query, select};
 use fzr_core::kernel::*;
@@ -108,11 +107,6 @@ impl View {
             let mut fields = Vec::new();
             for i in 0..chunk.len() {
                 let text = chunk.text(i);
-                let valid = match opts.delimiter {
-                    Delimiter::Regex(_) => chars::to_valid(text),
-                    _ => "".into(),
-                };
-                let text = if valid.is_empty() { text } else { valid.as_bytes() };
                 opts.delimiter.split(text, &mut fields);
                 for (part, range) in parts.iter_mut().zip(select(text, &fields, opts)) {
                     part.push(&text[range]);
@@ -357,7 +351,7 @@ fn search_term(
         return None;
     }
     let algo = &query.config.algo;
-    let non_ascii = &text.meta().non_ascii;
+    let non_ascii = &text.meta().non_ascii[..];
     let mut mask = std::mem::take(&mut w.mask);
     let set_score = &mut w.set_score;
     let mut hit = |i: usize, score: i64, left: &mut [u64]| {
@@ -390,7 +384,7 @@ fn search_term(
         Fast::Scan(scan) => {
             mask.clear();
             mask.extend(left.iter().zip(non_ascii).map(|(l, n)| l & !n));
-            scan.scan(algo, text, &mask, scored, &mut |i, score| hit(i, score, left));
+            scan.scan(algo, text, &mut mask, scored, &mut |i, score| hit(i, score, left));
         }
         Fast::Single(_) => ascii_left = true,
     }

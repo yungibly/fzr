@@ -40,12 +40,22 @@ enum Test {
     PathGlob(Vec<u8>, Glob),
 }
 
-/// What the rules are asked about. `path` is absolute and ends in `name`.
-#[derive(Clone, Copy)]
+/// What the rules are asked about.
 pub struct Subject<'a> {
-    pub path: &'a [u8],
-    pub name: &'a [u8],
-    pub is_dir: bool,
+    path: &'a [u8],
+    name: &'a [u8],
+    is_dir: bool,
+    name_hash: u64,
+    /// Of the name's part from its last dot, if it has one.
+    ext_hash: Option<u64>,
+}
+
+impl<'a> Subject<'a> {
+    /// `path` is absolute; its last `name_len` bytes are the name.
+    pub fn new(path: &'a [u8], name_len: usize, is_dir: bool) -> Subject<'a> {
+        let name = &path[path.len() - name_len..];
+        Subject { path, name, is_dir, name_hash: hash(name), ext_hash: ext(name).map(hash) }
+    }
 }
 
 /// Rule numbers by key; numbers under one key are found last rule first.
@@ -142,12 +152,12 @@ impl RuleSet {
         };
         let mut best = None;
         if !self.by_name.slots.is_empty() {
-            best = self.by_name.find(hash(s.name)).find(hit);
+            best = self.by_name.find(s.name_hash).find(hit);
         }
         if !self.by_ext.slots.is_empty()
-            && let Some(e) = ext(s.name)
+            && let Some(h) = s.ext_hash
         {
-            best = best.max(self.by_ext.find(hash(e)).find(hit));
+            best = best.max(self.by_ext.find(h).find(hit));
         }
         best = best.max(self.others.iter().copied().take_while(|&i| best < Some(i)).find(hit));
         best.map(|i| !self.rules[i as usize].negated)
@@ -261,6 +271,8 @@ pub struct Rules {
     /// From `.gitignore` files inside `repo`, outermost directory first.
     pub git: Vec<Arc<RuleSet>>,
     pub repo: Option<Arc<Repo>>,
+    /// Git ignores the directory itself, and so everything in it.
+    pub excluded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,20 +289,23 @@ impl Rules {
         self.dot.is_empty() && self.repo.is_none()
     }
 
-    /// `folded` is scratch space for repositories that ignore case.
-    pub fn check(&self, s: &Subject, folded: &mut Vec<u8>) -> Verdict {
-        match self.dot.iter().rev().find_map(|r| r.check(s)) {
+    /// Judges an entry by its absolute path, whose last `name_len` bytes are
+    /// the name. `folded` is scratch space.
+    pub fn check(&self, path: &[u8], name_len: usize, is_dir: bool, folded: &mut Vec<u8>) -> Verdict {
+        let mut s = Subject::new(path, name_len, is_dir);
+        match self.dot.iter().rev().find_map(|r| r.check(&s)) {
             Some(true) => return Verdict::Hide,
             Some(false) => return Verdict::Show,
             None => {}
         }
         let Some(repo) = &self.repo else { return Verdict::Show };
-        let mut s = *s;
+        if self.excluded {
+            return Verdict::GitIgnored;
+        }
         if repo.fold {
             folded.clear();
-            folded.extend(s.path.iter().map(u8::to_ascii_lowercase));
-            s.path = folded;
-            s.name = &folded[folded.len() - s.name.len()..];
+            folded.extend(path.iter().map(u8::to_ascii_lowercase));
+            s = Subject::new(folded, name_len, is_dir);
         }
         match self.git.iter().rev().chain(&repo.excludes).find_map(|r| r.check(&s)) {
             Some(true) => Verdict::GitIgnored,
@@ -300,7 +315,7 @@ impl Rules {
 
     /// Changes whenever the rules do.
     pub fn id(&self) -> u64 {
-        let dot = self.dot.iter().fold(1, |h, r| mix(h, r.id()));
+        let dot = self.dot.iter().fold(1 + self.excluded as u64, |h, r| mix(h, r.id()));
         let git = self.git.iter().fold(dot, |h, r| mix(h, !r.id()));
         self.repo.as_ref().map_or(git, |r| mix(git, r.id()))
     }
@@ -314,8 +329,8 @@ mod tests {
         let set = RuleSet::parse(rules.as_bytes(), 1, false);
         let (path, is_dir) = path.strip_suffix('/').map_or((path, false), |p| (p, true));
         let path = format!("/{path}");
-        let name = path.rsplit('/').next().unwrap().as_bytes();
-        set.check(&Subject { path: path.as_bytes(), name, is_dir })
+        let name = path.rsplit('/').next().unwrap();
+        set.check(&Subject::new(path.as_bytes(), name.len(), is_dir))
     }
 
     #[test]

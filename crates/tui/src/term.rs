@@ -215,7 +215,7 @@ impl Terminal {
     fn begin(&mut self) -> io::Result<()> {
         // Stops here if in the background, so first of all.
         tty::set_mode(&self.input, &tty::raw(&self.original))?;
-        let mut changes = Changes { paste: true, stay: !self.opts.clear_on_exit, ..guard::changes() };
+        let mut changes = Changes { paste: true, stay: self.full && !self.opts.clear_on_exit, ..guard::changes() };
         guard::arm(self.output.as_raw_fd(), &self.original);
         self.read_size();
 
@@ -372,7 +372,7 @@ impl Terminal {
 
     /// Makes room for the area below the cursor, as fzf does. Below, that is,
     /// if there is something to the left of the cursor.
-    fn enter(&mut self) {
+    fn enter(&mut self) -> Changes {
         self.await_answers();
         let (columns, height) = self.size;
         let rows = self.rows();
@@ -404,7 +404,7 @@ impl Terminal {
         }
         self.make_room(rows);
         changes.area = Some(0);
-        guard::set_changes(changes);
+        changes
     }
 
     /// With the cursor at the start of the area, scrolls until the area fits
@@ -420,15 +420,17 @@ impl Terminal {
         }
     }
 
-    /// Everything that has to happen before drawing, in `self.out`.
-    fn prepare(&mut self) {
+    /// Puts everything that has to happen before drawing into `self.out`.
+    /// Returns what there is to undo once that has been written.
+    fn prepare(&mut self) -> Changes {
         let rows = self.rows();
+        let mut changes = guard::changes();
         match self.setup {
             Setup::Done if self.screen.size().1 != rows => self.change_height(rows),
             Setup::Done => {}
             Setup::Enter => {
                 self.screen.term.clear_style(&mut self.out);
-                self.enter();
+                changes = self.enter();
             }
             Setup::Clear => {
                 self.screen.term.clear_style(&mut self.out);
@@ -449,6 +451,7 @@ impl Terminal {
             }
         }
         self.setup = Setup::Done;
+        changes
     }
 
     fn change_height(&mut self, rows: u16) {
@@ -475,7 +478,7 @@ impl Terminal {
         self.out.clear();
         self.out.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[?7l");
         let start = self.out.len();
-        self.prepare();
+        let changes = self.prepare();
         f(&mut self.screen.frame());
         self.body.clear();
         let drawn = self.screen.render(&mut self.body) || self.out.len() > start;
@@ -498,10 +501,8 @@ impl Terminal {
             return Ok(());
         }
         let result = self.flush();
-        let changes = guard::changes();
-        if changes.area.is_some() && !self.zoomed {
-            guard::set_changes(Changes { area: Some(self.screen.term.y), ..changes });
-        }
+        let row = if self.zoomed { 0 } else { self.screen.term.y };
+        guard::set_changes(Changes { area: changes.area.map(|_| row), ..changes });
         result
     }
 
@@ -512,6 +513,7 @@ impl Terminal {
         if self.setup == Setup::Done {
             self.setup = Setup::Clear;
         }
+        self.top = None;
         self.reset_screen();
     }
 
@@ -521,8 +523,9 @@ impl Terminal {
             return Ok(());
         }
         self.out.clear();
+        let mut changes = guard::changes();
         if on {
-            self.prepare();
+            changes = self.prepare();
             // The alternate screen saves the cursor, and restores it when we
             // leave.
             self.screen.term.move_to(0, 0, &mut self.out);
@@ -536,8 +539,9 @@ impl Terminal {
         self.screen.term.absolute = on;
         (self.screen.term.x, self.screen.term.y) = (None, 0);
         self.reset_screen();
-        guard::set_changes(Changes { alternate: on, area: Some(0), ..guard::changes() });
-        self.flush()
+        let result = self.flush();
+        guard::set_changes(Changes { alternate: on, area: Some(0), ..changes });
+        result
     }
 
     /// Hands the terminal to another program, on the main screen if ours is
@@ -562,6 +566,8 @@ impl Terminal {
             self.out.extend_from_slice(b"\x1b[?1049h\x1b[H");
         }
         changes.alternate = !self.full;
+        // Whatever --no-clear says, this one is not ours to leave behind.
+        changes.stay = false;
         (changes.mouse, changes.paste) = (false, false);
         guard::set_changes(changes);
         self.suspended = true;
@@ -591,6 +597,7 @@ impl Terminal {
         }
         self.out.extend_from_slice(b"\x1b[?2004h");
         changes.paste = true;
+        changes.stay = self.full && !self.opts.clear_on_exit;
         changes.mouse = self.mouse;
         if self.mouse {
             self.out.extend_from_slice(guard::MOUSE_ON);

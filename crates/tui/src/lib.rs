@@ -1,6 +1,9 @@
 //! Terminal input and output for the finder: keys, a drawing area that writes
 //! only what changed, and the query line. See DESIGN.md.
 mod color;
+#[cfg(test)]
+#[path = "../tests/support/emulator.rs"]
+mod emulator;
 mod guard;
 mod input;
 mod key;

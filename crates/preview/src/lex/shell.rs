@@ -5,10 +5,11 @@ use crate::theme::Class;
 use memchr::{memchr, memmem};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Dialect {
+pub(crate) enum Dialect {
     Shell,
     /// A recipe: `$(name)` is a variable, and `$$` starts the shell's own.
     Make,
+    Fish,
 }
 
 const SINGLE: u8 = 1;
@@ -30,6 +31,12 @@ const KEYWORDS: &[&[u8]] = &[
     b"continue", b"exit", b"local", b"export", b"declare", b"typeset", b"readonly", b"unset", b"shift",
     b"source", b".", b"set", b"trap", b"eval", b"exec", b"alias", b"setopt", b"unsetopt", b"autoload",
 ];
+
+/// The same for fish, where they differ.
+const FISH_OPENERS: &[&[u8]] =
+    &[b"if", b"else", b"while", b"begin", b"and", b"or", b"not", b"command", b"builtin", b"time", b"exec"];
+const FISH_KEYWORDS: &[&[u8]] =
+    &[b"end", b"for", b"in", b"switch", b"case", b"return", b"break", b"continue", b"exit", b"set", b"source"];
 
 pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
     let mut i = 0;
@@ -65,6 +72,10 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
     let mut naming = false;
     let mut parens = 0;
     let mut test = false;
+    let (openers, keywords) = match dialect {
+        Dialect::Fish => (FISH_OPENERS, FISH_KEYWORDS),
+        _ => (OPENERS, KEYWORDS),
+    };
     while i < s.len() {
         let b = s[i];
         let next = s.get(i + 1).copied().unwrap_or(0);
@@ -104,11 +115,20 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     }
                 }
             }
-            b'$' if next == b'(' && dialect == Dialect::Shell => {
-                parens += 1;
+            b'$' if next == b'(' && dialect != Dialect::Make => {
+                // `$((..))` holds arithmetic, not a command.
                 command = s.get(i + 2) != Some(&b'(');
+                let n = if command { 1 } else { 2 };
+                parens += n;
+                i += 1 + n as usize;
+            }
+            b'(' if next == b'(' => {
+                parens += 2;
+                command = false;
                 i += 2;
             }
+            // `2>&1`
+            b'&' if i > 0 && matches!(s[i - 1], b'>' | b'<') => i += 1,
             b'$' => {
                 let n = variable_len(&s[i..], dialect);
                 p.put(i, i + n, if n > 1 { Class::Variable } else { Class::Text });
@@ -154,11 +174,11 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
             b'|' | b'&' | b';' | b'(' | b')' | b'`' => {
                 match b {
                     b'(' => parens += 1,
-                    b')' => parens -= 1,
+                    b')' => parens = (parens - 1).max(0),
+                    b';' => test = false,
                     _ => {}
                 }
-                test = false;
-                command = true;
+                command = !test;
                 looping = false;
                 i += 1;
             }
@@ -196,9 +216,9 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                     if w == b"function" {
                         p.put(i, end, Class::Keyword);
                         naming = true;
-                    } else if OPENERS.contains(&w) {
+                    } else if openers.contains(&w) {
                         p.put(i, end, Class::Keyword);
-                    } else if KEYWORDS.contains(&w) {
+                    } else if keywords.contains(&w) {
                         p.put(i, end, Class::Keyword);
                         looping = matches!(w, b"for" | b"case" | b"select");
                         test = w == b"[[";
@@ -209,8 +229,11 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
                         p.put(i, end, if pattern { Class::Text } else { Class::Function });
                         command = false;
                     }
-                } else if (looping && w == b"in") || (test && w == b"]]") {
+                } else if looping && w == b"in" {
                     p.put(i, end, Class::Keyword);
+                } else if test && w == b"]]" {
+                    p.put(i, end, Class::Keyword);
+                    test = false;
                 } else if w[0] == b'-' && w.len() > 1 {
                     p.put(i, end, Class::Attribute);
                 } else if w.iter().all(u8::is_ascii_digit) {

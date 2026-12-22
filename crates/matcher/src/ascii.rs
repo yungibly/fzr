@@ -2,62 +2,56 @@
 //! chunk. Agrees with `algo`, which defines the results.
 use crate::algo::{Algo, Kind};
 use crate::chars::is_ascii_space;
+use crate::chunk::for_each_bit;
 use fzr_core::chunk::signature_bit;
 use fzr_core::kernel::*;
 use fzr_core::{Chunk, PAD};
+use std::ops::Range;
 
-/// Vector operations on bytes. A mask has one bit per lane, `1 << SHIFT` bits
-/// apart, lowest lane first.
-trait Simd: Copy {
-    const LANES: usize;
-    const SHIFT: u32;
-    type V: Copy;
-    /// SAFETY (all): the CPU has the instructions the type stands for, and
-    /// `load` may read `LANES` bytes.
-    unsafe fn splat(b: u8) -> Self::V;
-    unsafe fn load(p: *const u8) -> Self::V;
-    unsafe fn or(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn and(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn eq(a: Self::V, b: Self::V) -> Self::V;
-    unsafe fn mask(v: Self::V) -> u64;
+/// A byte to look for, and the bits to set in the text before comparing.
+#[derive(Clone, Copy)]
+struct Byte {
+    value: u8,
+    set: u8,
+}
+
+/// Finds two bytes that are a fixed distance apart, 64 positions at a time.
+trait Simd {
+    type Pair: Copy;
+    /// SAFETY: the CPU must have the instructions that the type stands for.
+    unsafe fn pair(a: Byte, b: Byte) -> Self::Pair;
+    /// Bit `i` is set if the bytes are at `a + i` and `b + i`.
+    /// SAFETY: as for `pair`, and 64 bytes must be readable at `a` and `b`.
+    unsafe fn find(pair: Self::Pair, a: *const u8, b: *const u8) -> u64;
 }
 
 #[cfg(target_arch = "x86_64")]
 mod arch {
-    use super::Simd;
+    use super::{Byte, Simd};
     use std::arch::x86_64::*;
 
     /// Part of every x86-64 CPU.
-    #[derive(Clone, Copy)]
     pub struct Baseline;
     impl Simd for Baseline {
-        const LANES: usize = 16;
-        const SHIFT: u32 = 0;
-        type V = __m128i;
-        // SAFETY: see the trait.
+        type Pair = [__m128i; 4];
         #[inline(always)]
-        unsafe fn splat(b: u8) -> __m128i {
-            unsafe { _mm_set1_epi8(b as i8) }
+        unsafe fn pair(a: Byte, b: Byte) -> [__m128i; 4] {
+            // SAFETY: SSE2 is part of the target.
+            [a.value, a.set, b.value, b.set].map(|x| unsafe { _mm_set1_epi8(x as i8) })
         }
         #[inline(always)]
-        unsafe fn load(p: *const u8) -> __m128i {
-            unsafe { _mm_loadu_si128(p.cast()) }
-        }
-        #[inline(always)]
-        unsafe fn or(a: __m128i, b: __m128i) -> __m128i {
-            unsafe { _mm_or_si128(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn and(a: __m128i, b: __m128i) -> __m128i {
-            unsafe { _mm_and_si128(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn eq(a: __m128i, b: __m128i) -> __m128i {
-            unsafe { _mm_cmpeq_epi8(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn mask(v: __m128i) -> u64 {
-            unsafe { _mm_movemask_epi8(v) as u32 as u64 }
+        unsafe fn find(p: [__m128i; 4], a: *const u8, b: *const u8) -> u64 {
+            let mut mask = 0;
+            for i in 0..4 {
+                // SAFETY: reads 64 bytes at `a` and `b`, as the caller allows.
+                unsafe {
+                    let a = _mm_or_si128(_mm_loadu_si128(a.add(i * 16).cast()), p[1]);
+                    let b = _mm_or_si128(_mm_loadu_si128(b.add(i * 16).cast()), p[3]);
+                    let both = _mm_and_si128(_mm_cmpeq_epi8(a, p[0]), _mm_cmpeq_epi8(b, p[2]));
+                    mask |= (_mm_movemask_epi8(both) as u32 as u64) << (i * 16);
+                }
+            }
+            mask
         }
     }
 
@@ -70,114 +64,92 @@ mod arch {
             && is_x86_feature_detected!("popcnt")
     }
 
-    #[derive(Clone, Copy)]
     pub struct Avx2;
     impl Simd for Avx2 {
-        const LANES: usize = 32;
-        const SHIFT: u32 = 0;
-        type V = __m256i;
-        // SAFETY: see the trait.
+        type Pair = [__m256i; 4];
         #[inline(always)]
-        unsafe fn splat(b: u8) -> __m256i {
-            unsafe { _mm256_set1_epi8(b as i8) }
+        unsafe fn pair(a: Byte, b: Byte) -> [__m256i; 4] {
+            // SAFETY: the caller has made sure that there is AVX2.
+            unsafe {
+                [
+                    _mm256_set1_epi8(a.value as i8),
+                    _mm256_set1_epi8(a.set as i8),
+                    _mm256_set1_epi8(b.value as i8),
+                    _mm256_set1_epi8(b.set as i8),
+                ]
+            }
         }
         #[inline(always)]
-        unsafe fn load(p: *const u8) -> __m256i {
-            unsafe { _mm256_loadu_si256(p.cast()) }
-        }
-        #[inline(always)]
-        unsafe fn or(a: __m256i, b: __m256i) -> __m256i {
-            unsafe { _mm256_or_si256(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn and(a: __m256i, b: __m256i) -> __m256i {
-            unsafe { _mm256_and_si256(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn eq(a: __m256i, b: __m256i) -> __m256i {
-            unsafe { _mm256_cmpeq_epi8(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn mask(v: __m256i) -> u64 {
-            unsafe { _mm256_movemask_epi8(v) as u32 as u64 }
+        unsafe fn find(p: [__m256i; 4], a: *const u8, b: *const u8) -> u64 {
+            let mut mask = 0;
+            for i in 0..2 {
+                // SAFETY: reads 64 bytes at `a` and `b`, as the caller allows.
+                unsafe {
+                    let a = _mm256_or_si256(_mm256_loadu_si256(a.add(i * 32).cast()), p[1]);
+                    let b = _mm256_or_si256(_mm256_loadu_si256(b.add(i * 32).cast()), p[3]);
+                    let both =
+                        _mm256_and_si256(_mm256_cmpeq_epi8(a, p[0]), _mm256_cmpeq_epi8(b, p[2]));
+                    mask |= (_mm256_movemask_epi8(both) as u32 as u64) << (i * 32);
+                }
+            }
+            mask
         }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 mod arch {
-    use super::Simd;
+    use super::{Byte, Simd};
     use std::arch::aarch64::*;
 
-    /// NEON is part of every aarch64 CPU this runs on.
-    #[derive(Clone, Copy)]
+    /// NEON is part of the target.
     pub struct Baseline;
     impl Simd for Baseline {
-        const LANES: usize = 16;
-        const SHIFT: u32 = 2;
-        type V = uint8x16_t;
-        // SAFETY: see the trait.
+        type Pair = [uint8x16_t; 4];
         #[inline(always)]
-        unsafe fn splat(b: u8) -> uint8x16_t {
-            unsafe { vdupq_n_u8(b) }
+        unsafe fn pair(a: Byte, b: Byte) -> [uint8x16_t; 4] {
+            // SAFETY: NEON is part of the target.
+            [a.value, a.set, b.value, b.set].map(|x| unsafe { vdupq_n_u8(x) })
         }
         #[inline(always)]
-        unsafe fn load(p: *const u8) -> uint8x16_t {
-            unsafe { vld1q_u8(p) }
-        }
-        #[inline(always)]
-        unsafe fn or(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-            unsafe { vorrq_u8(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn and(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-            unsafe { vandq_u8(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn eq(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-            unsafe { vceqq_u8(a, b) }
-        }
-        #[inline(always)]
-        unsafe fn mask(v: uint8x16_t) -> u64 {
-            let nibbles = unsafe { vshrn_n_u16::<4>(vreinterpretq_u16_u8(v)) };
-            (unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) }) & 0x1111_1111_1111_1111
+        unsafe fn find(p: [uint8x16_t; 4], a: *const u8, b: *const u8) -> u64 {
+            // SAFETY: reads 64 bytes at `a` and `b`, as the caller allows.
+            unsafe {
+                let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+                let quarter = |i: usize| {
+                    let a = vorrq_u8(vld1q_u8(a.add(i * 16)), p[1]);
+                    let b = vorrq_u8(vld1q_u8(b.add(i * 16)), p[3]);
+                    vandq_u8(vandq_u8(vceqq_u8(a, p[0]), vceqq_u8(b, p[2])), bits)
+                };
+                let low = vpaddq_u8(quarter(0), quarter(1));
+                let high = vpaddq_u8(quarter(2), quarter(3));
+                let all = vpaddq_u8(vpaddq_u8(low, high), low);
+                vgetq_lane_u64::<0>(vreinterpretq_u64_u8(all))
+            }
         }
     }
 }
 
 #[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 mod portable {
+    use super::{Byte, Simd};
+
     /// Plain Rust, for any other CPU.
-    #[derive(Clone, Copy)]
     pub struct Portable;
-    impl super::Simd for Portable {
-        const LANES: usize = 8;
-        const SHIFT: u32 = 3;
-        type V = [u8; 8];
-        // SAFETY: see the trait.
+    impl Simd for Portable {
+        type Pair = (Byte, Byte);
         #[inline(always)]
-        unsafe fn splat(b: u8) -> [u8; 8] {
-            [b; 8]
+        unsafe fn pair(a: Byte, b: Byte) -> (Byte, Byte) {
+            (a, b)
         }
         #[inline(always)]
-        unsafe fn load(p: *const u8) -> [u8; 8] {
-            unsafe { p.cast::<[u8; 8]>().read_unaligned() }
-        }
-        #[inline(always)]
-        unsafe fn or(a: [u8; 8], b: [u8; 8]) -> [u8; 8] {
-            std::array::from_fn(|i| a[i] | b[i])
-        }
-        #[inline(always)]
-        unsafe fn and(a: [u8; 8], b: [u8; 8]) -> [u8; 8] {
-            std::array::from_fn(|i| a[i] & b[i])
-        }
-        #[inline(always)]
-        unsafe fn eq(a: [u8; 8], b: [u8; 8]) -> [u8; 8] {
-            std::array::from_fn(|i| (a[i] == b[i]) as u8)
-        }
-        #[inline(always)]
-        unsafe fn mask(v: [u8; 8]) -> u64 {
-            u64::from_le_bytes(v) & 0x0101_0101_0101_0101
+        unsafe fn find((x, y): (Byte, Byte), a: *const u8, b: *const u8) -> u64 {
+            // SAFETY: the caller allows to read 64 bytes at `a` and `b`.
+            let (a, b) = unsafe { (&*a.cast::<[u8; 64]>(), &*b.cast::<[u8; 64]>()) };
+            (0..64).fold(0, |mask, i| {
+                let both = (a[i] | x.set == x.value) & (b[i] | y.set == y.value);
+                mask | (both as u64) << i
+            })
         }
     }
 }
@@ -187,10 +159,11 @@ use arch::Baseline;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use portable::Portable as Baseline;
 
-/// Rough frequency of bytes in paths, source code and prose. The search looks
+/// Rough rank by frequency in paths, source code and prose. The search looks
 /// for the two rarest bytes of the needle first.
 fn frequency(b: u8) -> usize {
-    const RARE_TO_COMMON: &[u8] = b"~`@#%^&!?|\\<>{}$+[];'\"*=ZQXJKYVWqzjUHGOBxFWNDRkPLM98764,()IECTAS35:wv0y21bfhgdupmc_-lnirsoat. e/";
+    const RARE_TO_COMMON: &[u8] =
+        b"~`@#%^&!?|\\<>{}$+[];'\"*=ZQXJKYVWqzjUHGOBxFWNDRkPLM98764,()IECTAS35:wv0y21bfhgdupmc_-lnirsoat. e/";
     RARE_TO_COMMON.iter().position(|&x| x == b).map_or(0, |i| i + 1)
 }
 
@@ -201,12 +174,21 @@ pub struct AsciiTerm {
     /// The needle and the bits to set in the text before comparing, eight
     /// bytes at a time. Bits past the needle are set in the last pair.
     words: Vec<(u64, u64)>,
-    /// Two rare bytes: offset, value, and the bit to set in the text.
-    rare: [(usize, u8, u8); 2],
+    /// Two rare bytes and where in the needle they are.
+    rare: [(usize, Byte); 2],
     /// Characters an item must contain, as in `Meta::sig`.
     pub sig: u64,
     starts_blank: bool,
     ends_blank: bool,
+}
+
+/// What a scan has in common for all items.
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    algo: &'a Algo,
+    chunk: &'a Chunk,
+    /// Only whether an item matches is of interest.
+    unscored: bool,
 }
 
 impl AsciiTerm {
@@ -225,12 +207,12 @@ impl AsciiTerm {
             .collect();
         let mut order: Vec<usize> = (0..needle.len()).collect();
         order.sort_by_key(|&i| frequency(needle[i]));
-        let rare = [order[0], order[order.len().min(2) - 1]].map(|i| (i, needle[i], bit(needle[i])));
+        let rare = [order[0], order[order.len().min(2) - 1]];
         AsciiTerm {
             kind,
             len: needle.len(),
             words,
-            rare,
+            rare: rare.map(|i| (i, Byte { value: needle[i], set: bit(needle[i]) })),
             sig: needle.iter().fold(0, |s, &b| s | signature_bit(b)),
             starts_blank: is_ascii_space(needle[0]),
             ends_blank: is_ascii_space(needle[needle.len() - 1]),
@@ -248,211 +230,260 @@ impl AsciiTerm {
         })
     }
 
-    /// Calls `f` with each occurrence, left to right if `forward`, until it
-    /// returns true.
-    /// SAFETY: [`PAD`] bytes past `text` must be readable; see also [`Simd`].
-    #[inline(always)]
-    unsafe fn occurrences<S: Simd>(&self, text: &[u8], forward: bool, mut f: impl FnMut(usize) -> bool) {
-        let Some(last) = text.len().checked_sub(self.len) else { return };
-        let base = text.as_ptr();
-        let [(o1, b1, c1), (o2, b2, c2)] = self.rare;
-        // SAFETY: a block starts at `at <= last`, so its loads start within
-        // the text and are no longer than PAD.
-        let block = |at: usize| unsafe {
-            let test = |o: usize, b: u8, c: u8| {
-                S::eq(S::or(S::load(base.add(at + o)), S::splat(c)), S::splat(b))
-            };
-            let mut mask = S::mask(S::and(test(o1, b1, c1), test(o2, b2, c2)));
-            if last - at + 1 < S::LANES {
-                mask &= (1 << ((last - at + 1) << S::SHIFT)) - 1;
-            }
-            mask
-        };
-        if forward {
-            for at in (0..=last).step_by(S::LANES) {
-                let mut mask = block(at);
-                while mask != 0 {
-                    let p = at + (mask.trailing_zeros() >> S::SHIFT) as usize;
-                    // SAFETY: `p <= last`.
-                    if unsafe { self.is_at(base.add(p)) } && f(p) {
-                        return;
-                    }
-                    mask &= mask - 1;
-                }
-            }
-        } else {
-            let mut at = last / S::LANES * S::LANES;
-            loop {
-                let mut mask = block(at);
-                while mask != 0 {
-                    let bit = 63 - mask.leading_zeros();
-                    let p = at + (bit >> S::SHIFT) as usize;
-                    // SAFETY: `p <= last`.
-                    if unsafe { self.is_at(base.add(p)) } && f(p) {
-                        return;
-                    }
-                    mask ^= 1 << bit;
-                }
-                if at == 0 {
-                    return;
-                }
-                at -= S::LANES;
-            }
-        }
-    }
-
-    /// Score of a match at `at`.
+    /// Score of a match at `at` in the text of an item.
     #[inline(always)]
     fn score(&self, algo: &Algo, text: &[u8], at: usize) -> i64 {
-        let class = |i: usize| algo.tables.class[text[i] as usize];
-        let mut prev = if at == 0 { algo.tables.initial } else { class(at - 1) };
-        let mut first = algo.bonus(prev, class(at));
-        prev = class(at);
-        let mut score = (first * FIRST_CHAR_MULTIPLIER) as i64;
-        for i in at + 1..at + self.len {
-            let bonus = algo.bonus(prev, class(i));
+        let mut prev =
+            if at == 0 { algo.tables.initial } else { algo.tables.class[text[at - 1] as usize] };
+        let mut first = 0;
+        let mut score = SCORE_MATCH as i64 * self.len as i64;
+        for (i, &b) in text[at..at + self.len].iter().enumerate() {
+            let class = algo.tables.class[b as usize];
+            let bonus = algo.bonus(prev, class);
+            prev = class;
+            if i == 0 {
+                first = bonus;
+                score += (bonus * FIRST_CHAR_MULTIPLIER) as i64;
+                continue;
+            }
             if bonus >= BONUS_BOUNDARY && bonus > first {
                 first = bonus;
             }
             score += bonus.max(first).max(BONUS_CONSECUTIVE) as i64;
-            prev = class(i);
         }
-        score + SCORE_MATCH as i64 * self.len as i64
+        score
     }
 
-    /// The score of an item, or `None` if it does not match.
-    /// SAFETY: [`PAD`] bytes past `text` must be readable; see also [`Simd`].
+    /// Searches a run of items for a term that can match anywhere, reading
+    /// their text in one go. Only `wanted` items are reported.
+    /// SAFETY: the CPU must support `S`.
     #[inline(always)]
-    unsafe fn find<S: Simd>(&self, algo: &Algo, text: &[u8], scored: bool) -> Option<i64> {
-        let class = |i: usize| algo.tables.class[text[i] as usize];
-        let bonus_at =
-            |i: usize| if i == 0 { algo.white } else { algo.bonus(class(i - 1), class(i)) };
-        let m = self.len;
-        let start = || if self.starts_blank { 0 } else { leading(text) };
-        let end = || if self.ends_blank { text.len() } else { text.len() - trailing(text) };
-        // SAFETY: only called where the needle fits into the text.
-        let is_at = |p: usize| unsafe { self.is_at(text.as_ptr().add(p)) };
-        let at = match self.kind {
-            Kind::Fuzzy => {
-                // A single character, wherever its score is best.
-                let most = algo.tables.bonus.iter().flatten().max().unwrap();
-                let mut best = None;
-                // SAFETY: passed on to the caller.
-                unsafe {
-                    self.occurrences::<S>(text, algo.forward, |p| {
-                        let prev = if p == 0 { algo.tables.initial } else { class(p - 1) };
-                        let bonus = algo.bonus(prev, class(p));
-                        best = best.max(Some(bonus));
-                        !scored || bonus == *most || algo.forward && bonus >= BONUS_BOUNDARY
-                    })
+    unsafe fn stream<S: Simd>(
+        &self,
+        scan: Scan,
+        wanted: &[u64],
+        items: Range<usize>,
+        hit: &mut impl FnMut(usize, i64),
+    ) {
+        const NONE: usize = usize::MAX;
+        let Scan { algo, chunk, unscored } = scan;
+        let (raw, spans, m) = (chunk.raw(), &chunk.items()[..items.end], self.len);
+        let class = |at: usize| algo.tables.class[raw[at] as usize];
+        let is_wanted = |i: usize| wanted[i / 64] >> (i % 64) & 1 == 1;
+        let end_of = |i: usize| (spans[i].off + spans[i].len) as usize;
+        let text_end = end_of(items.end - 1);
+        assert!(text_end + PAD <= raw.len());
+        // SAFETY: passed on to the caller.
+        let pair = unsafe { S::pair(self.rare[0].1, self.rare[1].1) };
+
+        // The current item, its end, and its best match so far.
+        let mut i = items.start;
+        let mut end = end_of(i);
+        let (mut best, mut best_at) = (-1, NONE);
+        // Nothing before this position is of interest.
+        let mut skip = if is_wanted(i) { spans[i].off as usize } else { end };
+        let mut finish = |i: usize, at: usize| {
+            if at != NONE {
+                let score = match self.kind {
+                    _ if unscored => 0,
+                    Kind::Boundary => {
+                        let before = at > spans[i].off as usize && raw[at - 1] == b'_';
+                        let after = at + m < end_of(i) && raw[at + m] == b'_';
+                        let start = at == spans[i].off as usize;
+                        let bonus =
+                            if start { algo.white } else { algo.bonus(class(at - 1), class(at)) };
+                        algo.word_score(m, bonus, before, after)
+                    }
+                    _ => {
+                        let off = spans[i].off as usize;
+                        self.score(algo, &raw[off..end_of(i)], at - off)
+                    }
                 };
-                return best.map(|b| (SCORE_MATCH + b * FIRST_CHAR_MULTIPLIER) as i64);
-            }
-            Kind::Exact => {
-                let mut best: Option<(i16, usize)> = None;
-                // SAFETY: passed on to the caller.
-                unsafe {
-                    self.occurrences::<S>(text, algo.forward, |p| {
-                        let bonus = bonus_at(p);
-                        if best.is_none_or(|b| bonus > b.0) {
-                            best = Some((bonus, p));
-                        }
-                        !scored || bonus >= BONUS_BOUNDARY
-                    })
-                };
-                best?.1
-            }
-            Kind::Boundary => {
-                let mut found = None;
-                // SAFETY: passed on to the caller.
-                unsafe {
-                    self.occurrences::<S>(text, algo.forward, |p| {
-                        let whole = (p == 0 || class(p - 1) <= DELIMITER)
-                            && (p + m == text.len() || class(p + m) <= DELIMITER);
-                        found = whole.then_some(p);
-                        whole
-                    })
-                };
-                let at = found?;
-                let before = at > 0 && text[at - 1] == b'_';
-                let after = at + m < text.len() && text[at + m] == b'_';
-                return Some(algo.word_score(m, bonus_at(at), before, after));
-            }
-            Kind::Prefix => Some(start()).filter(|&s| s + m <= text.len() && is_at(s))?,
-            Kind::Suffix => end().checked_sub(m).filter(|&s| is_at(s))?,
-            Kind::Equal => {
-                let s = start();
-                return (end() == s + m && is_at(s)).then(|| algo.equal_score(m));
+                hit(i, score);
             }
         };
-        Some(if scored { self.score(algo, text, at) } else { 0 })
+        let mut block = skip;
+        while block + m <= text_end {
+            let at = |k: usize| raw.as_ptr().wrapping_add(block + self.rare[k].0);
+            // SAFETY: a rare byte's offset is below `m`, so both reads start
+            // before `text_end` and end before PAD.
+            let mut mask = unsafe { S::find(pair, at(0), at(1)) };
+            while mask != 0 {
+                let at = block + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if at < skip {
+                    continue;
+                }
+                if at >= end {
+                    finish(i, best_at);
+                    (best, best_at) = (-1, NONE);
+                    while at >= end {
+                        i += 1;
+                        if i == items.end {
+                            return;
+                        }
+                        end = end_of(i);
+                    }
+                    if !is_wanted(i) {
+                        skip = end;
+                        continue;
+                    }
+                }
+                let start = spans[i].off as usize;
+                // SAFETY: the needle ends before `text_end`.
+                if at < start || at + m > end || !unsafe { self.is_at(raw.as_ptr().add(at)) } {
+                    continue;
+                }
+                let mut bonus = match self.kind {
+                    Kind::Boundary => {
+                        if at > start && class(at - 1) > DELIMITER
+                            || at + m < end && class(at + m) > DELIMITER
+                        {
+                            continue;
+                        }
+                        BONUS_BOUNDARY
+                    }
+                    Kind::Fuzzy if at == start => algo.bonus(algo.tables.initial, class(at)),
+                    _ if at == start => algo.white,
+                    _ => algo.bonus(class(at - 1), class(at)),
+                };
+                // Forwards, the first occurrence at a boundary wins, or else the
+                // first of the best. Backwards, the last of the same; but of
+                // single fuzzy characters it is always the best.
+                if algo.forward || self.kind != Kind::Fuzzy {
+                    bonus = bonus.min(BONUS_BOUNDARY);
+                }
+                if bonus > best || !algo.forward && bonus == best {
+                    (best, best_at) = (bonus, at);
+                    if unscored || algo.forward && bonus >= BONUS_BOUNDARY {
+                        skip = end;
+                    }
+                }
+            }
+            block = (block + 64).max(skip);
+        }
+        finish(i, best_at);
     }
 
-    /// SAFETY: see [`Simd`].
+    /// The score of an item for a term that can match in one place only.
+    /// SAFETY: [`PAD`] bytes past `text` must be readable.
+    #[inline(always)]
+    unsafe fn find_fixed(&self, scan: Scan, text: &[u8]) -> Option<i64> {
+        let m = self.len;
+        let at = match self.kind {
+            Kind::Suffix => (text.len() - self.trailing(text)).checked_sub(m)?,
+            _ => self.leading(text),
+        };
+        let fits = match self.kind {
+            Kind::Equal => at + m + self.trailing(text) == text.len(),
+            _ => at + m <= text.len(),
+        };
+        // SAFETY: the needle ends inside the text.
+        if !fits || !unsafe { self.is_at(text.as_ptr().add(at)) } {
+            return None;
+        }
+        Some(match self.kind {
+            _ if scan.unscored => 0,
+            Kind::Equal => scan.algo.equal_score(m),
+            _ => self.score(scan.algo, text, at),
+        })
+    }
+
+    /// Whitespace at the start of `text` that the term ignores.
+    #[inline(always)]
+    fn leading(&self, text: &[u8]) -> usize {
+        match text {
+            [b, ..] if is_ascii_space(*b) && !self.starts_blank => {
+                text.iter().take_while(|b| is_ascii_space(**b)).count()
+            }
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn trailing(&self, text: &[u8]) -> usize {
+        match text {
+            [.., b] if is_ascii_space(*b) && !self.ends_blank => {
+                text.iter().rev().take_while(|b| is_ascii_space(**b)).count()
+            }
+            _ => 0,
+        }
+    }
+
+    /// SAFETY: the CPU must support `S`.
     #[inline(always)]
     unsafe fn scan_with<S: Simd>(
         &self,
-        algo: &Algo,
-        chunk: &Chunk,
-        candidates: &[u64],
-        scored: bool,
+        scan: Scan,
+        candidates: &mut [u64],
         hit: &mut impl FnMut(usize, i64),
     ) {
-        let (raw, items, sigs) = (chunk.raw(), chunk.items(), &chunk.meta().sig);
-        for (w, &word) in candidates.iter().enumerate() {
-            let mut word = word;
-            while word != 0 {
-                let i = w * 64 + word.trailing_zeros() as usize;
-                word &= word - 1;
-                if self.sig & !sigs[i] != 0 {
-                    continue;
-                }
-                let (from, to) = (items[i].off as usize, (items[i].off + items[i].len) as usize);
-                assert!(to + PAD <= raw.len());
+        let (raw, spans) = (scan.chunk.raw(), scan.chunk.items());
+        let mut count = 0;
+        for (word, sigs) in candidates.iter_mut().zip(scan.chunk.meta().sig.chunks(64)) {
+            if *word != 0 {
+                let has_all = |mask, (i, s): (usize, &u64)| mask | ((self.sig & !s == 0) as u64) << i;
+                *word &= sigs.iter().enumerate().fold(0u64, has_all);
+                count += word.count_ones() as usize;
+            }
+        }
+        if count == 0 {
+            return;
+        }
+        if !matches!(self.kind, Kind::Fuzzy | Kind::Exact | Kind::Boundary) {
+            for_each_bit(candidates, |i| {
+                let text = spans[i].off as usize..(spans[i].off + spans[i].len) as usize;
+                assert!(text.end + PAD <= raw.len());
                 // SAFETY: the assertion above.
-                if let Some(score) = unsafe { self.find::<S>(algo, &raw[from..to], scored) } {
+                if let Some(score) = unsafe { self.find_fixed(scan, &raw[text]) } {
                     hit(i, score);
+                }
+            });
+        } else if count * 8 > spans.len() {
+            // SAFETY: passed on to the caller.
+            unsafe { self.stream::<S>(scan, candidates, 0..spans.len(), hit) }
+        } else {
+            for (w, &word) in candidates.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    let i = w * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    // SAFETY: passed on to the caller.
+                    unsafe { self.stream::<S>(scan, candidates, i..i + 1, hit) }
                 }
             }
         }
     }
 
     /// Calls `hit` for each matching candidate, with its score if `scored`.
-    /// Candidates must be ASCII. A fuzzy term must be a single character.
+    /// Candidates must be ASCII; those that cannot match are removed. A fuzzy
+    /// term must be a single character.
     pub fn scan(
         &self,
         algo: &Algo,
         chunk: &Chunk,
-        candidates: &[u64],
+        candidates: &mut [u64],
         scored: bool,
         hit: &mut impl FnMut(usize, i64),
     ) {
         debug_assert!(self.kind != Kind::Fuzzy || self.len == 1);
+        let scan = Scan { algo, chunk, unscored: !scored };
         #[cfg(target_arch = "x86_64")]
         if arch::has_avx2() {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
             fn avx2(
                 term: &AsciiTerm,
-                algo: &Algo,
-                chunk: &Chunk,
-                candidates: &[u64],
-                scored: bool,
+                scan: Scan,
+                candidates: &mut [u64],
                 hit: &mut impl FnMut(usize, i64),
             ) {
                 // SAFETY: this function has the features of `Avx2`.
-                unsafe { term.scan_with::<arch::Avx2>(algo, chunk, candidates, scored, hit) }
+                unsafe { term.scan_with::<arch::Avx2>(scan, candidates, hit) }
             }
             // SAFETY: the features have been detected.
-            return unsafe { avx2(self, algo, chunk, candidates, scored, hit) };
+            return unsafe { avx2(self, scan, candidates, hit) };
         }
         // SAFETY: `Baseline` needs nothing the target does not guarantee.
-        unsafe { self.scan_with::<Baseline>(algo, chunk, candidates, scored, hit) }
+        unsafe { self.scan_with::<Baseline>(scan, candidates, hit) }
     }
-}
-
-fn leading(text: &[u8]) -> usize {
-    text.iter().take_while(|&&b| is_ascii_space(b)).count()
-}
-fn trailing(text: &[u8]) -> usize {
-    text.iter().rev().take_while(|&&b| is_ascii_space(b)).count()
 }

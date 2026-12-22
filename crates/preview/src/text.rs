@@ -33,6 +33,9 @@ impl Builder {
         }
         if let Some((text, style)) = more {
             self.push(text, style);
+        } else if let Some(fill) = styles.last().filter(|s| s.start == s.end) {
+            let end = self.text.len() as u32;
+            self.spans.push(Span { start: end, end, style: fill.style });
         }
         Line { text: self.text.as_str().into(), spans: self.spans.as_slice().into() }
     }
@@ -59,7 +62,7 @@ impl Builder {
         self.text.extend(std::iter::repeat_n(' ', column));
         self.text.push_str(rest);
         let at = |raw: u32| if raw as usize <= lead { None } else { Some(raw as usize - lead + column) };
-        for s in styles {
+        for s in styles.iter().filter(|s| s.start < s.end) {
             if let Some(end) = at(s.end) {
                 let start = at(s.start).unwrap_or(column);
                 self.spans.push(Span { start: start as u32, end: end as u32, style: s.style });
@@ -146,7 +149,8 @@ pub(crate) fn mark(line: &mut Line, style: Style) {
             spans.push(Span { start: at, end: s.start, style });
         }
         at = s.end;
-        spans.push(Span { style: overlay(s.style, style), ..s });
+        let fill = s.start == s.end;
+        spans.push(Span { style: if fill { s.style } else { overlay(s.style, style) }, ..s });
     }
     if (at as usize) < line.text.len() {
         spans.push(Span { start: at, end: line.text.len() as u32, style });

@@ -41,7 +41,7 @@ pub(crate) struct State {
 #[derive(Clone, Copy)]
 pub(crate) enum Syntax {
     Code(&'static code::Table),
-    Shell,
+    Shell(shell::Dialect),
     Make,
     Docker,
     Json,
@@ -104,11 +104,21 @@ impl Lang {
         State { outer: Ctx { kind, ..Ctx::default() }, ..State::default() }
     }
 
+    /// The likeliest state somewhere in a file.
+    pub fn middle(&self) -> State {
+        if self.name != "PHP" {
+            return State::default();
+        }
+        let mut state = State::default();
+        markup::enter_php(&mut state);
+        state
+    }
+
     /// Paints one line, given without its line break.
     pub fn line(&'static self, s: &[u8], state: &mut State, p: &mut Paint) {
         match self.syntax {
             Syntax::Code(code) => code::line(code, s, &mut state.outer, p),
-            Syntax::Shell => shell::line(s, &mut state.outer, shell::Dialect::Shell, p),
+            Syntax::Shell(dialect) => shell::line(s, &mut state.outer, dialect, p),
             Syntax::Make => shell::make(s, state, p),
             Syntax::Docker => shell::docker(s, state, p),
             Syntax::Json => config::json(s, &mut state.outer, p),
@@ -155,7 +165,7 @@ fn is_word(b: u8) -> bool {
 }
 
 /// Length of the leading run of bytes for which `f` holds.
-fn run(s: &[u8], f: impl Fn(u8) -> bool) -> usize {
+fn run(s: &[u8], mut f: impl FnMut(u8) -> bool) -> usize {
     s.iter().position(|&b| !f(b)).unwrap_or(s.len())
 }
 
@@ -194,7 +204,7 @@ fn escape_len(s: &[u8]) -> usize {
     }
 }
 
-/// Length of the number at `s[0]`, a digit or a point before a digit. Takes
+/// Length of the number at `s[0]`, which is a digit or a point. Takes
 /// suffixes and exponents along, but not the dots of a range or method call.
 fn number_len(s: &[u8]) -> usize {
     let radix = s[0] == b'0' && s.len() > 1 && matches!(s[1] | 0x20, b'x' | b'b' | b'o');
@@ -203,8 +213,15 @@ fn number_len(s: &[u8]) -> usize {
         let b = s[i];
         let next = s.get(i + 1).copied().unwrap_or(0);
         let more = match b {
-            b'.' => !radix && next != b'.' && !next.is_ascii_alphabetic() && next != b'_',
-            b'+' | b'-' => !radix && matches!(s[i - 1] | 0x20, b'e') && next.is_ascii_digit(),
+            // `1.` and `1.f`, but not `1..2` or `1.max(2)`.
+            b'.' => {
+                let suffix = matches!(next, b'f' | b'F') && !s.get(i + 2).is_some_and(|&b| is_word(b));
+                !radix && next != b'.' && (suffix || !(next.is_ascii_alphabetic() || next == b'_'))
+            }
+            b'+' | b'-' => {
+                let exponent = if radix { b'p' } else { b'e' };
+                s[i - 1] | 0x20 == exponent && next.is_ascii_digit()
+            }
             b'\'' => next.is_ascii_hexdigit() && s[i - 1].is_ascii_hexdigit(),
             _ => b.is_ascii_alphanumeric() || b == b'_',
         };

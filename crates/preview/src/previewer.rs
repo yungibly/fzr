@@ -1,9 +1,10 @@
 //! Threads that load documents, and what they are asked to do.
 use crate::cache::{Cache, Garbage};
-use crate::doc::{Doc, Request};
+use crate::doc::{Doc, Kind, Request};
 use crate::load::{Loaded, Loader};
 use crate::plain;
-use crate::{Kind, Theme};
+use crate::source::Ident;
+use crate::theme::Theme;
 use fzr_core::Cancel;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -31,7 +32,7 @@ impl Default for PreviewOptions {
             tabstop: 4,
             rows: 64,
             cache_bytes: 32 << 20,
-            max_line: 4 << 10,
+            max_line: 8 << 10,
         }
     }
 }
@@ -39,16 +40,16 @@ impl Default for PreviewOptions {
 /// Loads documents on its own threads, which start when first needed.
 pub struct Previewer(Arc<Shared>);
 
-/// Threads for what is on show. One does all the work unless it hangs, as
-/// reads from a dead network mount do; then the next request gets another.
-const FRONT: usize = 4;
-/// Threads for what might be on show next.
-const BACK: usize = 2;
+/// Most threads for what is on show, and for what might be next. One of each
+/// can do all the work. A thread stuck in a read, as happens on dead network
+/// mounts, must not hold up other files, so requests that find none idle get
+/// another.
+const THREADS: [usize; 2] = [4, 2];
 
 struct Shared {
     state: Mutex<State>,
-    front: Condvar,
-    back: Condvar,
+    /// One for each `Side`.
+    signals: [Condvar; 2],
     loader: Loader,
     notify: Box<dyn Fn() + Send + Sync>,
 }
@@ -56,14 +57,16 @@ struct Shared {
 struct State {
     cache: Cache,
     wanted: Option<Request>,
+    /// The first window of `wanted`.
+    first: Option<Arc<Doc>>,
     /// Whether `wanted` still has to be loaded, or checked for changes.
     load: bool,
     /// The lines of `wanted` on show, if the user has scrolled.
     lines: Option<Range<usize>>,
-    /// Whether no window has been made for `lines` that needs one.
-    scroll: bool,
     /// The window for `lines`, if the first one does not hold them.
     view: Option<Arc<Doc>>,
+    /// Whether `view` has to be made anew.
+    scroll: bool,
     /// Whether the number of lines in `wanted` should be found out.
     count: bool,
     neighbours: VecDeque<Request>,
@@ -95,18 +98,23 @@ enum Side {
     Back = 1,
 }
 
+/// Whether to call `notify`, and what to free once the lock is released.
+type Outcome = (bool, Garbage);
+
 impl Previewer {
     /// `notify` runs on one of the previewer's threads. It should do no more
-    /// than wake the caller's event loop.
+    /// than wake the caller's event loop. It may still run once while the
+    /// previewer is being dropped.
     pub fn new(opts: PreviewOptions, notify: Box<dyn Fn() + Send + Sync>) -> Self {
         Previewer(Arc::new(Shared {
             state: Mutex::new(State {
                 cache: Cache::new(opts.cache_bytes),
                 wanted: None,
+                first: None,
                 load: false,
                 lines: None,
-                scroll: false,
                 view: None,
+                scroll: false,
                 count: false,
                 neighbours: VecDeque::new(),
                 running: Vec::new(),
@@ -115,8 +123,7 @@ impl Previewer {
                 idle: [0; 2],
                 closed: false,
             }),
-            front: Condvar::new(),
-            back: Condvar::new(),
+            signals: [Condvar::new(), Condvar::new()],
             loader: Loader {
                 theme: opts.theme,
                 tabstop: opts.tabstop,
@@ -132,10 +139,8 @@ impl Previewer {
     /// stale, the new one replaces it and `notify` runs.
     pub fn get(&self, r: &Request) -> Option<Arc<Doc>> {
         let mut state = self.0.lock();
-        if state.wanted.as_ref() == Some(r)
-            && let Some(view) = &state.view
-        {
-            return Some(view.clone());
+        if state.wanted.as_ref() == Some(r) {
+            return state.view.as_ref().or(state.first.as_ref()).cloned();
         }
         state.cache.get(r)
     }
@@ -148,28 +153,25 @@ impl Previewer {
     pub fn want(&self, wanted: &Request, neighbours: &[Request]) {
         let mut state = self.0.lock();
         let s = &mut *state;
+        let mut old = (None, None);
         if s.wanted.as_ref() != Some(wanted) {
             s.wanted = Some(wanted.clone());
+            old = (std::mem::replace(&mut s.first, s.cache.get(wanted)), s.view.take());
             s.lines = None;
             s.scroll = false;
             s.count = false;
-        }
-        let mut garbage = None;
-        if s.lines.is_none() {
-            garbage = s.view.take();
         }
         s.neighbours.clear();
         s.neighbours.extend(neighbours.iter().filter(|n| *n != wanted).cloned());
         s.load = true;
         for job in &s.running {
-            let useful = match job.side {
-                Side::Front => job.request == *wanted,
-                Side::Back if job.request == *wanted => !matches!(job.job, Job::Load),
-                Side::Back => {
+            let useful = match (&job.job, job.side) {
+                (Job::Load, Side::Back) => {
                     // Already under way, so there is no need to queue it.
                     let queued = s.neighbours.iter().position(|n| *n == job.request);
                     queued.is_some_and(|i| s.neighbours.remove(i).is_some())
                 }
+                _ => job.request == *wanted,
             };
             if !useful {
                 job.cancel.cancel();
@@ -182,7 +184,7 @@ impl Previewer {
         } else {
             drop(state);
         }
-        drop(garbage);
+        drop(old);
     }
 
     /// Says which lines of `r`, counting from 0, are on show, so that `get`
@@ -198,21 +200,28 @@ impl Previewer {
             return;
         }
         s.lines = Some(lines.clone());
-        s.scroll = s.settle(self.0.loader.margin());
-        let mut useful = false;
+        let old = s.settle(self.0.loader.margin());
+        let mut under_way = false;
         for job in &s.running {
             if let Job::Scroll(_, target) = &job.job {
-                let near = lines.start <= target.end && target.start <= lines.end;
-                if near && s.scroll {
-                    useful = true;
+                // What it makes may do for the new lines too.
+                if s.scroll && lines.start <= target.end && target.start <= lines.end {
+                    under_way |= !job.cancel.is_cancelled();
                 } else {
                     job.cancel.cancel();
                 }
             }
         }
-        if s.scroll && !useful && !s.load {
-            self.0.start(state, Side::Front);
+        if s.scroll && under_way {
+            // It looks at `lines` again when it is done.
+            s.scroll = false;
         }
+        if s.scroll {
+            self.0.start(state, Side::Front);
+        } else {
+            drop(state);
+        }
+        drop(old);
     }
 }
 
@@ -222,58 +231,68 @@ impl Drop for Previewer {
         let mut state = self.0.lock();
         state.closed = true;
         state.running.iter().for_each(|job| job.cancel.cancel());
-        self.0.front.notify_all();
-        self.0.back.notify_all();
+        self.0.signals.iter().for_each(Condvar::notify_all);
     }
 }
 
 impl State {
-    /// Picks the window for `lines`. True if a new one has to be made.
-    fn settle(&mut self, margin: usize) -> bool {
-        let (Some(wanted), Some(lines)) = (&self.wanted, &self.lines) else { return false };
-        let Some(first) = self.cache.get(wanted) else {
-            // Loading comes first, and then this is asked again.
-            return false;
+    /// Sets `scroll` to whether `lines` need a new window. Returns the
+    /// current one if there is no more need of it.
+    fn settle(&mut self, margin: usize) -> Option<Arc<Doc>> {
+        self.scroll = false;
+        let (Some(first), Some(lines)) = (&self.first, &self.lines) else {
+            // Once there is a first window, this is asked again.
+            return None;
         };
-        if holds(&first, lines, margin) {
-            self.view = None;
-            return false;
+        if first.facts.is_none() || holds(first, lines, margin) {
+            return self.view.take();
         }
-        first.facts.is_some() && !self.view.as_ref().is_some_and(|v| holds(v, lines, margin))
+        let fits = |v: &Arc<Doc>| same_version(v, first) && holds(v, lines, margin);
+        self.scroll = !self.view.as_ref().is_some_and(fits);
+        None
     }
 
     fn next(&mut self, side: Side) -> Option<(Request, Job)> {
-        if side == Side::Front {
-            let wanted = self.wanted.clone()?;
-            if std::mem::take(&mut self.load) {
-                return Some((wanted, Job::Load));
+        if side == Side::Back {
+            if self.busy() {
+                return None;
             }
-            if std::mem::take(&mut self.scroll) {
-                let doc = self.cache.get(&wanted)?;
-                return Some((wanted, Job::Scroll(doc, self.lines.clone()?)));
+            if let Some(next) = self.neighbours.pop_front() {
+                return Some((next, Job::Load));
             }
-            return None;
+            let count = std::mem::take(&mut self.count);
+            return Some((self.wanted.clone()?, Job::Count(self.first.clone().filter(|_| count)?)));
         }
-        if self.busy() {
-            return None;
+        let wanted = self.wanted.clone()?;
+        if std::mem::take(&mut self.load) {
+            return Some((wanted, Job::Load));
         }
-        if let Some(next) = self.neighbours.pop_front() {
-            return Some((next, Job::Load));
-        }
-        if std::mem::take(&mut self.count) {
-            let wanted = self.wanted.clone()?;
-            let doc = self.cache.get(&wanted)?;
-            return Some((wanted, Job::Count(doc)));
+        if std::mem::take(&mut self.scroll) {
+            return Some((wanted, Job::Scroll(self.first.clone()?, self.lines.clone()?)));
         }
         None
     }
 
-    /// Whether what is on show still needs work, which goes first.
+    /// Whether the first window of what is on show is still to come. Nothing
+    /// else is started until then.
     fn busy(&self) -> bool {
-        self.load
-            || self.running.iter().any(|j| {
-                j.side == Side::Front && matches!(j.job, Job::Load) && !j.cancel.is_cancelled()
-            })
+        let loading = |j: &Running| {
+            j.side == Side::Front && matches!(j.job, Job::Load) && !j.cancel.is_cancelled()
+        };
+        self.load || self.running.iter().any(loading)
+    }
+
+    /// Takes over a document for `request`. Returns whether it is on show and
+    /// differs from the one it replaces.
+    fn accept(&mut self, request: &Request, doc: Doc, ident: Option<Ident>) -> Outcome {
+        let shown = self.wanted.as_ref() == Some(request);
+        let old = if shown { self.first.clone() } else { None };
+        let changed = !old.is_some_and(|old| same(&old, &doc));
+        let doc = Arc::new(doc);
+        if shown {
+            self.first = Some(doc.clone());
+        }
+        (shown && changed, self.cache.insert(request, doc, ident))
     }
 }
 
@@ -283,6 +302,20 @@ fn holds(doc: &Doc, lines: &Range<usize>, margin: usize) -> bool {
         && (!doc.truncated || lines.end.saturating_add(margin) <= doc.end())
 }
 
+/// Whether two documents are windows of the same version of a file.
+fn same_version(a: &Doc, b: &Doc) -> bool {
+    matches!((&a.facts, &b.facts), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+}
+
+/// Whether two documents look the same.
+fn same(a: &Doc, b: &Doc) -> bool {
+    a.first == b.first
+        && a.focus == b.focus
+        && a.truncated == b.truncated
+        && a.kind == b.kind
+        && a.lines == b.lines
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -290,17 +323,13 @@ impl Shared {
 
     /// Gets a thread to look for work, a new one if need be.
     fn start(self: &Arc<Self>, mut state: MutexGuard<'_, State>, side: Side) {
-        let (signal, most) = match side {
-            Side::Front => (&self.front, FRONT),
-            Side::Back => (&self.back, BACK),
-        };
         let i = side as usize;
         if state.idle[i] > 0 {
             drop(state);
-            signal.notify_one();
+            self.signals[i].notify_one();
             return;
         }
-        if state.threads[i] == most {
+        if state.threads[i] == THREADS[i] {
             // One of them will look when it is done.
             return;
         }
@@ -312,13 +341,12 @@ impl Shared {
         if let Err(e) = spawned {
             let mut state = self.lock();
             state.threads[i] -= 1;
-            if state.threads[i] == 0
-                && side == Side::Front
-                && let Some(wanted) = state.wanted.clone()
-            {
+            // Other threads will get to it, if there are any.
+            let wanted = state.wanted.clone().filter(|_| side == Side::Front && state.threads[i] == 0);
+            if let Some(wanted) = wanted {
                 let text = format!("cannot start a thread: {e}");
                 let doc = plain::remark(Kind::Error, &text, &self.loader.theme);
-                let garbage = state.cache.insert(&wanted, Arc::new(doc), None);
+                let (_, garbage) = state.accept(&wanted, doc, None);
                 drop(state);
                 drop(garbage);
                 (self.notify)();
@@ -331,12 +359,11 @@ impl Shared {
             lower_priority();
         }
         let i = side as usize;
-        let signal = if side == Side::Front { &self.front } else { &self.back };
         let mut state = self.lock();
         while !state.closed {
             let Some((request, job)) = state.next(side) else {
                 state.idle[i] += 1;
-                state = signal.wait(state).unwrap_or_else(PoisonError::into_inner);
+                state = self.signals[i].wait(state).unwrap_or_else(PoisonError::into_inner);
                 state.idle[i] -= 1;
                 continue;
             };
@@ -344,28 +371,30 @@ impl Shared {
             state.ids += 1;
             let id = state.ids;
             let cancel = Cancel::new();
-            let running = Running { id, request: request.clone(), job: job.clone(), side, cancel: cancel.clone() };
+            let running =
+                Running { id, request: request.clone(), job: job.clone(), side, cancel: cancel.clone() };
             state.running.push(running);
             drop(state);
+
             let (changed, garbage) = match job {
                 Job::Load => self.load(id, &request, known, &cancel),
-                Job::Scroll(doc, lines) => self.scroll(id, &request, doc, lines, &cancel),
+                Job::Scroll(doc, lines) => self.scroll(id, &request, &doc, lines, &cancel),
                 Job::Count(doc) => {
-                    let counted = doc
-                        .facts
-                        .as_ref()
-                        .is_some_and(|facts| self.loader.count(&request.path, facts, &cancel));
+                    let count = |facts| self.loader.count(&request.path, facts, &cancel);
+                    let counted = doc.facts.as_deref().is_some_and(count);
                     let state = self.finish(id);
                     (counted && state.wanted.as_ref() == Some(&request), Garbage::default())
                 }
             };
-            if changed && !cancel.is_cancelled() {
+            if changed {
                 (self.notify)();
             }
             drop(garbage);
+
             state = self.lock();
-            // Work for the other side may have been waiting for this.
-            if !state.busy() && (state.count || !state.neighbours.is_empty()) && side == Side::Front {
+            // The other side holds back while this one is busy.
+            let waiting = state.count || !state.neighbours.is_empty();
+            if side == Side::Front && waiting && !state.busy() && !state.closed {
                 self.start(state, Side::Back);
                 state = self.lock();
             }
@@ -379,78 +408,64 @@ impl Shared {
         state
     }
 
-    /// Returns whether what is on show has changed, and what to free.
-    fn load(
-        &self,
-        id: u64,
-        request: &Request,
-        known: Option<crate::source::Ident>,
-        cancel: &Cancel,
-    ) -> (bool, Garbage) {
+    fn load(&self, id: u64, request: &Request, known: Option<Ident>, cancel: &Cancel) -> Outcome {
         // A file that is still being written may change unseen.
-        let known = known.filter(|ident| !ident.is_fresh());
-        let loaded = self.loader.load(request, known, cancel);
+        let loaded = self.loader.load(request, known.filter(|ident| !ident.is_fresh()), cancel);
         let mut state = self.finish(id);
         let s = &mut *state;
-        let shown = s.wanted.as_ref() == Some(request);
-        let mut garbage = Garbage::default();
-        let mut changed = false;
+        let mut outcome = (false, Garbage::default());
         match loaded {
-            Loaded::Cancelled => return (false, garbage),
+            Loaded::Cancelled => return outcome,
             Loaded::Same => {}
-            Loaded::New(doc, ident) => {
-                let old = s.cache.get(request);
-                changed = !old.is_some_and(|old| same(&old, &doc));
-                if changed || ident.is_some() {
-                    garbage = s.cache.insert(request, Arc::new(doc), ident);
-                }
-                if shown && changed {
-                    s.view = None;
-                }
+            // Something newer has come in while this one was held up.
+            Loaded::New(..) if cancel.is_cancelled() && s.cache.ident(request) != known => return outcome,
+            Loaded::New(doc, ident) => outcome = s.accept(request, doc, ident),
+        }
+        if s.wanted.as_ref() == Some(request) {
+            if s.first.is_none() {
+                s.first = s.cache.get(request);
+                outcome.0 = s.first.is_some();
             }
+            let old = s.settle(self.loader.margin());
+            outcome.1.add(old);
+            s.count = s.first.as_ref().is_some_and(|d| d.facts.as_ref().is_some_and(|f| f.countable()));
         }
-        if shown {
-            s.scroll = s.settle(self.loader.margin());
-            let doc = s.cache.get(request);
-            s.count = doc.is_some_and(|d| d.truncated && d.facts.as_ref().is_some_and(|f| f.countable()));
-        }
-        (shown && changed, garbage)
+        outcome
     }
 
     fn scroll(
         &self,
         id: u64,
         request: &Request,
-        doc: Arc<Doc>,
+        doc: &Doc,
         lines: Range<usize>,
         cancel: &Cancel,
-    ) -> (bool, Garbage) {
-        let moved = doc.facts.as_ref().and_then(|facts| self.loader.scroll(request, facts, lines, cancel));
+    ) -> Outcome {
+        let Some(facts) = &doc.facts else { return (false, Garbage::default()) };
+        let moved = self.loader.scroll(request, facts, lines.clone(), cancel);
         let mut state = self.finish(id);
         let s = &mut *state;
+        let mut outcome = (false, Garbage::default());
         if s.wanted.as_ref() != Some(request) {
-            return (false, Garbage::default());
+            return outcome;
         }
-        let Some(moved) = moved else {
-            // Without having been told to stop: the file is not what it was.
-            s.load |= !cancel.is_cancelled();
-            return (false, Garbage::default());
-        };
-        let old = s.view.replace(Arc::new(moved));
-        // The user may have scrolled on in the meantime.
-        if s.lines.is_some() {
-            let target = s.running.iter().any(|j| matches!(j.job, Job::Scroll(..)));
-            s.scroll |= !target && s.settle(self.loader.margin()) && false;
+        if let Some((doc, ident)) = moved.first {
+            outcome = s.accept(request, doc, ident);
         }
-        drop(state);
-        drop(old);
-        (true, Garbage::default())
+        // Another thread may have found the file changed in the meantime.
+        let current = |view: &Doc| s.first.as_ref().is_some_and(|first| same_version(view, first));
+        let stale = moved.view.as_ref().is_some_and(|view| !current(view));
+        if let Some(view) = moved.view.filter(|_| !stale && !cancel.is_cancelled()) {
+            outcome.0 = true;
+            outcome.1.add(s.view.replace(Arc::new(view)));
+        }
+        // Not for the same lines again: no window may be able to hold them.
+        if stale || s.lines.as_ref() != Some(&lines) {
+            let old = s.settle(self.loader.margin());
+            outcome.1.add(old);
+        }
+        outcome
     }
-}
-
-/// Whether two documents look the same.
-fn same(a: &Doc, b: &Doc) -> bool {
-    a.first == b.first && a.focus == b.focus && a.truncated == b.truncated && a.lines == b.lines
 }
 
 /// Keeps work done ahead of time out of the way of everything else.

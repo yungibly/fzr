@@ -2,6 +2,7 @@
 use super::Syntax;
 use super::code::*;
 use super::markup::Flavour;
+use super::shell::Dialect;
 use crate::theme::Class;
 
 pub(crate) struct Lang {
@@ -157,8 +158,8 @@ KOTLIN = Code {
         | Any Boolean Byte Char Double Float Int Long Nothing Short String Unit \
         | true false null",
     rules: &[
-        C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::raw("\"\"\"", "\"\"\"").dollars(),
-        Rule::str("\"").dollars(), Rule::char(),
+        C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::raw("\"\"\"", "\"\"\"").names(),
+        Rule::str("\"").names(), Rule::char(),
     ],
     flags: CALLS | CAPS | UPPER | AT, ..BASE
 };
@@ -170,8 +171,8 @@ SCALA = Code {
         | Any AnyRef AnyVal Boolean Byte Char Double Float Int Long Nothing Short String Unit \
         | true false null None Nil",
     rules: &[
-        C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::raw("\"\"\"", "\"\"\"").dollars(),
-        Rule::str("\"").dollars(), Rule::char(),
+        C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::raw("\"\"\"", "\"\"\"").names(),
+        Rule::str("\"").names(), Rule::char(),
     ],
     prefixes: "s f raw", flags: CALLS | CAPS | UPPER | AT, ..BASE
 };
@@ -183,8 +184,8 @@ GROOVY = Code {
         | boolean byte char double float int long short void var \
         | true false null",
     rules: &[
-        C_COMMENTS[0], C_COMMENTS[1], Rule::text("\"\"\"").dollars(), Rule::text("'''"),
-        Rule::str("\"").dollars(), Rule::str("'"),
+        C_COMMENTS[0], C_COMMENTS[1], Rule::text("\"\"\"").names(), Rule::text("'''"),
+        Rule::str("\"").names(), Rule::str("'"),
     ],
     flags: CALLS | CAPS | UPPER | AT, ..BASE
 };
@@ -198,7 +199,7 @@ SWIFT = Code {
         | Any Array Bool Character Dictionary Double Float Int Int8 Int16 Int32 Int64 Never Optional Self Set \
         String UInt UInt8 UInt16 UInt32 UInt64 Void \
         | true false nil",
-    rules: &[C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::text("\"\"\""), Rule::str("\"")],
+    rules: &[C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::text("\"\"\"").slashes(), Rule::str("\"").slashes()],
     flags: CALLS | CAPS | AT | HASH_RAW, ..BASE
 };
 CSHARP = Code {
@@ -266,8 +267,8 @@ PHP = Code {
         | array bool float int iterable mixed never object string void self parent \
         | true false null TRUE FALSE NULL __DIR__ __FILE__ __LINE__ __CLASS__",
     rules: &[
-        C_COMMENTS[0], C_COMMENTS[1], Rule::line("#"), Rule::text("\"").dollars(), Rule::text("'"),
-        Rule::str("`").dollars(),
+        C_COMMENTS[0], C_COMMENTS[1], Rule::line("#"), Rule::text("\"").names(), Rule::text("'"),
+        Rule::str("`").names(),
     ],
     flags: CALLS | CAPS | UPPER | DOLLAR | HEREDOC | HASH_ATTR, ..BASE
 };
@@ -284,7 +285,7 @@ PERLLANG = Code {
         Rule::block("=over", "=cut").column0(), Rule::block("=item", "=cut").column0(),
         Rule::block("=begin", "=cut").column0(), Rule::block("=for", "=cut").column0(),
         Rule::block("=encoding", "=cut").column0(),
-        Rule::text("\"").dollars(), Rule::text("'"), Rule::str("`"),
+        Rule::text("\"").names(), Rule::text("'"), Rule::str("`"),
     ],
     flags: CALLS | DOLLAR | AT_VARS | PERCENT_VARS | QUOTES | REGEX | HEREDOC, ..BASE
 };
@@ -295,23 +296,14 @@ LUALANG = Code {
     rules: &[Rule::line("--"), Rule::str("\""), Rule::str("'")],
     flags: CALLS | LUA, ..BASE
 };
-FISH = Code {
-    words: "and begin break builtin case command continue else end exec for if in not or return switch while \
-        | function | | true false \
-        | abbr alias argparse bind cd commandline complete contains count echo emit eval functions math printf \
-        read set set_color source status string test type",
-    rules: &[Rule::line("#").apart(), Rule::text("\"").dollars(), Rule::text("'")],
-    ident: "-", flags: DOLLAR, ..BASE
-};
 POWERSHELL = Code {
     words: "begin break catch continue data do dynamicparam else elseif end exit finally for foreach from if in \
-        param process return switch throw trap try until using while -and -or -not -eq -ne -gt -ge -lt -le -like \
-        -match | function filter | class enum",
+        param process return switch throw trap try until using while | function filter | class enum",
     rules: &[
-        Rule::block("<#", "#>"), Rule::line("#").apart(), Rule::raw("@\"", "\"@").dollars(), Rule::raw("@'", "'@"),
-        Rule::raw("\"", "\"").doubled().dollars(), Rule::raw("'", "'").doubled(),
+        Rule::block("<#", "#>"), Rule::line("#").apart(), Rule::raw("@\"", "\"@").names(), Rule::raw("@'", "'@"),
+        Rule::raw("\"", "\"").doubled().names(), Rule::raw("'", "'").doubled(),
     ],
-    ident: "-", flags: NOCASE | DOLLAR | CALLS, ..BASE
+    ident: "-", flags: NOCASE | DOLLAR | CALLS | OPTIONS, ..BASE
 };
 BATCH = Code {
     words: "call do else endlocal equ errorlevel exist exit for geq goto gtr if in leq lss neq not set setlocal \
@@ -359,7 +351,7 @@ JULIA = Code {
         | Any Bool Char Float32 Float64 Int Int8 Int16 Int32 Int64 String Symbol UInt8 UInt32 UInt64 Vector Matrix \
         | true false nothing missing NaN Inf pi",
     rules: &[
-        Rule::block("#=", "=#").nests(), Rule::line("#"), Rule::text("\"\"\"").dollars(), Rule::text("\"").dollars(),
+        Rule::block("#=", "=#").nests(), Rule::line("#"), Rule::text("\"\"\"").names(), Rule::text("\"").names(),
         Rule::char().apart(), Rule::str("`"),
     ],
     prefixes: "r b v s raw html md", ident: "!", flags: CALLS | CAPS | AT | SYMBOLS, ..BASE
@@ -481,8 +473,8 @@ DART = Code {
         | bool double int num void Function Future List Map Object Set Stream String \
         | true false null",
     rules: &[
-        C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::text("\"\"\"").dollars(), Rule::text("'''").dollars(),
-        Rule::str("\"").dollars(), Rule::str("'").dollars(),
+        C_COMMENTS[0], Rule::block("/*", "*/").nests(), Rule::text("\"\"\"").names(), Rule::text("'''").names(),
+        Rule::str("\"").names(), Rule::str("'").names(),
     ],
     prefixes: "r", flags: CALLS | CAPS | AT, ..BASE
 };
@@ -606,7 +598,7 @@ VHDL = Code {
         | bit bit_vector boolean character integer natural positive real signed std_logic std_logic_vector \
         string time unsigned | true false",
     rules: &[Rule::line("--"), Rule::block("/*", "*/"), Rule::raw_line("\"").doubled(), Rule::char()],
-    flags: NOCASE, ..BASE
+    prefixes: "x b o ub ux", flags: NOCASE, ..BASE
 };
 FORTRAN = Code {
     words: "allocatable allocate associate backspace block call case class close common contains continue cycle \
@@ -685,7 +677,7 @@ TCL = Code {
         fconfigure foreach for format gets global if incr info join lappend lindex list llength lrange lreplace \
         lsearch lsort open package puts pwd read regexp regsub rename return set source split string switch \
         then trace try unset uplevel upvar variable vwait while | proc method | namespace class | | true false",
-    rules: &[Rule::line("#").first(), Rule::text("\"").dollars()],
+    rules: &[Rule::line("#").first(), Rule::line(";#"), Rule::text("\"").names()],
     ident: ":", flags: DOLLAR, ..BASE
 };
 AWK = Code {
@@ -754,7 +746,7 @@ HAXE = Code {
         implements import in inline macro new operator overload override package private public return static \
         super switch this throw to try untyped using var while | function | class enum interface typedef \
         | Any Array Bool Dynamic Float Int Map String Void | true false null",
-    rules: &[C_COMMENTS[0], C_COMMENTS[1], Rule::text("\""), Rule::text("'").dollars()],
+    rules: &[C_COMMENTS[0], C_COMMENTS[1], Rule::text("\""), Rule::text("'").names()],
     flags: CALLS | CAPS | UPPER | AT | PREPROC, ..BASE
 };
 }
@@ -800,9 +792,9 @@ pub(crate) static LANGS: &[Lang] = &[
         ".bashrc .bash_profile .bash_login .bash_logout .bash_aliases .bash_functions .profile .zshrc .zshenv \
          .zprofile .zlogin .zlogout .kshrc bashrc zshrc zshenv profile PKGBUILD APKBUILD .envrc configure",
         "ash shell-session console mksh pdksh",
-        Syntax::Shell,
+        Syntax::Shell(Dialect::Shell),
     ),
-    lang("Fish", "fish", "", "", Syntax::Code(&FISH)),
+    lang("Fish", "fish", "", "", Syntax::Shell(Dialect::Fish)),
     lang("PowerShell", "ps1 psm1 psd1", "", "pwsh", Syntax::Code(&POWERSHELL)),
     lang("Batch", "bat cmd", "", "", Syntax::Code(&BATCH)),
     lang("SQL", "sql ddl dml pgsql psql mysql", ".sqliterc .psqlrc", "sqlite postgresql", Syntax::Code(&SQL)),

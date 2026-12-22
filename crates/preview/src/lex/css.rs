@@ -87,13 +87,15 @@ pub(super) fn line(s: &[u8], nested: bool, ctx: &mut Ctx, p: &mut Paint) {
                 p.put(i, end, Class::Keyword);
                 i = end;
             }
-            b'0'..=b'9' => {
-                let mut end = i + number_len(&s[i..]);
+            b'0'..=b'9' | b'.' | b'-' | b'+'
+                if b.is_ascii_digit() || next.is_ascii_digit() || (b != b'.' && next == b'.') =>
+            {
+                let sign = matches!(b, b'-' | b'+') as usize;
+                let mut end = i + sign + number_len(&s[i + sign..]);
                 end += (s.get(end) == Some(&b'%')) as usize;
                 p.put(i, end, Class::Number);
                 i = end;
             }
-            b'.' if next.is_ascii_digit() => i += 1,
             _ if is_word(b) || b == b'-' => {
                 let end = name(i + 1);
                 let class = if s.get(end) == Some(&b'(') {

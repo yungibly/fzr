@@ -25,8 +25,13 @@ struct File {
 /// What fell out of the cache. Freeing it takes a while, so callers do that
 /// after releasing their lock.
 #[derive(Default)]
-#[must_use]
-pub(crate) struct Garbage(#[allow(dead_code)] Vec<Vec<(Option<usize>, Arc<Doc>)>>);
+pub(crate) struct Garbage(Vec<Vec<(Option<usize>, Arc<Doc>)>>);
+
+impl Garbage {
+    pub fn add(&mut self, doc: Option<Arc<Doc>>) {
+        self.0.extend(doc.map(|doc| vec![(None, doc)]));
+    }
+}
 
 impl Cache {
     pub fn new(budget: usize) -> Self {

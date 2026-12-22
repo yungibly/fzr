@@ -132,31 +132,54 @@ impl Batch {
         self.spans.truncate(spans);
     }
 
-    fn append(&mut self, o: Batch) {
+    fn append(&mut self, o: &mut Batch) {
         let (text, spans) = (self.text.len(), self.spans.len());
         self.text.extend_from_slice(&o.text);
         self.spans.extend_from_slice(&o.spans);
-        self.items.extend(o.items.into_iter().map(|i| Item {
+        self.items.extend(o.items.drain(..).map(|i| Item {
             text: i.text + text,
             spans: i.spans + spans,
             printed: i.printed,
         }));
     }
 
-    fn build(self) -> Vec<ChunkBuilder> {
+    /// Empties the batch, which keeps its memory. The expensive part of making
+    /// chunks happens here, where it runs in parallel, unless `whole` asks for
+    /// a batch that can still be truncated.
+    pub fn take(&mut self, whole: bool) -> Items {
+        let items = if whole || self.text.len() < SMALL {
+            let mut few = Batch::default();
+            few.append(self);
+            Items::Few(few)
+        } else {
+            Items::Many(self.build(), self.len())
+        };
+        self.truncate(0);
+        items
+    }
+
+    fn build(&self) -> Vec<ChunkBuilder> {
         let mut out = Vec::new();
-        let mut chunk = ChunkBuilder::new();
-        let (mut text, mut spans) = (0, 0);
-        for item in self.items {
-            let shown = &self.text[text..item.text];
-            let printed = item.printed.as_deref().unwrap_or(shown);
-            chunk.push_transformed(shown, printed, self.spans[spans..item.spans].into());
-            (text, spans) = (item.text, item.spans);
-            if chunk.text_bytes() >= CHUNK_TEXT {
-                out.push(std::mem::take(&mut chunk));
+        let (mut first, mut text, mut spans) = (0, 0, 0);
+        while first < self.items.len() {
+            let rest = &self.items[first..];
+            let n = rest.partition_point(|i| i.text < text + CHUNK_TEXT) + 1;
+            let items = &rest[..n.min(rest.len())];
+            // Only a chunk with a shortened line needs a second copy of its text.
+            let shortened = items.iter().any(|i| i.printed.is_some());
+            let bytes = items[items.len() - 1].text - text;
+            let mut chunk = ChunkBuilder::with_capacity(bytes, items.len());
+            for item in items {
+                let (shown, colors) = (&self.text[text..item.text], &self.spans[spans..item.spans]);
+                if shortened {
+                    let printed = item.printed.as_deref().unwrap_or(shown);
+                    chunk.push_transformed(shown, printed, colors.into());
+                } else {
+                    chunk.push_colored(shown, colors);
+                }
+                (text, spans) = (item.text, item.spans);
             }
-        }
-        if !chunk.is_empty() {
+            first += items.len();
             out.push(chunk);
         }
         out
@@ -194,17 +217,6 @@ pub enum Items {
     Many(Vec<ChunkBuilder>, usize),
 }
 
-impl From<Batch> for Items {
-    /// Does the expensive part of building chunks where it runs in parallel.
-    fn from(b: Batch) -> Items {
-        if b.text.len() < SMALL {
-            return Items::Few(b);
-        }
-        let n = b.len();
-        Items::Many(b.build(), n)
-    }
-}
-
 /// Puts results into the store in the order of their tasks, soon but not one
 /// by one.
 pub struct Output<'a> {
@@ -236,6 +248,8 @@ struct State {
     pushed: Option<Instant>,
     placed: Vec<Placed>,
     total: usize,
+    /// Results were left out because there were too many.
+    limited: bool,
     piece: Option<(usize, u32)>,
     piece_items: usize,
 }
@@ -278,7 +292,7 @@ impl<'a> Output<'a> {
     /// Ends a run of tasks; the next one counts from 0 again.
     pub fn finish(&self) {
         let mut s = self.state.lock().unwrap();
-        s.next = 0;
+        (s.next, s.piece) = (0, None);
         s.waiting.clear();
         let news = !self.cancel.is_cancelled() && self.flush(&mut s);
         drop(s);
@@ -287,8 +301,10 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub fn total(&self) -> usize {
-        self.state.lock().unwrap().total
+    /// Number of items in the store, and whether some had to be left out.
+    pub fn outcome(&self) -> (usize, bool) {
+        let s = self.state.lock().unwrap();
+        (s.total, s.limited)
     }
 
     /// Takes back all items of the given units.
@@ -324,11 +340,11 @@ impl<'a> Output<'a> {
         }
         let mut news = false;
         let n = match done.items {
-            Items::Few(batch) => {
+            Items::Few(mut batch) => {
                 let n = batch.len();
                 if n > 0 {
                     s.sources.push((done.unit, n));
-                    s.pending.append(batch);
+                    s.pending.append(&mut batch);
                 }
                 if s.pending.text.len() >= SMALL {
                     news = self.flush(s);
@@ -350,6 +366,7 @@ impl<'a> Output<'a> {
         s.total += n;
         if s.total >= self.max_items {
             self.full.store(true, Ordering::Relaxed);
+            s.limited = true;
         }
         news
     }
@@ -361,7 +378,9 @@ impl<'a> Output<'a> {
         }
         let mut sources = std::mem::take(&mut s.sources).into_iter();
         let (mut unit, mut left) = (0, 0);
-        for b in std::mem::take(&mut s.pending).build() {
+        let chunks = s.pending.build();
+        s.pending.truncate(0);
+        for b in chunks {
             let (len, mut start) = (b.len(), 0);
             let chunk = self.store.push(b);
             while start < len {

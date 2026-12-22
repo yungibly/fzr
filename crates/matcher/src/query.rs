@@ -1,6 +1,6 @@
 //! A parsed query together with the options that decide what it means, ready
 //! to be run on single items or whole chunks.
-use crate::algo::{Algo, Kind, Scratch, Text};
+use crate::algo::{Algo, Kind, Scratch};
 use crate::ascii::AsciiTerm;
 use crate::fields::Delimiter;
 use crate::kernel::Kernel;
@@ -93,15 +93,20 @@ impl Query {
                 self.pattern.find(algo, &[(&runes[..], 0)], *exact_start, spans, pos, scratch)
             };
         }
-        let text = chars::to_valid(text);
-        opts.delimiter.split(text.as_bytes(), fields);
-        let selected = select(text.as_bytes(), fields, opts);
+        opts.delimiter.split(text, fields);
+        let selected = select(text, fields, opts);
         if text.is_ascii() {
-            let parts: Vec<_> = selected.map(|r| (&text.as_bytes()[r.clone()], r.start)).collect();
+            let parts: Vec<_> = selected.map(|r| (&text[r.clone()], r.start)).collect();
             return self.pattern.find(algo, &parts, *exact_start, spans, pos, scratch);
         }
         let parts: Vec<(Vec<u32>, usize)> = selected
-            .map(|r| (text[r.clone()].chars().map(u32::from).collect(), text[..r.start].chars().count()))
+            .map(|r| {
+                let mut part = Vec::new();
+                chars::decode(&text[..r.start], &mut part);
+                let start = part.len();
+                chars::decode(&text[r], &mut part);
+                (part, start)
+            })
             .collect();
         let parts: Vec<_> = parts.iter().map(|(t, at)| (&t[..], *at)).collect();
         self.pattern.find(algo, &parts, *exact_start, spans, pos, scratch)
@@ -184,14 +189,5 @@ impl Fast {
             })),
             _ => Fast::Scan(scan),
         }
-    }
-}
-
-/// Length without surrounding whitespace, in characters.
-pub fn trimmed_len<T: Text>(text: T) -> usize {
-    let space = |i: &usize| chars::is_space(text.at(*i));
-    match (0..text.len()).find(|i| !space(i)) {
-        None => 0,
-        Some(first) => (0..text.len()).rfind(|i| !space(i)).unwrap() + 1 - first,
     }
 }

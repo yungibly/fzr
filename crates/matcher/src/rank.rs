@@ -1,8 +1,8 @@
 //! Orders matches: by score, then by the criteria of `--tiebreak`, then by
 //! position. Only as many are sorted as somebody asks for.
-use crate::algo::Text;
+use crate::algo::{Kind, Text};
 use crate::chunk::{Part, for_each_bit};
-use crate::query::{Fast, ItemScratch, Query, trimmed_len};
+use crate::query::{Fast, ItemScratch, Query};
 use crate::{Criterion, chars};
 use fzr_core::{Chunk, Pool};
 use std::sync::{Arc, Mutex};
@@ -37,22 +37,23 @@ impl Query {
     /// significant first. Lower is better.
     fn tiebreak(&self, chunk: &Chunk, i: usize, s: &mut ItemScratch) -> u64 {
         let ascii = chunk.meta().non_ascii[i / 64] >> (i % 64) & 1 == 0;
+        let trim_len = chunk.meta().trim_len[i];
         let mut key = 0;
         let mut spans = None;
         let mut shift = 48;
         for criterion in self.criteria() {
             shift -= 16;
             let value = match criterion {
-                Criterion::Length if ascii => chunk.meta().trim_len[i],
+                Criterion::Length => trim_len,
                 Criterion::Pathname if ascii && self.misses_file_name(chunk.text(i)) => u16::MAX,
                 _ => {
                     let text = chunk.text(i);
                     let spans = spans.get_or_insert_with(|| self.spans(text, s));
                     if ascii {
-                        self.value(criterion, text, spans)
+                        value(criterion, text, trim_len, spans)
                     } else {
                         chars::decode(text, &mut s.runes);
-                        self.value(criterion, &s.runes[..], spans)
+                        value(criterion, &s.runes[..], trim_len, spans)
                     }
                 }
             };
@@ -80,44 +81,52 @@ impl Query {
         let mut spans = Vec::with_capacity(self.sets.len());
         self.find(text, &mut spans, None, s);
         let valid = || spans.iter().filter(|(begin, end)| begin < end);
+        // fzf loses track beyond this column, except for the simplest queries.
+        let limit = if self.is_direct() { usize::MAX } else { u16::MAX as usize };
         Some(Spans {
-            begin: valid().map(|s| s.0).min()?.min(u16::MAX as usize),
-            first_end: valid().map(|s| s.1).min()?.min(u16::MAX as usize),
+            begin: valid().map(|s| s.0).min()?.min(limit),
+            first_end: valid().map(|s| s.1).min()?.min(limit),
             end: valid().map(|s| s.1).max()?,
         })
     }
 
-    fn value<T: Text>(&self, criterion: Criterion, text: T, spans: &Option<Spans>) -> u16 {
-        let saturate = |v: usize| v.min(u16::MAX as usize) as u16;
-        if criterion == Criterion::Length {
-            return saturate(trimmed_len(text));
+    /// Whether this is what fzf calls a direct query: a single fuzzy term.
+    fn is_direct(&self) -> bool {
+        let opts = &self.config.opts;
+        let term = match &self.pattern.sets[..] {
+            [set] if opts.extended && opts.nth.is_empty() => &set[..],
+            _ => &[],
+        };
+        matches!(term, [t] if t.kind == Kind::Fuzzy && !t.inverse && t.alt.is_none())
+    }
+}
+
+fn value<T: Text>(criterion: Criterion, text: T, trim_len: u16, spans: &Option<Spans>) -> u16 {
+    let saturate = |v: usize| v.min(u16::MAX as usize) as u16;
+    let Some(Spans { begin, first_end, end }) = *spans else { return u16::MAX };
+    let n = text.len();
+    let space = |i: &usize| chars::is_space(text.at(*i));
+    let indent = || (0..n).find(|&i| i == begin || !space(&i)).unwrap_or(n.max(1) - 1);
+    match criterion {
+        Criterion::Chunk => {
+            let from = (0..begin).rev().find(space).map_or(0, |i| i + 1);
+            let to = (end..n).find(space).unwrap_or(n);
+            saturate(to.saturating_sub(from))
         }
-        let Some(Spans { begin, first_end, end }) = *spans else { return u16::MAX };
-        let n = text.len();
-        let space = |i: &usize| chars::is_space(text.at(*i));
-        let indent = || (0..n).find(|&i| i == begin || !space(&i)).unwrap_or(n.max(1) - 1);
-        match criterion {
-            Criterion::Chunk => {
-                let from = (0..begin).rev().find(space).map_or(0, |i| i + 1);
-                let to = (end..n).find(space).unwrap_or(n);
-                saturate(to.saturating_sub(from))
+        Criterion::Pathname => {
+            let slash = |&i: &usize| matches!(text.at(i), 0x2F | 0x5C);
+            match (0..n).rev().find(slash) {
+                None => saturate(begin + 1),
+                Some(slash) if slash <= begin => saturate(begin - slash),
+                Some(_) => u16::MAX,
             }
-            Criterion::Pathname => {
-                let slash = |&i: &usize| matches!(text.at(i), 0x2F | 0x5C);
-                match (0..n).rev().find(slash) {
-                    None => saturate(begin + 1),
-                    Some(slash) if slash <= begin => saturate(begin - slash),
-                    Some(_) => u16::MAX,
-                }
-            }
-            Criterion::Begin => saturate(first_end.saturating_sub(indent())),
-            Criterion::End => {
-                let most = u16::MAX as i64;
-                let len = saturate(trimmed_len(text)) as i64;
-                (most - most * (end as i64 - indent() as i64) / (len + 1)).clamp(0, most) as u16
-            }
-            Criterion::Length | Criterion::Index => unreachable!(),
         }
+        Criterion::Begin => saturate(first_end.saturating_sub(indent())),
+        Criterion::End => {
+            let most = u16::MAX as i64;
+            (most - most * (end as i64 - indent() as i64) / (trim_len as i64 + 1)).clamp(0, most) as u16
+        }
+        Criterion::Length | Criterion::Index => unreachable!("not about the match"),
     }
 }
 

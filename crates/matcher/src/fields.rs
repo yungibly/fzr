@@ -2,7 +2,8 @@
 //! placeholders. Port of fzf's src/tokenizer.go and of `nthTransformer` in
 //! src/options.go (MIT, Copyright (c) 2013-2026 Junegunn Choi).
 use crate::chars;
-use regex::bytes::Regex;
+use regex::Regex;
+use std::borrow::Cow;
 use std::fmt;
 
 /// A field range such as `2`, `-1`, `2..4` or `..3`. Fields count from 1, or
@@ -125,7 +126,6 @@ impl Delimiter {
     }
 
     /// Splits `text` into fields, each with the delimiter that follows it.
-    /// With a regular expression the text should be valid UTF-8.
     pub fn split(&self, text: &[u8], out: &mut Vec<std::ops::Range<usize>>) {
         out.clear();
         match self {
@@ -150,7 +150,7 @@ impl Delimiter {
                     begin = end;
                 }
             }
-            Delimiter::Str(s) => {
+            Delimiter::Str(s) if !s.contains(char::REPLACEMENT_CHARACTER) => {
                 let mut begin = 0;
                 let mut cut = |end: usize| {
                     out.push(begin..end);
@@ -163,41 +163,95 @@ impl Delimiter {
                 }
                 out.push(begin..text.len());
             }
-            Delimiter::Regex(re) => {
-                let mut begin = 0;
-                for m in re.find_iter(text) {
-                    out.push(begin..m.end());
-                    begin = m.end();
+            _ => {
+                let valid = chars::to_valid(text);
+                match self {
+                    Delimiter::Regex(re) => {
+                        let mut begin = 0;
+                        for m in re.find_iter(&valid) {
+                            out.push(begin..m.end());
+                            begin = m.end();
+                        }
+                        if begin < valid.len() {
+                            out.push(begin..valid.len());
+                        }
+                    }
+                    _ => {
+                        let s = self.str();
+                        let mut begin = 0;
+                        for (at, _) in valid.match_indices(s) {
+                            out.push(begin..at + s.len());
+                            begin = at + s.len();
+                        }
+                        out.push(begin..valid.len());
+                    }
                 }
-                if begin < text.len() {
-                    out.push(begin..text.len());
+                if let Cow::Owned(_) = valid {
+                    let mut original = original_offsets(text);
+                    for field in out {
+                        *field = original(field.start)..original(field.end);
+                    }
                 }
             }
         }
     }
 
-    /// `text`, which should be valid UTF-8, without the delimiter at its end.
-    pub fn strip<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+    fn str(&self) -> &str {
         match self {
-            Delimiter::Awk => match std::str::from_utf8(text) {
-                Ok(s) => s.trim_end().as_bytes(),
-                Err(_) => text.trim_ascii_end(),
-            },
-            _ => &text[..text.len() - self.trailing(text).len()],
+            Delimiter::Str(s) => s,
+            _ => "",
         }
+    }
+
+    /// `text` without the delimiter at its end.
+    pub fn strip<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        if *self == Delimiter::Awk {
+            let spaces = match text.utf8_chunks().last() {
+                Some(end) if end.invalid().is_empty() => {
+                    end.valid().len() - end.valid().trim_end().len()
+                }
+                _ => 0,
+            };
+            return &text[..text.len() - spaces];
+        }
+        &text[..text.len() - self.trailing(text).len()]
     }
 
     /// The delimiter at the end of `text`; empty for [`Delimiter::Awk`].
     pub fn trailing<'a>(&self, text: &'a [u8]) -> &'a [u8] {
-        let start = match self {
-            Delimiter::Awk => text.len(),
-            Delimiter::Str(s) => text.strip_suffix(s.as_bytes()).map_or(text.len(), |t| t.len()),
-            Delimiter::Regex(re) => match re.find_iter(text).last() {
-                Some(m) if m.end() == text.len() => m.start(),
-                _ => text.len(),
-            },
+        let valid = match self {
+            Delimiter::Regex(_) => chars::to_valid(text),
+            Delimiter::Str(s) if s.contains(char::REPLACEMENT_CHARACTER) => chars::to_valid(text),
+            Delimiter::Str(s) if text.ends_with(s.as_bytes()) => {
+                return &text[text.len() - s.len()..];
+            }
+            _ => return &[],
         };
-        &text[start..]
+        let start = match self {
+            Delimiter::Regex(re) => {
+                re.find_iter(&valid).last().filter(|m| m.end() == valid.len()).map(|m| m.start())
+            }
+            _ => valid.strip_suffix(self.str()).map(|rest| rest.len()),
+        };
+        match (start, &valid) {
+            (None, _) => &[],
+            (Some(start), Cow::Borrowed(_)) => &text[start..],
+            (Some(start), Cow::Owned(_)) => &text[original_offsets(text)(start)..],
+        }
+    }
+}
+
+/// Translates offsets into `to_valid(text)`, given in ascending order, to
+/// offsets into `text`.
+fn original_offsets(text: &[u8]) -> impl FnMut(usize) -> usize + '_ {
+    let (mut at, mut valid_at) = (0, 0);
+    move |offset| {
+        while valid_at < offset {
+            let (c, n) = chars::decode_one(&text[at..]);
+            at += n;
+            valid_at += char::from_u32(c).map_or(1, char::len_utf8);
+        }
+        at
     }
 }
 
@@ -369,6 +423,15 @@ mod tests {
         assert_eq!(split("aé", &Delimiter::parse("")), ["a", "é"]);
         assert_eq!(split("", &Delimiter::parse(",")), [""]);
         assert!(split("", &Delimiter::Awk).is_empty());
+        let mut out = Vec::new();
+        for d in ["\u{FFFD}", ":+"] {
+            Delimiter::parse(d).split(b"\xFFa:\xE2\x82b", &mut out);
+            let want = if d == ":+" { vec![0..3, 3..6] } else { vec![0..1, 1..4, 4..5, 5..6] };
+            assert_eq!(out, want);
+        }
+        assert_eq!(Delimiter::parse(",+").strip(b"\xFF,a,,"), b"\xFF,a");
+        assert_eq!(Delimiter::Awk.strip("a\u{3000} ".as_bytes()), b"a");
+        assert_eq!(Delimiter::Awk.strip(b" \xFF "), b" \xFF");
         assert!(matches!(Delimiter::parse("."), Delimiter::Str(_)));
         assert!(matches!(Delimiter::parse("a**"), Delimiter::Str(_)));
         assert_eq!(Delimiter::parse("\\t"), Delimiter::Str("\t".into()));
@@ -401,7 +464,7 @@ mod tests {
         assert_eq!(show("2,1", false), "b,a,");
         assert_eq!(show("2,1", true), "b,a");
         assert_eq!(show("{1}-{n} {x} {3,1} ", false), "a-7 {x} c ,a");
-        assert_eq!(show("<{0}{2..}>", false), "<b,c ,>");
+        assert_eq!(show("<{0}{2..}>", false), "<b,c >");
         assert!(Template::parse("{x}").is_err());
         assert!(Template::parse("1,x").is_err());
         assert!(Template::parse("0").is_err());

@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::files::{Context, Loaded, Names, Slot};
-use crate::items::{Batch, Done, Items, Output};
+use crate::items::{Batch, Done, Output};
 use crate::lines::{Hit, Line, Scan};
 use crate::memo::{Bases, Entry, Memo};
 use crate::query::{Cache, Plan, Relation};
@@ -34,7 +34,7 @@ const LINE_COST: usize = 128;
 /// Checking all files for changes takes at most about 1/10 of the time of a
 /// user who types all day. If a check is this quick, it is always done.
 const QUICK_CHECK: Duration = Duration::from_millis(2);
-const CHECK_INTERVAL: u64 = 10;
+const CHECK_INTERVAL: u32 = 10;
 const MAX_CHECK_AGE: Duration = Duration::from_secs(10);
 
 /// Lines between two looks at the cancel flag.
@@ -176,10 +176,11 @@ impl GrepSession {
         if !cancel.is_cancelled() {
             search.correct(&mut seen, start);
         }
+        let (matches, limited) = search.out.outcome();
         let stats = GrepStats {
-            matches: search.out.total(),
+            matches,
             files: seen.iter().map(|(_, l)| l.files()).sum(),
-            limited: search.out.full.load(Ordering::Relaxed),
+            limited,
             cancelled: cancel.is_cancelled(),
         };
         let found = search.found.into_inner().unwrap();
@@ -198,6 +199,8 @@ impl GrepSession {
 impl Drop for GrepSession {
     fn drop(&mut self) {
         self.0.stop.cancel();
+        // With the lock, no thread is between looking at `stop` and waiting.
+        let _files = self.0.files.lock().unwrap();
         self.0.changed.notify_all();
     }
 }
@@ -308,6 +311,7 @@ struct Search<'a> {
 #[derive(Default)]
 struct Worker {
     cache: Option<Cache>,
+    batch: Batch,
     /// Text of units that are not in memory.
     text: Vec<u8>,
 }
@@ -350,26 +354,26 @@ impl Search<'_> {
         let since = start.saturating_sub(self.inner.check_age.load(Ordering::Relaxed));
         let stale: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].0.unchecked_since(since)).collect();
         let changed: Mutex<Vec<(usize, Arc<Loaded>)>> = Mutex::default();
-        let begin = Instant::now();
+        let (begin, done) = (Instant::now(), AtomicUsize::new(0));
         pool.run(stale.len(), |_, k| {
             let (slot, old) = &seen[stale[k]];
-            if let Some(new) = slot.refresh(ctx, self.cancel)
-                && !Arc::ptr_eq(old, &new)
-            {
-                changed.lock().unwrap().push((stale[k], new));
+            if let Some(new) = slot.refresh(ctx, self.cancel) {
+                done.fetch_add(1, Ordering::Relaxed);
+                if !Arc::ptr_eq(old, &new) {
+                    changed.lock().unwrap().push((stale[k], new));
+                }
             }
         });
-        if self.cancel.is_cancelled() {
-            return;
-        }
         let mut changed = changed.into_inner().unwrap();
-        if stale.len() == seen.len() && changed.is_empty() {
-            let cost = begin.elapsed();
-            let age = if cost < QUICK_CHECK { Duration::ZERO } else { cost * CHECK_INTERVAL as u32 };
+        let done = done.into_inner();
+        // Reading changed files again says nothing about the cost of a check.
+        if done > 0 && changed.is_empty() {
+            let cost = begin.elapsed().mul_f64(seen.len() as f64 / done as f64);
+            let age = if cost < QUICK_CHECK { Duration::ZERO } else { cost * CHECK_INTERVAL };
             let age = age.min(MAX_CHECK_AGE).as_micros() as u64;
             self.inner.check_age.store(age, Ordering::Relaxed);
         }
-        if changed.is_empty() {
+        if self.cancel.is_cancelled() || changed.is_empty() {
             return;
         }
         changed.sort_by_key(|(i, _)| *i);
@@ -411,7 +415,7 @@ impl Search<'_> {
     }
 
     fn unit(&self, worker: &mut Worker, slot: &Slot, loaded: &Loaded, unit: &Unit) -> Done {
-        let Worker { cache, text } = worker;
+        let Worker { cache, batch, text } = worker;
         let plan = &*self.plan;
         let known = match self.bases.lines(unit.id) {
             Some((Relation::Same, lines)) => Some(lines),
@@ -423,7 +427,6 @@ impl Search<'_> {
         };
         let piece = self.max_per_file < usize::MAX && unit.parts.len() == 1;
         let piece_of = piece.then(|| (slot as *const Slot as usize, unit.parts[0].file));
-        let mut batch = Batch::default();
         let mut ranges = vec![(0, unit.len)];
         let text = match &unit.text {
             Some(text) => &**text,
@@ -433,7 +436,7 @@ impl Search<'_> {
                 if !unit.reread(&source, &loaded.stamps, &|p| wanted[p], text) {
                     // `correct` will find out what happened.
                     slot.distrust();
-                    return Done { unit: unit.id, items: Items::Few(batch), piece_of };
+                    return Done { unit: unit.id, items: batch.take(piece), piece_of };
                 }
                 text
             }
@@ -459,8 +462,7 @@ impl Search<'_> {
             None => scan.all(&ranges, each),
         }
         self.found.lock().unwrap().push((unit.id, hits.into()));
-        let items = if piece { Items::Few(batch) } else { batch.into() };
-        Done { unit: unit.id, items, piece_of }
+        Done { unit: unit.id, items: batch.take(piece), piece_of }
     }
 
     /// The parts of a unit that have to be read from disk. Reduces `ranges` to

@@ -66,7 +66,9 @@ pub(crate) const HASH_ATTR: u32 = 1 << 21;
 pub(crate) const AT_VARS: u32 = 1 << 22;
 /// `%name` is a variable.
 pub(crate) const PERCENT_VARS: u32 = 1 << 23;
-/// A backquote before a name makes a directive.
+/// `-name` is an option, and names with a hyphen are commands.
+pub(crate) const OPTIONS: u32 = 1 << 25;
+/// A backquote before a name makes a directive, and `8'hFF` is a number.
 pub(crate) const TICKS: u32 = 1 << 24;
 
 /// A comment or string form. Rules are tried in order, so longer openings
@@ -88,10 +90,13 @@ const NESTS: u32 = 1 << 1;
 const ESCAPES: u32 = 1 << 2;
 /// A doubled closing quote stands for itself.
 const DOUBLED: u32 = 1 << 3;
-/// `${..}`, `#{..}` or `{..}` inside is interpolated.
+/// These inside are interpolated: `${..}`, `#{..}`, `{..}`, `\(..)`, and
+/// `$name` and `$(..)`.
 const DOLLARS: u32 = 1 << 4;
 const HASHES: u32 = 1 << 5;
 const BRACES: u32 = 1 << 6;
+const SLASHES: u32 = 1 << 14;
+const NAMES: u32 = 1 << 15;
 /// Only at the very start of a line, or as its first text.
 const COLUMN0: u32 = 1 << 7;
 const FIRST_TEXT: u32 = 1 << 8;
@@ -134,7 +139,7 @@ impl Rule {
     }
     /// A character literal; anything else after the quote leaves it alone.
     pub const fn char() -> Self {
-        Rule::new("'", "'", Class::String, CHAR)
+        Rule::new("'", "'", Class::String, CHAR | ESCAPES)
     }
     /// A string without escapes on one line.
     pub const fn raw_line(quote: &'static str) -> Self {
@@ -159,6 +164,13 @@ impl Rule {
     }
     pub const fn dollars(self) -> Self {
         self.with(DOLLARS)
+    }
+    /// Also interpolates `$name` and `$(..)`.
+    pub const fn names(self) -> Self {
+        self.with(DOLLARS | NAMES)
+    }
+    pub const fn slashes(self) -> Self {
+        self.with(SLASHES)
     }
     pub const fn hashes(self) -> Self {
         self.with(HASHES)
@@ -267,6 +279,7 @@ impl Compiled {
         sign(AT_VARS, "@");
         sign(PERCENT_VARS, "%");
         sign(TICKS, "`");
+        sign(OPTIONS, "-");
         sign(SYMBOLS, ":");
         sign(REGEX, "/");
         sign(HEREDOC, "<");
@@ -388,6 +401,10 @@ impl Lexer<'_, '_> {
         let s = self.s;
         let mut prev = Prev::Open;
         let mut i = 0;
+        if self.ctx.kind == 0 && s.starts_with(b"#!") && matches!(self.at(2), b'/' | b' ') {
+            self.p.put(0, s.len(), Class::Comment);
+            return;
+        }
         if self.ctx.kind != 0 {
             let Some(end) = self.resume() else { return };
             *self.ctx = Ctx::default();
@@ -431,7 +448,11 @@ impl Lexer<'_, '_> {
                 continue;
             }
             if kind & DIGIT != 0 || (b == b'.' && prev == Prev::Open && self.at(i + 1).is_ascii_digit()) {
-                let end = i + number_len(&s[i..]);
+                let mut end = i + number_len(&s[i..]);
+                if self.has(TICKS) && self.at(end) == b'\'' {
+                    // Verilog's `8'hFF`.
+                    end += 1 + run(&s[end + 1..], |b| is_word(b) || b == b'?');
+                }
                 self.p.put(i, end, Class::Number);
                 prev = Prev::Value;
                 i = end;
@@ -456,6 +477,11 @@ impl Lexer<'_, '_> {
         // A name may continue with but not end in a hyphen: `a - b`, `a->b`.
         if s[end - 1] == b'-' && end - i > 1 && !self.has(LISP) {
             end = i + s[i..end].iter().rposition(|&b| b != b'-').map_or(1, |n| n + 1);
+        }
+        if self.has(RUST) && &s[i..end] == b"r" && self.at(end) == b'#' && is_word(self.at(end + 1)) {
+            // A raw name: `r#type` is no keyword.
+            *prev = Prev::Value;
+            return self.name_end(end + 1);
         }
         let w = &s[i..end];
         let next = self.at(end);
@@ -510,6 +536,8 @@ impl Lexer<'_, '_> {
                 } else if self.has(LISP) && i > 0 && s[i - 1] == b'(' {
                     Class::Function
                 } else if self.has(CALLS) && self.calls(end) {
+                    Class::Function
+                } else if self.has(OPTIONS) && w.contains(&b'-') {
                     Class::Function
                 } else if self.has(FIRST) && i == 0 {
                     Class::Function
@@ -690,7 +718,7 @@ impl Lexer<'_, '_> {
     fn quoted(&mut self, r: &Rule, mut from: usize, mut i: usize) -> Option<usize> {
         let (s, close) = (self.s, r.close.as_bytes());
         let raw = self.ctx.n & RAW != 0;
-        let mut inserts = r.how & (DOLLARS | HASHES | BRACES);
+        let mut inserts = r.how & (DOLLARS | HASHES | BRACES | NAMES);
         if self.ctx.n & FORMAT != 0 {
             inserts |= BRACES;
         }
@@ -713,7 +741,10 @@ impl Lexer<'_, '_> {
                     i = (i + 2).min(s.len());
                     continue;
                 }
-                special = escape_len(&s[i..]);
+                special = match self.at(i + 1) {
+                    b'(' if r.how & SLASHES != 0 => 1 + balanced(&s[i + 1..], b'(', b')').unwrap_or(1),
+                    _ => escape_len(&s[i..]),
+                };
             } else if inserts != 0 {
                 special = insert_len(&s[i..], inserts);
             }
@@ -950,8 +981,8 @@ impl Lexer<'_, '_> {
                     _ => PERCENT_VARS,
                 }) =>
             {
-                // `%` is a remainder after a value.
-                if sigil == b'%' && *prev == Prev::Value {
+                // `%` is a remainder after a value, unless it reads `a %b`.
+                if sigil == b'%' && *prev == Prev::Value && !(s[i - 1] == b' ' && is_word(next)) {
                     return None;
                 }
                 let mut end = i + 1;
@@ -1057,6 +1088,16 @@ impl Lexer<'_, '_> {
                 *prev = Prev::Value;
                 Some(end)
             }
+            b'-' if self.has(OPTIONS) => {
+                let name = i + run(&s[i..], |b| b == b'-');
+                if (i > 0 && !super::blank(s[i - 1])) || !self.at(name).is_ascii_alphabetic() {
+                    return None;
+                }
+                let end = self.name_end(name);
+                self.p.put(i, end, Class::Attribute);
+                *prev = Prev::Open;
+                Some(end)
+            }
             b'[' | b'-' => {
                 let open = if s[i] == b'-' {
                     if next != b'-' || self.at(i + 2) != b'[' {
@@ -1158,28 +1199,40 @@ fn insert_len(s: &[u8], how: u32) -> usize {
         _ => return 0,
     };
     if s.get(open) != Some(&b'{') {
-        // `$name`, as Kotlin, Scala, Dart and Groovy allow.
-        let name = if s[0] == b'$' { run(&s[1..], is_word) } else { 0 };
+        if s[0] != b'$' || how & NAMES == 0 {
+            return 0;
+        }
+        if s.get(1) == Some(&b'(') {
+            return balanced(&s[1..], b'(', b')').map_or(0, |n| n + 1);
+        }
+        let name = run(&s[1..], is_word);
         return if name > 0 && !s[1].is_ascii_digit() { name + 1 } else { 0 };
     }
     if open == 0 && s.get(1) == Some(&b'{') {
         return 2;
     }
+    match balanced(&s[open..], b'{', b'}') {
+        Some(n) => open + n,
+        // A brace that never closes here is just a brace in formats.
+        None if open == 0 => 0,
+        None => s.len(),
+    }
+}
+
+/// Length of what lies between the bracket at `s[0]` and its partner.
+fn balanced(s: &[u8], open: u8, close: u8) -> Option<usize> {
     let mut depth = 0;
-    for (i, &b) in s.iter().enumerate().skip(open) {
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return i + 1;
-                }
+    for (i, &b) in s.iter().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
             }
-            _ => {}
         }
     }
-    // A brace that never closes here is just a brace in formats.
-    if open == 0 { 0 } else { s.len() }
+    None
 }
 
 /// Length of the regular expression at `s[0]`, with its flags.

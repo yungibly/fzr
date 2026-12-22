@@ -24,26 +24,23 @@ const MAX_LINE: usize = 256 << 20;
 /// the file is ignored. ripgrep's first read has the same size.
 const BINARY_PREFIX: usize = 64 << 10;
 
-/// Identifies one version of a file's contents.
+/// Identifies one version of a file's contents: a hash of size, times and
+/// inode. There is one for every file, so it is kept small.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stamp {
-    size: u64,
-    mtime: i64,
-    ctime: i64,
-    ino: u64,
-    /// The file changed so recently that another change could leave the same
-    /// time stamps, so the contents must be read again to be sure.
-    racy: bool,
-}
+pub struct Stamp(u64);
 
 impl Stamp {
     /// Nothing to search: missing, unreadable or not a regular file.
-    pub const NONE: Stamp = Stamp { size: 0, mtime: 0, ctime: 0, ino: 0, racy: false };
+    pub const NONE: Stamp = Stamp(0);
+    /// The file changed so recently that another change could leave the same
+    /// time stamps, so the contents must be read again to be sure.
+    const RACY: u64 = 1;
 
-    pub fn of(path: &[u8], follow: bool) -> Stamp {
+    /// The stamp, and the size of the file.
+    fn of(path: &[u8], follow: bool) -> (Stamp, u64) {
         let path = Path::new(OsStr::from_bytes(path));
         let meta = if follow { path.metadata() } else { path.symlink_metadata() };
-        meta.map_or(Stamp::NONE, |m| Stamp::from_meta(&m))
+        meta.map_or((Stamp::NONE, 0), |m| (Stamp::from_meta(&m), m.size()))
     }
 
     fn from_meta(m: &std::fs::Metadata) -> Stamp {
@@ -51,27 +48,30 @@ impl Stamp {
             return Stamp::NONE;
         }
         let nanos = |s: i64, n: i64| s.wrapping_mul(1_000_000_000).wrapping_add(n);
-        let ctime = nanos(m.ctime(), m.ctime_nsec());
+        let (mtime, ctime) = (nanos(m.mtime(), m.mtime_nsec()), nanos(m.ctime(), m.ctime_nsec()));
+        // Each step is a bijection of the state, so that a change of a single
+        // field cannot cancel out.
+        let mix = |h: u64, v: u64| {
+            let h = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            (h ^ h >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93) ^ h >> 29
+        };
+        let hash = [m.size(), mtime as u64, ctime as u64, m.ino()].into_iter().fold(1, mix);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i64);
         // Clocks behind time stamps tick every 1 to 10 ms, or in whole
         // seconds on old file systems.
         let tick = if m.ctime_nsec() == 0 { 2_000_000_000 } else { 20_000_000 };
-        Stamp {
-            size: m.size(),
-            mtime: nanos(m.mtime(), m.mtime_nsec()),
-            ctime,
-            ino: m.ino(),
-            racy: now.wrapping_sub(ctime).unsigned_abs() < tick,
-        }
+        let racy = now.wrapping_sub(ctime).unsigned_abs() < tick;
+        // The second bit keeps it apart from `NONE`.
+        Stamp(hash & !Self::RACY | 2 | racy as u64)
     }
 
     /// Whether contents read under `self` are certainly still current.
     pub fn still(&self, now: &Stamp) -> bool {
-        !self.racy && self.same_file(now)
+        self.0 & Self::RACY == 0 && self.same_file(now)
     }
 
     fn same_file(&self, o: &Stamp) -> bool {
-        (self.size, self.mtime, self.ctime, self.ino) == (o.size, o.mtime, o.ctime, o.ino)
+        self.0 & !Self::RACY == o.0 & !Self::RACY
     }
 }
 
@@ -183,7 +183,11 @@ pub struct Source<'a> {
 
 impl Source<'_> {
     pub fn stamp(&self, file: u32) -> Stamp {
-        self.paths.path(file).map_or(Stamp::NONE, |p| Stamp::of(p, self.follow))
+        self.stat(file).0
+    }
+
+    fn stat(&self, file: u32) -> (Stamp, u64) {
+        self.paths.path(file).map_or((Stamp::NONE, 0), |p| Stamp::of(p, self.follow))
     }
 
     fn open(&self, file: u32) -> io::Result<File> {
@@ -234,9 +238,9 @@ impl<'a> Loader<'a> {
     pub fn add(&mut self, file: u32) -> Stamp {
         // Taken before reading, so that a change while reading shows up as a
         // difference later.
-        let stamp = self.source.stamp(file);
+        let (stamp, size) = self.source.stat(file);
         if stamp != Stamp::NONE {
-            let _ = self.read(file, stamp.size as usize);
+            let _ = self.read(file, size as usize);
         }
         stamp
     }

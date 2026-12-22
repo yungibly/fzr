@@ -3,6 +3,7 @@
 pub mod ansi;
 pub mod buf;
 pub mod chunk;
+pub mod ingest;
 pub mod kernel;
 #[doc(hidden)]
 pub mod kernel_harness;

@@ -504,7 +504,7 @@ mod tests {
         let mut f = flow();
         assert_eq!(show(text, &[], [None; 2], &f, 30), (text.into(), 26));
         assert_eq!(show(text, &[], [None; 2], &f, 10), ("abcdefgh··".into(), 10));
-        assert_eq!(show(text, &[(20, 21)], [None; 2], &f, 10), ("··rstuvw··".into(), 10));
+        assert_eq!(show(text, &[(16, 17)], [None; 2], &f, 10), ("··opqrst··".into(), 10));
         assert_eq!(show(text, &[(25, 26)], [None; 2], &f, 10), ("··stuvwxyz".into(), 10));
         assert_eq!(show(text, &[(2, 3)], [None; 2], &f, 10), ("abcdefgh··".into(), 10));
         f.keep_right = true;
@@ -528,7 +528,8 @@ mod tests {
     fn tabs_count_from_the_left_edge() {
         assert_eq!(measure("a\tb", 0, 4, 99), (5, None));
         assert_eq!(measure("\tb", 3, 4, 99), (2, None));
-        assert_eq!(&"1234\t5678"[trim_left("1234\t5678", 8, 12)..], "\t5678");
+        assert_eq!(&"1234\t5678"[trim_left("1234\t5678", 8, 12)..], "1234\t5678");
+        assert_eq!(&"1234\t5678"[trim_left("1234\t5678", 8, 11)..], "5678");
         assert_eq!(&"1234\t5678"[trim_left("1234\t5678", 8, 3)..], "678");
         assert_eq!(trim_left("", 8, 3), 0);
     }
@@ -562,10 +563,10 @@ mod tests {
         let mut page = Page::new(10, 1);
         let mut win = Win { canvas: &mut page, rect: Rect { x: 0, y: 0, w: 10, h: 1 } };
         let text = "abcdefghijklmnopqrstuvwxyz";
-        let runs = [Run { range: 15..21, pair: p.matched, matched: true }];
+        let runs = [Run { range: 10..16, pair: p.matched, matched: true }];
         let (pieces, _) = fit_row(text, 0..26, &runs, [None; 2], &flow(), 10, true);
         draw_pieces(&mut win, 0, 0, 10, text, &pieces, &runs, p.normal, 8);
-        assert_eq!(page.rows(), ["··rstuvw··"]);
+        assert_eq!(page.rows(), ["··nopqrs··"]);
         assert_eq!(page.style(0, 0), p.matched.style());
         assert_eq!(page.style(6, 0), p.normal.style());
     }

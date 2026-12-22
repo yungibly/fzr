@@ -55,8 +55,7 @@ fn rg(dir: &str, q: &str, o: &GrepOptions) -> Command {
 /// Divides `path:line:column:text`. Paths with a colon are not expected.
 fn split(line: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let colon = line.iter().enumerate().filter(|(_, b)| **b == b':').nth(2).unwrap().0;
-    let text = line[colon + 1..].strip_suffix(b"\r").unwrap_or(&line[colon + 1..]);
-    (line[..colon].to_vec(), text.to_vec())
+    (line[..colon].to_vec(), line[colon + 1..].to_vec())
 }
 
 /// All live items as printed.
@@ -75,7 +74,7 @@ fn check(s: &GrepSession, dir: &str, q: &str, o: &GrepOptions) -> bool {
     let mut theirs: Vec<_> = out
         .split(|&b| b == b'\n')
         .filter(|l| !l.is_empty() && !l.starts_with(b"WARNING: "))
-        .map(split)
+        .map(|l| split(l.strip_suffix(b"\r").unwrap_or(l)))
         .collect();
     ours.sort_unstable();
     theirs.sort_unstable();

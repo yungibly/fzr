@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 /// One line, ready to draw: no control characters, tabs expanded. Spans are
 /// sorted, disjoint and on character boundaries; gaps have the default style.
+/// Only text that brings its own colours may have an empty span with
+/// `Attr::FULL_BG` at its end, which fills the rest of the row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
     pub text: String,

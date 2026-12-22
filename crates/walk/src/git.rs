@@ -4,7 +4,7 @@ use crate::glob::Glob;
 use crate::hash::{hash, mix};
 use crate::ignore::RuleSet;
 use crate::index::Index;
-use crate::sys;
+use crate::sys::{self, Stamp};
 use rustix::fs::CWD;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -77,6 +77,8 @@ pub struct Repo {
     sha256: bool,
     /// `.git/info/exclude`, then the user's own excludes file.
     pub excludes: Vec<Arc<RuleSet>>,
+    /// The index file as it was when the repository was opened.
+    pub index_stamp: Stamp,
     index: OnceLock<Option<Index>>,
 }
 
@@ -117,6 +119,7 @@ impl Repo {
             excludes: texts.into_iter().flatten().map(rules).collect(),
             fold: config.fold,
             sha256: config.sha256,
+            index_stamp: sys::stat_path(&git_dir.join("index")).map_or(Stamp::default(), |s| Stamp::new(&s)),
             git_dir,
             index: OnceLock::new(),
         })
@@ -128,15 +131,15 @@ impl Repo {
         self.index.get_or_init(|| Index::load(&self.git_dir, self.sha256)).as_ref()
     }
 
-    pub fn index_path(&self) -> PathBuf {
-        self.git_dir.join("index")
+    /// Tells repositories apart.
+    pub fn name(&self) -> u64 {
+        hash(self.git_dir.as_os_str().as_bytes())
     }
 
     /// Identifies everything but the index that decides what is ignored,
     /// apart from the `.gitignore` files.
     pub fn id(&self) -> u64 {
-        let h = mix(hash(self.git_dir.as_os_str().as_bytes()), self.fold as u64);
-        self.excludes.iter().fold(h, |h, r| mix(h, r.id()))
+        self.excludes.iter().fold(mix(self.name(), self.fold as u64), |h, r| mix(h, r.id()))
     }
 }
 
@@ -348,21 +351,20 @@ mod tests {
 
     fn settings(text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        parse_config(text.as_bytes(), &mut |s, sub, k, v| {
-            let s = |b| String::from_utf8_lossy(b).into_owned();
-            let _ = s;
-            let show = String::from_utf8_lossy;
-            out.push(format!("{}/{}/{}={:?}", show(s_(sub, 0)), show(sub), show(k), v.map(show)));
+        parse_config(text.as_bytes(), &mut |section, sub, key, value| {
+            let show = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            let value = value.map_or("-".into(), |v| format!("<{}>", show(v)));
+            out.push(format!("{}|{}|{}{value}", show(section), show(sub), show(key)));
         });
         out
     }
 
-    fn s_(b: &[u8], _: usize) -> &[u8] {
-        b
-    }
-
     #[test]
     fn config_syntax() {
-        assert_eq!(settings("[core] excludesFile = a\n"), ["x"]);
+        assert_eq!(settings("[core] excludesFile = a\n"), ["core||excludesfile<a>"]);
+        let text = "\u{feff}# c\n[Core \"Sub \\\"x\"]\r\n\tA=\" b \" c  ; d\n B\n[x.Y]c-d = e\\\n f\\t\n";
+        assert_eq!(settings(text), ["core|Sub \"x|a< b  c>", "core|Sub \"x|b-", "x.y||c-d<e f\t>"]);
+        assert_eq!(settings("[a]b=1\n[c\nd=2\n"), ["a||b<1>"]);
+        assert_eq!(settings("[a]b=\"1\nc=2\n"), Vec::<String>::new());
     }
 }

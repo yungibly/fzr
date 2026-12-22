@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn no_color_uses_attributes() {
         let p = build("bw");
-        assert_eq!(p.matched.style().attr, Attr::UNDERLINE);
+        assert_eq!(p.current_match.style().attr, Attr::REVERSE | Attr::UNDERLINE | Attr::BOLD);
         assert_eq!(p.current.style(), Style { attr: Attr::REVERSE | Attr::BOLD, ..Style::default() });
     }
 }

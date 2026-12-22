@@ -2,7 +2,7 @@
 //! SHA-1 and SHA-256, split and sparse. Format: git's
 //! `Documentation/gitformat-index.txt`.
 use crate::hash::{hash, mix};
-use crate::sys::{self, Stamp};
+use crate::sys;
 use rustix::fs::CWD;
 use std::ops::Range;
 use std::path::Path;
@@ -13,8 +13,6 @@ pub struct Index {
     data: Vec<u8>,
     /// Sorted by name, without duplicates.
     entries: Vec<Entry>,
-    /// Of the file; `Stamp::default()` if there is none.
-    pub stamp: Stamp,
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +92,7 @@ impl Index {
         if sys::stat_path(&path).is_err() {
             return Some(Index::default());
         }
-        let (data, stamp) = sys::read_file(CWD, &path, true, u32::MAX as u64 / 2)?;
+        let (data, _) = sys::read_file(CWD, &path, true, u32::MAX as u64 / 2)?;
         let hash_len = if sha256 { 32 } else { 20 };
         let (mut index, link) = Index::parse(data, hash_len)?;
         if let Some(link) = link {
@@ -113,7 +111,6 @@ impl Index {
                 index = index.merge(&base, &deleted, &replaced)?;
             }
         }
-        index.stamp = stamp;
         index.entries.dedup_by(|b, a| {
             let name = |e: &Entry| &index.data[e.off as usize..][..e.len()];
             name(a) == name(b)
@@ -199,7 +196,7 @@ impl Index {
         if u32::try_from(data.len()).is_err() {
             return None;
         }
-        Some((Index { data, entries, stamp: Stamp::default() }, link))
+        Some((Index { data, entries }, link))
     }
 
     /// Applies the changes in `self`, a split index, to its shared base.
@@ -271,11 +268,27 @@ impl Index {
         if entries.get(at).is_some_and(below) { Tracked::Dir } else { Tracked::No }
     }
 
-    /// Identifies the set of tracked paths, whatever else the index says.
-    pub fn paths_id(&self) -> u64 {
-        self.entries.iter().fold(self.entries.len() as u64, |h, &e| {
-            mix(h, hash(self.name_of(e)) ^ (e.kind() == EntryKind::Repo) as u64)
-        })
+    /// Identifies what is tracked directly in `dir`, whose entries are
+    /// `range`: the answers [`Index::find`] gives for its files and
+    /// directories depend on nothing else.
+    pub fn listing_id(&self, range: Range<usize>, dir: &[u8]) -> u64 {
+        let mut h = 1;
+        let mut i = range.start;
+        while i < range.end {
+            let name = self.name_of(self.entries[i]);
+            let rest = &name[dir.len()..];
+            if let Some(n) = rest.iter().position(|&b| b == b'/') {
+                h = mix(h, hash(&rest[..=n]));
+                // All of a directory's entries lie together.
+                let prefix = &name[..dir.len() + n + 1];
+                let left = &self.entries[i..range.end];
+                i += left.partition_point(|&e| self.name_of(e).starts_with(prefix));
+            } else {
+                h = mix(h, hash(rest) ^ (self.entries[i].kind() == EntryKind::Repo) as u64);
+                i += 1;
+            }
+        }
+        h
     }
 }
 
@@ -328,6 +341,19 @@ mod tests {
         assert_eq!(ix.under(b"b/"), 3..4);
         assert_eq!(ix.under(b""), 0..7);
         assert_eq!(ix.under(b"x/"), 7..7);
+    }
+
+    #[test]
+    fn listing_id_sees_direct_changes_only() {
+        let id = |names: &[&str]| {
+            let ix = index(names);
+            ix.listing_id(ix.under(b"d/"), b"d/")
+        };
+        let base = id(&["a", "d/a", "d/b/x", "d/b/y", "d/c"]);
+        assert_eq!(base, id(&["d/a", "d/b/z", "d/c", "e"]));
+        assert_ne!(base, id(&["d/a", "d/b", "d/c"]));
+        assert_ne!(base, id(&["d/a", "d/c"]));
+        assert_ne!(base, id(&["d/a", "d/b/x", "d/c", "d/d/x"]));
     }
 
     #[test]

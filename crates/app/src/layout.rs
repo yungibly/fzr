@@ -674,17 +674,19 @@ mod tests {
     #[test]
     fn plain() {
         check(6, 4, &[], "LLLLLL LLLLLL LLLLLL LLLLLL");
-        check(8, 4, &["--margin=1,2"], "........ ..LLLL.. ..LLLL.. ........");
-        check(8, 5, &["--border"], "######## #.LLLLL# #.LLLLL# #.LLLLL# ########");
+        check(8, 5, &["--margin=1,2"], "........ ..LLLL.. ..LLLL.. ..LLLL.. ........");
+        // Too small for the margin.
+        check(8, 3, &["--margin=1,2"], "..LLLL.. ..LLLL.. ..LLLL..");
+        check(8, 5, &["--border"], "######## ##LLLLL# ##LLLLL# ##LLLLL# ########");
     }
 
     #[test]
     fn preview_positions() {
-        check(10, 3, &["--preview=x"], "LLLLL#.PP# LLLLL#.PP# LLLLL#.PP#".replace("#.PP#", "#####").as_str());
+        check(12, 3, &["--preview=x"], "LLLLLL###### LLLLLL##PP## LLLLLL######");
         let p = |w: &str| draw(12, 8, &["--preview=x", &format!("--preview-window={w}")]).join("\n");
-        assert_eq!(p("left,border-none"), ["PPPPP..LLLLL"; 8].join("\n").replace("PPPPP..", "PPPPP.."));
-        assert!(p("up,3,border-none").starts_with("PPPPPPPPPPP."));
+        assert_eq!(p("left,border-none"), ["PPPPP#.LLLLL"; 8].join("\n"));
+        assert!(p("up,3,border-none").starts_with("PPPPPPPPPPP#"));
         assert!(p("hidden").chars().all(|c| c == 'L' || c == '\n'));
-        assert!(p("right,<100(up,2,border-none)").starts_with("PPPPPPPPPPP."));
+        assert!(p("right,<100(up,2,border-none)").starts_with("PPPPPPPPPPP#"));
     }
 }

@@ -17,6 +17,8 @@ const BLANK: Cell = cell(b' ' as u32, 0, 1);
 const UNKNOWN: Cell = Cell::MAX;
 /// Attributes that show on a space.
 const VISIBLE_ON_SPACE: u16 = Attr::UNDERLINE.0 | Attr::REVERSE.0 | Attr::STRIKE.0;
+/// Everything about underlines.
+const UNDERLINES: u16 = Attr::UNDERLINE.0 | Attr::UNDERLINE_STYLE.0;
 
 const fn cell(glyph: u32, style: u128, columns: u16) -> Cell {
     glyph as u128 | style << 32 | (columns as u128) << 112
@@ -43,7 +45,11 @@ fn pack_color(c: Color) -> u32 {
     }
 }
 fn pack_style(s: Style) -> u128 {
-    pack_color(s.fg) as u128 | (pack_color(s.bg) as u128) << 32 | (s.attr.0 as u128) << 64
+    let mut attr = s.attr.0 & !Attr::FULL_BG.0;
+    if !s.attr.has(Attr::UNDERLINE) {
+        attr &= !UNDERLINES;
+    }
+    pack_color(s.fg) as u128 | (pack_color(s.bg) as u128) << 32 | (attr as u128) << 64
 }
 /// The style of a space, without what does not show on one.
 fn on_space(style: u128) -> u128 {
@@ -226,11 +232,18 @@ fn render_row(y: u16, shown: &[Cell], next: &[Cell], clusters: &Clusters, term: 
             term.x = Some((x + 2) as u16).filter(|&x| x < w as u16);
             term.move_to(x as u16, y, out);
         }
+        x += size;
         match glyph(c) {
             g @ 0x20..=0x7e => out.push(g as u8),
+            g if g & CLUSTER != 0 && size == 1 && x == w => {
+                // Without automatic wrapping, the cursor does not move past
+                // the last column, and marks would join the column before it.
+                out.extend_from_slice(b"\x1b[?7h");
+                out.extend_from_slice(clusters.text(g, &mut [0; 4]).as_bytes());
+                out.extend_from_slice(b"\x1b[?7l");
+            }
             g => out.extend_from_slice(clusters.text(g, &mut [0; 4]).as_bytes()),
         }
-        x += size;
         if unsure {
             redraw = true;
             if end < w {
@@ -398,9 +411,16 @@ impl Codes {
     }
 
     fn attrs(&mut self, on: u16) {
-        for (i, code) in b"1234579".iter().enumerate() {
+        let underline: &[u8] = match on >> 7 & 7 {
+            1 => b"4:2",
+            2 => b"4:3",
+            3 => b"4:4",
+            4 => b"4:5",
+            _ => b"4",
+        };
+        for (i, code) in [b"1", b"2", b"3", underline, b"5", b"7", b"9"].into_iter().enumerate() {
             if on & 1 << i != 0 {
-                self.push(&[*code]);
+                self.push(code);
             }
         }
     }
@@ -435,16 +455,20 @@ fn sgr(from: u128, to: u128, out: &mut Vec<u8>) {
             kept &= !INTENSITY;
         }
         for (off, code) in [
-            (Attr::ITALIC, b"23"),
-            (Attr::UNDERLINE, b"24"),
-            (Attr::BLINK, b"25"),
-            (Attr::REVERSE, b"27"),
-            (Attr::STRIKE, b"29"),
+            (Attr::ITALIC.0, b"23"),
+            (UNDERLINES, b"24"),
+            (Attr::BLINK.0, b"25"),
+            (Attr::REVERSE.0, b"27"),
+            (Attr::STRIKE.0, b"29"),
         ] {
-            if kept & !attr & off.0 != 0 {
+            if kept & off != 0 && attr & off == 0 {
                 change.push(code);
-                kept &= !off.0;
+                kept &= !off;
             }
+        }
+        // One kind of underline replaces another.
+        if (kept ^ attr) & UNDERLINES != 0 {
+            kept &= !UNDERLINES;
         }
         change.attrs(attr & !kept);
         if fg != fg0 {
@@ -589,5 +613,239 @@ fn cut_wide(row: &mut [Cell], x: usize) {
     if x > 0 && x < row.len() && columns(row[x]) == 0 {
         let space = cell(' ' as u32, on_space(style_bits(row[x])), 1);
         row[x - 1..=x].fill(space);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emulator::Emulator;
+
+    /// Pseudo-random numbers, the same in every run.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % n
+        }
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())]
+        }
+        fn style(&mut self) -> Style {
+            let colors = [
+                Color::Default,
+                Color::Default,
+                Color::Indexed(1),
+                Color::Indexed(12),
+                Color::Indexed(200),
+                Color::Rgb(1, 20, 255),
+            ];
+            let attr = match self.below(3) {
+                0 => Attr::NONE,
+                1 => self.pick(&[Attr::BOLD, Attr::DIM, Attr::REVERSE, Attr::UNDERLINE | Attr::UNDERLINE_CURLY]),
+                _ => Attr(self.below(5 << 7) as u16),
+            };
+            Style { fg: self.pick(&colors), bg: self.pick(&colors), attr }
+        }
+    }
+
+    fn check(screen: &Screen, term: &Emulator, top: usize, context: &str) {
+        for y in 0..screen.height as usize {
+            for x in 0..screen.width as usize {
+                let want = screen.shown[y * screen.width as usize + x];
+                let got = term.cell(x, y + top);
+                let text = screen.clusters.text(glyph(want), &mut [0; 4]).to_owned();
+                // The emulator never merges characters into one emoji, so the
+                // second half may show another part of it, or nothing.
+                let same = match columns(want) {
+                    0 => {
+                        let whole = screen.shown[y * screen.width as usize + x - 1];
+                        let whole = screen.clusters.text(glyph(whole), &mut [0; 4]).to_owned();
+                        got.text == " " || whole.contains(&got.text)
+                    }
+                    _ if glyph(want) & CLUSTER != 0 => got.text.chars().next() == text.chars().next(),
+                    _ => got.text == text,
+                };
+                assert!(same, "{context}: {x},{y} shows {:?}, not {text:?}", got.text);
+                let mut style = pack_style(got.style);
+                if text == " " {
+                    style = on_space(style);
+                }
+                assert_eq!(style, style_bits(want), "{context}: style of {text:?} at {x},{y}");
+            }
+        }
+        let (x, y) = screen.cursor.map_or((0, 0), |(x, y)| (x as usize, y as usize));
+        assert!(screen.cursor.is_none() || (term.x, term.y) == (x, y + top), "{context}: cursor");
+        assert_eq!(term.style, Style::default(), "{context}");
+    }
+
+    /// Random frames look the same whether drawn from the previous one or from
+    /// nothing.
+    #[test]
+    fn a_terminal_ends_up_showing_each_frame() {
+        let texts = [
+            "a", "x y", "hello world", "  indented", "                ", "한국어", "日", "e\u{301}te\u{301}", "👍🏽ok", "🇫🇷",
+            "👨\u{200d}👩\u{200d}👧 family", "❤\u{fe0f}", "😀", "│ ", "──────", "\u{301}", "tab\there", "line\nbreak", "┌", "",
+        ];
+        for seed in 0..60 {
+            let mut rng = Rng(seed);
+            let (w, h) = (1 + rng.below(40) as u16, 1 + rng.below(12) as u16);
+            let absolute = seed % 2 == 0;
+            let top = if absolute { 0 } else { 3 };
+            let mut term = Emulator::new(w as usize, h as usize + top);
+            term.feed(b"\x1b[?7l");
+            term.y = top;
+            let mut screen = Screen::new(Colors::True);
+            screen.blank(w, h);
+            (screen.term.absolute, screen.term.x) = (absolute, Some(0));
+            let mut ops: Vec<(u16, u16, u16, &str, Style)> = Vec::new();
+            for step in 0..60 {
+                // Most of a frame is like the last one.
+                match rng.below(8) {
+                    0 => ops.clear(),
+                    1 if !ops.is_empty() => _ = ops.remove(rng.below(ops.len())),
+                    _ => {}
+                }
+                for _ in 0..rng.below(4) {
+                    let (x, y) = (rng.below(w as usize + 1) as u16, rng.below(h as usize + 1) as u16);
+                    let max = if rng.below(2) == 0 { u16::MAX } else { x + rng.below(9) as u16 };
+                    ops.push((x, y, max, rng.pick(&texts), rng.style()));
+                }
+                let mut frame = screen.frame();
+                for &(x, y, max, text, style) in &ops {
+                    if text.is_empty() {
+                        frame.fill(x, y, max.saturating_sub(x), 2, style);
+                        continue;
+                    }
+                    let end = frame.put(x, y, max, text, style);
+                    assert!(end == x || end <= max.min(w));
+                }
+                if rng.below(4) > 0 {
+                    frame.cursor(Some((rng.below(w as usize + 3) as u16, rng.below(h as usize) as u16)));
+                }
+                let mut out = Vec::new();
+                screen.render(&mut out);
+                term.feed(&out);
+                check(&screen, &term, top, &format!("seed {seed}, step {step}, {:?}", String::from_utf8_lossy(&out)));
+
+                // The same frame again takes nothing.
+                screen.next.copy_from_slice(&screen.shown);
+                out.clear();
+                assert!(!screen.render(&mut out) && out.is_empty());
+            }
+        }
+    }
+
+    fn draw(screen: &mut Screen, f: impl FnOnce(&mut Frame)) -> String {
+        f(&mut screen.frame());
+        let mut out = Vec::new();
+        screen.render(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+    fn screen(w: u16, h: u16) -> Screen {
+        let mut s = Screen::new(Colors::True);
+        s.blank(w, h);
+        s.term.x = Some(0);
+        s
+    }
+    fn fg(n: u8) -> Style {
+        Style { fg: Color::Indexed(n), ..Style::default() }
+    }
+
+    #[test]
+    fn writes_little() {
+        let mut s = screen(40, 3);
+        let plain = Style::default();
+        assert_eq!(draw(&mut s, |f| _ = f.put(0, 0, 40, "hello world", plain)), "hello world");
+        assert_eq!(draw(&mut s, |f| _ = f.put(0, 0, 40, "hello there", plain)), "\x1b[7Gthere");
+        // One character changes in the middle of a word.
+        assert_eq!(draw(&mut s, |f| _ = f.put(0, 0, 40, "hello whole", plain)), "\x1b[7Gwhol");
+        assert_eq!(draw(&mut s, |f| _ = f.put(0, 0, 40, "hello", plain)), "\x1b[7G\x1b[K");
+        // Only the colour that changes is set, and spaces do not need one.
+        let two = |f: &mut Frame| {
+            let x = f.put(0, 1, 40, "ab ", fg(1));
+            f.put(x, 1, 40, "cd", fg(200));
+        };
+        assert_eq!(draw(&mut s, two), "\r\x1b[K\x1b[B\x1b[31mab \x1b[38;5;200mcd\x1b[m");
+        assert_eq!(draw(&mut s, two), "");
+    }
+
+    #[test]
+    fn styles_switch_by_the_shorter_way() {
+        let to = |a: Style, b: Style| {
+            let mut out = Vec::new();
+            sgr(pack_style(a), pack_style(b), &mut out);
+            String::from_utf8(out).unwrap().replace('\x1b', "")
+        };
+        let s = |fg, bg, attr| Style { fg, bg, attr };
+        let (none, red, sky) = (Color::Default, Color::Indexed(9), Color::Rgb(1, 2, 3));
+        assert_eq!(to(s(none, none, Attr::NONE), s(red, none, Attr::BOLD)), "[1;91m");
+        assert_eq!(to(s(red, sky, Attr::BOLD), s(none, sky, Attr::BOLD)), "[39m");
+        assert_eq!(to(s(red, sky, Attr::BOLD), s(red, sky, Attr::DIM)), "[22;2m");
+        assert_eq!(to(s(red, sky, Attr::BOLD), s(none, none, Attr::BOLD)), "[0;1m");
+        assert_eq!(to(s(red, sky, Attr::UNDERLINE), s(red, sky, Attr::UNDERLINE | Attr::UNDERLINE_CURLY)), "[4:3m");
+        assert_eq!(to(s(red, sky, Attr::UNDERLINE | Attr::UNDERLINE_CURLY), s(red, sky, Attr::ITALIC)), "[24;3m");
+        assert_eq!(to(s(red, sky, Attr::BOLD), Style::default()), "[m");
+    }
+
+    fn row(s: &Screen, y: u16) -> String {
+        let cells = &s.shown[y as usize * s.width as usize..][..s.width as usize];
+        cells.iter().filter(|&&c| columns(c) > 0).map(|&c| s.clusters.text(glyph(c), &mut [0; 4]).to_owned()).collect()
+    }
+
+    #[test]
+    fn text_lands_in_cells() {
+        let plain = Style::default();
+        let mut s = screen(6, 1);
+        let mut put = |x, max, text: &str| {
+            let mut end = 0;
+            draw(&mut s, |f| {
+                f.fill(0, 0, 6, 1, plain);
+                f.put(0, 0, 6, "......", plain);
+                end = f.put(x, 0, max, text, plain);
+            });
+            (row(&s, 0), end)
+        };
+        assert_eq!(put(1, 6, "ab"), (".ab...".into(), 3));
+        assert_eq!(put(1, 3, "abc"), (".ab...".into(), 3));
+        assert_eq!(put(1, 9, "abcdefgh"), (".abcde".into(), 6));
+        assert_eq!(put(0, 3, "한글"), ("한....".into(), 2)); // the second one does not fit
+        assert_eq!(put(5, 6, "한"), ("......".into(), 5));
+        assert_eq!(put(0, 1, "e\u{301}x"), ("e\u{301}.....".into(), 1));
+        assert_eq!(put(0, 6, "a\x1b\x07\u{202e}b"), ("ab....".into(), 2));
+        assert_eq!(put(0, 6, "a\nb\rc\td"), ("a␊b␍c ".into(), 6));
+        assert_eq!(put(6, 9, "a"), ("......".into(), 6));
+        assert_eq!(put(4, 2, "a"), ("......".into(), 4));
+    }
+
+    #[test]
+    fn halves_of_wide_characters_do_not_stay() {
+        let plain = Style::default();
+        let mut s = screen(6, 1);
+        let mut over = |f: &dyn Fn(&mut Frame)| {
+            draw(&mut s, |frame| {
+                frame.put(0, 0, 6, "한국어", plain);
+                f(frame);
+            });
+            row(&s, 0)
+        };
+        assert_eq!(over(&|f| _ = f.put(1, 0, 6, "x", plain)), " x국어");
+        assert_eq!(over(&|f| _ = f.put(2, 0, 6, "x", plain)), "한x 어");
+        assert_eq!(over(&|f| _ = f.put(1, 0, 6, "日", plain)), " 日 어");
+        assert_eq!(over(&|f| f.fill(1, 0, 2, 1, fg(1))), "    어");
+        // Marks join what an earlier call drew.
+        assert_eq!(over(&|f| _ = f.put(2, 0, 6, "\u{301}", plain)), "한\u{301}국어");
+    }
+
+    #[test]
+    fn forgetting_clusters_redraws_everything() {
+        let mut s = screen(8, 1);
+        for i in 0..Clusters::LIMIT as u32 + 2 {
+            let base = char::from_u32(0x4e00 + i % 0x5000).unwrap();
+            let text = format!("{base}{}", if i < 0x3000 { '\u{301}' } else { '\u{302}' });
+            draw(&mut s, |f| _ = f.put(0, 0, 8, &text, Style::default()));
+            assert_eq!(row(&s, 0).trim_end(), text);
+        }
+        assert!(s.clusters.texts.len() < 10);
     }
 }

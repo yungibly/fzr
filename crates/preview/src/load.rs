@@ -5,7 +5,7 @@ use crate::plain;
 use crate::source::{Ident, LONG, Lines, Next, Source};
 use crate::text::{AnsiReader, Builder, mark};
 use crate::theme::{Class, Theme};
-use fzr_core::{Cancel, Style};
+use fzr_core::{Cancel, Span, Style};
 use memchr::{memchr_iter, memrchr};
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -26,7 +26,7 @@ const RUN_UP: u64 = 128 << 10;
 /// Text in UTF-16 is converted whole, up to this many bytes of it.
 const CONVERTED: usize = 8 << 20;
 /// Files up to this size have their lines counted unasked.
-const COUNTED: u64 = 256 << 20;
+const COUNTED: u64 = 64 << 20;
 
 /// What is known about a version of a text file, shared by its documents.
 #[derive(Debug)]
@@ -88,7 +88,7 @@ impl Facts {
     /// Distance between marks: dense enough to make jumps instant, sparse
     /// enough to stay small for any file.
     fn spacing(&self) -> u64 {
-        (self.size >> 16).max(64 << 10)
+        (self.size >> 14).max(64 << 10)
     }
 
     fn remember(&self, new: &[Mark]) {
@@ -168,6 +168,14 @@ pub(crate) enum Loaded {
     /// A new document, and the version it shows if that can be told apart.
     New(Doc, Option<Ident>),
     Cancelled,
+}
+
+/// What scrolling led to.
+pub(crate) struct Moved {
+    /// A new first window, if the file has changed.
+    pub first: Option<(Doc, Option<Ident>)>,
+    /// None if cancelled or if there are no lines to scroll any more.
+    pub view: Option<Doc>,
 }
 
 impl Loader {
@@ -259,24 +267,37 @@ impl Loader {
     }
 
     /// Loads the window around `visible`, which may lie past the end to mean
-    /// the last lines. None if cancelled or if the file has changed since
-    /// `facts` were gathered.
-    pub fn scroll(&self, r: &Request, facts: &Arc<Facts>, visible: Range<usize>, cancel: &Cancel) -> Option<Doc> {
-        let source = self.reopen(&r.path, facts)?;
+    /// the last lines. Should the file have changed since `facts` were
+    /// gathered, the first window is loaded again too.
+    pub fn scroll(&self, r: &Request, facts: &Arc<Facts>, visible: Range<usize>, cancel: &Cancel) -> Moved {
         let focus = r.line.and_then(|n| n.checked_sub(1));
-        self.window(&source, facts, Vec::new(), visible, focus, cancel).ok()?
+        let window = |source: &Source, facts: &Arc<Facts>| {
+            self.window(source, facts, Vec::new(), visible.clone(), focus, cancel).ok().flatten()
+        };
+        if let Some(source) = self.reopen(&r.path, facts, true) {
+            return Moved { first: None, view: window(&source, facts) };
+        }
+        let Loaded::New(doc, ident) = self.load(r, None, cancel) else {
+            return Moved { first: None, view: None };
+        };
+        // Lax, or a file that never rests would keep this from finishing.
+        let view = doc.facts.as_ref().and_then(|facts| {
+            let source = self.reopen(&r.path, facts, false)?;
+            window(&source, facts)
+        });
+        Moved { first: Some((doc, ident)), view }
     }
 
     /// Finds out how many lines there are. False if that did not work out.
     pub fn count(&self, path: &Path, facts: &Facts, cancel: &Cancel) -> bool {
-        let Some(source) = self.reopen(path, facts) else { return false };
+        let Some(source) = self.reopen(path, facts, true) else { return false };
         matches!(facts.reach(&source, usize::MAX - 1, cancel), Ok(true))
     }
 
-    fn reopen(&self, path: &Path, facts: &Facts) -> Option<Source> {
+    fn reopen(&self, path: &Path, facts: &Facts, strict: bool) -> Option<Source> {
         let (file, meta) = Source::open(path).ok()?;
         // Sizes of zero belong to /proc, whose files have no fixed version.
-        if !meta.is_file() || (meta.len() > 0 && Ident::new(&meta) != facts.ident) {
+        if !meta.is_file() || (strict && meta.len() > 0 && Ident::new(&meta) != facts.ident) {
             return None;
         }
         let source = Source::File(file);
@@ -310,7 +331,8 @@ impl Loader {
         let (from, sure) = facts.before(first);
         let head = if from.line == 0 { head } else { Vec::new() };
         let mut lines = Lines::new(source, from.offset, head, BUDGET, cancel);
-        let mut carry = from.carry.unwrap_or_default();
+        let middle = || Carry { state: facts.lang.map_or(State::default(), Lang::middle), ..Carry::default() };
+        let mut carry = from.carry.unwrap_or_else(middle);
         let mut number = from.line;
         // Without certainty, wait for what looks like the start of a
         // definition or paragraph: most likely not inside a long string.
@@ -361,27 +383,21 @@ impl Loader {
                     if settled {
                         lang.line(raw, &mut carry.state, &mut paint);
                     }
-                    (raw, &mut paint.spans)
+                    (raw, &paint.spans[..])
                 }
                 // Text in no known language may bring its own colours.
                 None if carry.style != Style::default() || memchr::memchr2(0x1b, 8, raw).is_some() => {
                     ansi.read(raw, &mut carry.style)
                 }
-                None => (raw, &mut paint.spans),
+                None => (raw, &[][..]),
             };
             if show {
                 let mut line = if text.len() > self.max_line || hidden > 0 {
-                    let mut cut = self.max_line.min(text.len());
-                    while cut > 0 && cut < text.len() && text[cut] & 0xc0 == 0x80 {
-                        cut -= 1;
-                    }
-                    spans.retain(|s| (s.start as usize) < cut);
-                    if let Some(s) = spans.last_mut() {
-                        s.end = s.end.min(cut as u32);
-                    }
+                    let cut = floor_char(text, self.max_line);
                     let rest = plain::size(hidden + (text.len() - cut) as u64);
                     let more = format!(" \u{2026} {rest} more");
-                    builder.line(&text[..cut], spans, Some((&more, self.theme.style(Class::Note))))
+                    let style = self.theme.style(Class::Note);
+                    builder.line(&text[..cut], &clip(spans, cut), Some((&more, style)))
                 } else {
                     builder.line(text, spans, None)
                 };
@@ -409,6 +425,22 @@ impl Loader {
     pub fn margin(&self) -> usize {
         self.rows.clamp(16, WINDOW / 4)
     }
+}
+
+/// The largest offset up to `max` that does not split a character.
+fn floor_char(text: &[u8], max: usize) -> usize {
+    let mut cut = max.min(text.len());
+    while cut > 0 && cut < text.len() && text[cut] & 0xc0 == 0x80 && max - cut < 4 {
+        cut -= 1;
+    }
+    cut
+}
+
+/// The part of `spans` before `cut`.
+fn clip(spans: &[Span], cut: usize) -> Vec<Span> {
+    let cut = cut as u32;
+    let kept = spans.iter().take_while(|s| s.start < cut);
+    kept.map(|s| Span { end: s.end.min(cut), ..*s }).collect()
 }
 
 /// Reads UTF-16 as UTF-8.

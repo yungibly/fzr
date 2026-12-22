@@ -74,6 +74,11 @@ pub(super) fn line(s: &[u8], flavour: Flavour, state: &mut State, p: &mut Paint)
     }
 }
 
+pub(super) fn enter_php(state: &mut State) {
+    embed(langs::named("PHP code"), state);
+    state.outer.kind = PHP;
+}
+
 /// Text between tags, up to and including the name of the next tag.
 fn content(s: &[u8], i: usize, flavour: Flavour, state: &mut State, p: &mut Paint) -> usize {
     let Some(n) = memchr2(b'<', b'&', &s[i..]) else { return s.len() };
@@ -100,8 +105,7 @@ fn content(s: &[u8], i: usize, flavour: Flavour, state: &mut State, p: &mut Pain
     if flavour == Flavour::Html && (rest.starts_with(b"<?php") || rest.starts_with(b"<?=")) {
         let n = if rest[2] == b'=' { 3 } else { 5 };
         p.put(i, i + n, Class::Preproc);
-        embed(langs::named("PHP code"), state);
-        state.outer.kind = PHP;
+        enter_php(state);
         return i + n;
     }
     let sign = 1 + matches!(rest.get(1), Some(b'/' | b'!' | b'?')) as usize;

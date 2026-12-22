@@ -331,7 +331,12 @@ pub(super) fn tex(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
                     i = close;
                 } else if command.starts_with(b"section") || command.starts_with(b"sub") || matches!(command, b"chapter" | b"title" | b"part") {
                     let open = memchr(b'{', &s[end..]).map_or(s.len(), |n| end + n + 1);
-                    let close = memchr::memrchr(b'}', s).unwrap_or(s.len()).max(open);
+                    let mut depth = 1;
+                    let inner = run(&s[open..], |b| {
+                        depth += (b == b'{') as i32 - (b == b'}') as i32;
+                        depth > 0
+                    });
+                    let close = open + inner;
                     p.put(open, close, Class::Heading);
                     i = close;
                 }

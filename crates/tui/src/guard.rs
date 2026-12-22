@@ -166,6 +166,7 @@ pub(crate) fn install(wake: RawFd) -> io::Result<()> {
     }
     OWNER.set(true);
     PENDING.store(0, SeqCst);
+    CHANGES.store(0, SeqCst);
     WAKE.store(wake, SeqCst);
     for (i, &signal) in HANDLED.iter().chain(&CRASHES).enumerate() {
         let previous = previous(i);

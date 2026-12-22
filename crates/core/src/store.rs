@@ -137,6 +137,16 @@ mod tests {
     }
 
     #[test]
+    fn too_many_items_are_refused() {
+        let s = Store::default();
+        s.lock().total = u32::MAX - 1;
+        assert!(s.push_chunk(chunk(0..2).build()).is_err());
+        assert_eq!(s.push(chunk(0..1)).base(), u32::MAX - 1);
+        assert!(s.push_chunk(chunk(0..1).build()).is_err());
+        assert_eq!((s.total(), s.snapshot().chunks.len()), (u32::MAX, 1));
+    }
+
+    #[test]
     fn refresh_equals_a_new_snapshot() {
         let s = Store::new();
         let mut kept = s.snapshot();
