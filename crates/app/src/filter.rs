@@ -22,11 +22,7 @@ fn input(o: &Options, query: &str, pool: &Arc<Pool>, stdin_is_tty: bool) -> Inpu
             None => Input::Stdin,
         };
     };
-<<<<<<< HEAD
-    let session = GrepSession::new(walk_options(o), pool.clone(), budget());
-=======
     let session = GrepSession::new(walk_options(o, true), pool.clone(), budget());
->>>>>>> origin/docs
     Input::Grep(Arc::new(session), query.to_owned(), crate::app::grep_options(o, g))
 }
 
