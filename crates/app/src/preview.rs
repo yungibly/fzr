@@ -760,7 +760,8 @@ mod tests {
         let env: Vec<_> = std::env::vars_os().collect();
         let sh = Shell::new("sh -c");
         p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", env, Vec::new(), 1, Arc::new(|| {}));
-        settle(&mut p, &w, area, |p| p.total() == 6 && p.pending.is_none());
+        // Until it has ended, as there is a spinner if that takes long.
+        settle(&mut p, &w, area, |p| p.total() == 6 && p.streaming_since().is_none());
         assert_eq!(show(&p, &w, 12, 4), ["head     2/6", "10", "11", "12"]);
         p.scroll_to(p.offset as i64 + 3, &w, area, "> ");
         assert_eq!(show(&p, &w, 12, 4), ["head     5/6", "13", "aaaaaaaaaaaa", "> bbbb"]);
@@ -875,7 +876,7 @@ mod tests {
         let sh = Shell::new("sh -c");
         p.run(&sh, b"sleep 30", env.clone(), Vec::new(), 0, Arc::new(|| {}));
         p.run(&sh, b"echo ok", env, Vec::new(), 0, Arc::new(|| {}));
-        settle(&mut p, &w, area, |p| p.total() == 1);
+        settle(&mut p, &w, area, |p| p.total() == 1 && p.streaming_since().is_none());
         assert_eq!(show(&p, &w, 10, 3)[0], "ok");
     }
 }
