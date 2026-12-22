@@ -10,6 +10,25 @@ const MAX_BYTES: usize = 64 << 20;
 /// Matching lines of one unit. None if the unit was not searched.
 type Lines = Option<Box<[Hit]>>;
 
+/// Matching lines of the units that a search has gone through completely, as
+/// far as there is room. With a limit per file, a search shows few matches but
+/// may come upon billions.
+#[derive(Default)]
+pub struct Found {
+    units: Vec<(usize, Box<[Hit]>)>,
+    bytes: usize,
+}
+
+impl Found {
+    pub fn add(&mut self, unit: usize, hits: Vec<Hit>) {
+        let bytes = self.bytes + std::mem::size_of_val(&hits[..]);
+        if bytes <= MAX_BYTES {
+            self.bytes = bytes;
+            self.units.push((unit, hits.into()));
+        }
+    }
+}
+
 pub struct Entry {
     plan: Arc<Plan>,
     /// Indexed by unit id.
@@ -19,14 +38,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// `found` has the lines of every unit that was searched completely.
-    pub fn new(plan: Arc<Plan>, units: usize, found: Vec<(usize, Box<[Hit]>)>) -> Entry {
+    pub fn new(plan: Arc<Plan>, units: usize, found: Found) -> Entry {
         let mut v: Vec<Lines> = Vec::new();
         v.resize_with(units, || None);
-        let covered = found.len();
-        let mut bytes = std::mem::size_of_val(&v[..]);
-        for (id, hits) in found {
-            bytes += std::mem::size_of_val(&hits[..]);
+        let covered = found.units.len();
+        let bytes = found.bytes + std::mem::size_of_val(&v[..]);
+        for (id, hits) in found.units {
             v[id] = Some(hits);
         }
         Entry { plan, units: v, covered, bytes }
@@ -77,5 +94,21 @@ impl Memo {
         {
             self.0.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_for_known_lines_is_limited() {
+        let hits = |n| vec![Hit { start: 0, number: 1 }; n];
+        let mut found = Found::default();
+        (0..100).for_each(|unit| found.add(unit, hits(1 << 20)));
+        found.add(100, hits(0));
+        let kept: usize = found.units.iter().map(|u| std::mem::size_of_val(&u.1[..])).sum();
+        assert_eq!((kept, found.bytes), (MAX_BYTES, MAX_BYTES));
+        assert_eq!(found.units.last().unwrap().0, 100);
     }
 }

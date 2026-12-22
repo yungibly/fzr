@@ -318,7 +318,7 @@ impl<'a> Worker<'a> {
             path: Vec::new(),
             abs: Vec::new(),
             folded: Vec::new(),
-            names: Names::default(),
+            names: Names::new(),
             old: Vec::new(),
             seen: Vec::new(),
             devices: Vec::new(),

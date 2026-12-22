@@ -177,8 +177,10 @@ fn encodings_and_binary_files() {
     let late_nul =
         [b"needle early\n".to_vec(), vec![b'x'; 70 << 10], b"\nneedle\0\nneedle\n".to_vec()]
             .concat();
+    let image = [b"needle\n".to_vec(), vec![0; 2 << 20]].concat();
     let t = Tree::with(&[
         ("bin", b"needle\0needle\n"),
+        ("bin2", &image),
         ("bom", b"\xef\xbb\xbfneedle bom"),
         ("empty", b""),
         ("late", &late_nul),

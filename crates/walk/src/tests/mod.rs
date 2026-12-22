@@ -1,5 +1,6 @@
 //! Tests of whole walks.
 mod git;
+mod hostile;
 mod lists;
 mod saved;
 
