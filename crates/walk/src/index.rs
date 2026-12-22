@@ -7,6 +7,7 @@ use fzr_core::Pool;
 use rustix::fs::CWD;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[derive(Default)]
 pub struct Index {
@@ -119,7 +120,7 @@ impl Index {
                 name(a) == name(b)
             });
         }
-        Some(index)
+        index.is_sorted(pool).then_some(index)
     }
 
     /// Returns the entries as they come and the contents of the split
@@ -233,6 +234,21 @@ impl Index {
             push(&self, a, a.kind());
         }
         Some(out)
+    }
+
+    /// All that looks for an entry or a directory relies on the order.
+    fn is_sorted(&self, pool: &Pool) -> bool {
+        const PIECE: usize = 1 << 14;
+        let sorted = AtomicBool::new(true);
+        pool.run(self.entries.len().div_ceil(PIECE), |_, i| {
+            let from = &self.entries[i * PIECE..];
+            // Each piece takes a look at the first entry of the next.
+            let piece = &from[..from.len().min(PIECE + 1)];
+            if !piece.is_sorted_by(|&a, &b| self.name_of(a) < self.name_of(b)) {
+                sorted.store(false, Relaxed);
+            }
+        });
+        sorted.into_inner()
     }
 
     fn name_of(&self, e: Entry) -> &[u8] {
