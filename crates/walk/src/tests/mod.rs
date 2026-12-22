@@ -9,10 +9,12 @@ use fzr_core::{Cancel, Store};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Rounds of randomised tests; `FZR_TEST_ROUNDS` multiplies them.
-fn rounds(n: usize) -> std::ops::Range<u64> {
-    let more = std::env::var("FZR_TEST_ROUNDS").ok().and_then(|v| v.parse().ok());
-    0..(n * more.unwrap_or(1)) as u64
+/// Seeds for randomised tests. `FZR_TEST_ROUNDS` multiplies their number and
+/// `FZR_TEST_SEED` is the first.
+fn rounds(n: u64) -> std::ops::Range<u64> {
+    let var = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+    let first = var("FZR_TEST_SEED").unwrap_or(0);
+    first..first + n * var("FZR_TEST_ROUNDS").unwrap_or(1)
 }
 
 /// Independent of the machine's configuration, with `home` as the user's.

@@ -482,6 +482,33 @@ impl AsciiTerm {
     }
 }
 
+#[cfg(test)]
+type ScanFn = fn(&AsciiTerm, &Algo, &Chunk, &mut [u64], bool, &mut dyn FnMut(usize, i64));
+
+#[cfg(test)]
+impl AsciiTerm {
+    /// `scan`, and each of the implementations it can choose from.
+    pub fn scans() -> Vec<(&'static str, ScanFn)> {
+        vec![
+            ("best", |term, algo, chunk, candidates, scored, hit| {
+                term.scan(algo, chunk, candidates, scored, &mut |i, s| hit(i, s))
+            }),
+            ("baseline", |term, algo, chunk, candidates, scored, hit| {
+                let scan = Scan { algo, chunk, unscored: !scored };
+                // SAFETY: the target guarantees what `Baseline` needs.
+                unsafe { term.scan_with::<Baseline>(scan, candidates, &mut |i, s| hit(i, s)) }
+            }),
+            ("portable", |term, algo, chunk, candidates, scored, hit| {
+                let scan = Scan { algo, chunk, unscored: !scored };
+                // SAFETY: `Portable` needs nothing.
+                unsafe {
+                    term.scan_with::<portable::Portable>(scan, candidates, &mut |i, s| hit(i, s))
+                }
+            }),
+        ]
+    }
+}
+
 /// Which of the 64 items of word `w` have all characters of `sig`.
 #[inline(always)]
 fn containing(sig: u64, sigs: &[u64], w: usize) -> u64 {

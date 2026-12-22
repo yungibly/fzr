@@ -118,14 +118,6 @@ impl Simd for Avx512 {
         unsafe { _mm512_maskz_mov_epi8(m, a) }
     }
     #[inline(always)]
-    unsafe fn one() -> __m512i {
-        unsafe {
-            let mut one = _mm512_set1_epi8(1);
-            core::arch::asm!("/* {0} */", inout(zmm_reg) one, options(pure, nomem, nostack, preserves_flags));
-            one
-        }
-    }
-    #[inline(always)]
     unsafe fn inc(m: __mmask64, a: __m512i, one: __m512i) -> __m512i {
         unsafe { _mm512_mask_add_epi8(a, m, a, one) }
     }
@@ -212,26 +204,17 @@ impl Simd for Avx512 {
         }
     }
     #[inline(always)]
-    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [__m512i; BLOCK]) {
+    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m512i {
         unsafe {
-            let row = |i: usize| _mm_loadu_si128(text.add(rows[i] as usize).cast());
-            let mut a = [_mm512_setzero_si512(); 16];
-            for i in 0..16 {
-                let z = _mm512_castsi128_si512(row(i));
-                let z = _mm512_inserti32x4(z, row(i + 16), 1);
-                let z = _mm512_inserti32x4(z, row(i + 32), 2);
-                a[i] = _mm512_inserti32x4(z, row(i + 48), 3);
-            }
-            for _ in 0..4 {
-                let mut b = [_mm512_setzero_si512(); 16];
-                for i in 0..8 {
-                    b[2 * i] = _mm512_unpacklo_epi8(a[i], a[i + 8]);
-                    b[2 * i + 1] = _mm512_unpackhi_epi8(a[i], a[i + 8]);
-                }
-                a = b;
-            }
-            *out = a;
+            let z = _mm512_castsi128_si512(row_128(text, rows, i));
+            let z = _mm512_inserti32x4::<1>(z, row_128(text, rows, i + 16));
+            let z = _mm512_inserti32x4::<2>(z, row_128(text, rows, i + 32));
+            _mm512_inserti32x4::<3>(z, row_128(text, rows, i + 48))
         }
+    }
+    #[inline(always)]
+    unsafe fn interleave(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
+        unsafe { (_mm512_unpacklo_epi8(a, b), _mm512_unpackhi_epi8(a, b)) }
     }
     #[inline(always)]
     unsafe fn prefetch(p: *const u8) {
@@ -494,22 +477,12 @@ macro_rules! no_mask_registers {
                 }
             }
             #[inline(always)]
-            unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [$v; BLOCK]) {
-                unsafe {
-                    let mut a = [$zero(); 16];
-                    for i in 0..16 {
-                        a[i] = $row(text, rows, i);
-                    }
-                    for _ in 0..4 {
-                        let mut b = [$zero(); 16];
-                        for i in 0..8 {
-                            b[2 * i] = $lo(a[i], a[i + 8]);
-                            b[2 * i + 1] = $hi(a[i], a[i + 8]);
-                        }
-                        a = b;
-                    }
-                    *out = a;
-                }
+            unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> $v {
+                unsafe { $row(text, rows, i) }
+            }
+            #[inline(always)]
+            unsafe fn interleave(a: $v, b: $v) -> ($v, $v) {
+                unsafe { ($lo(a, b), $hi(a, b)) }
             }
         }
     };
@@ -517,7 +490,7 @@ macro_rules! no_mask_registers {
 
 #[inline(always)]
 unsafe fn row_128(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m128i {
-    // SAFETY: `Simd::transpose` demands 16 readable bytes here.
+    // SAFETY: `Simd::row` demands 16 readable bytes here.
     unsafe { _mm_loadu_si128(text.add(rows[i] as usize).cast()) }
 }
 #[inline(always)]

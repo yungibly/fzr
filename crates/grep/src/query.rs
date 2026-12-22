@@ -195,7 +195,8 @@ fn has_uppercase_literal(pattern: &str) -> bool {
 /// Makes sure that no match spans lines: classes such as `\s` lose the line
 /// feed, and asking for one outright is an error.
 fn without_newline(hir: Hir) -> Result<Hir, GrepError> {
-    let error = || Err(GrepError::Regex("a line feed cannot match, lines are searched one by one".into()));
+    let error =
+        || Err(GrepError::Regex("a line feed cannot match, lines are searched one by one".into()));
     let all = |v: Vec<Hir>| v.into_iter().map(without_newline).collect::<Result<Vec<_>, _>>();
     Ok(match hir.into_kind() {
         HirKind::Empty => Hir::empty(),

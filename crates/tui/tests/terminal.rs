@@ -19,6 +19,7 @@ const TESTS: &[(&str, fn())] = &[
     ("area_below_the_cursor", area_below_the_cursor),
     ("area_at_the_bottom", area_at_the_bottom),
     ("area_after_a_partial_line", area_after_a_partial_line),
+    ("area_with_the_cursor_below", area_with_the_cursor_below),
     ("heights", heights),
     ("adaptive_height", adaptive_height),
     ("no_clear", no_clear),
@@ -26,6 +27,7 @@ const TESTS: &[(&str, fn())] = &[
     ("mouse_in_an_area", mouse_in_an_area),
     ("resize", resize),
     ("resize_moves_the_area", resize_moves_the_area),
+    ("resize_makes_room", resize_makes_room),
     ("zoom", zoom),
     ("another_program_gets_the_terminal", another_program_gets_the_terminal),
     ("stop_and_continue", stop_and_continue),
@@ -124,6 +126,30 @@ fn area_after_a_partial_line() {
     }
 }
 
+/// As with the prompt at the bottom, which is the default layout
+fn area_with_the_cursor_below() {
+    for (end, before) in [("\r", BEFORE), ("\x1bOP", BEFORE), ("\r", "one\r\n$ cd ")] {
+        let mut s = Session::start(80, 12, before, "~100%,items=2,cursor-last");
+        s.until("the cursor", |s| s.term.row(s.term.y) == "bottom");
+        let first = s.term.y - 4;
+        // Each frame has the cursor on another row.
+        s.type_keys("\x1b[17~\x1b[17~");
+        s.until("more rows", |s| s.term.y == first + 6);
+        s.type_keys("\x1b[18~\x1b[18~\x1b[18~");
+        s.until("fewer rows", |s| s.term.y == first + 3);
+        assert_eq!(s.term.text()[first..], [">", "80x4", "item 0", "bottom"]);
+        s.type_keys(end);
+        if end == "\r" {
+            s.finish("exit 0");
+            let last = if before == BEFORE { "$" } else { "$ cd $" };
+            assert_eq!(s.term.text()[first - 1..].last().unwrap(), last);
+        } else {
+            s.finish(if cfg!(panic = "abort") { "signal 6" } else { "exit 101" });
+        }
+        assert!(!s.term.text().iter().any(|r| r.starts_with('>') || r == "80x4"), "{:?}", s.term.text());
+    }
+}
+
 fn heights() {
     for (height, size) in [
         ("50%", "80x12"),
@@ -188,6 +214,17 @@ fn no_clear() {
     s.type_keys("\r");
     s.finish("exit 0");
     assert_eq!(s.term.text(), ["5", "6", "$ app", "$", "40x5", "item 0", "item 1", "bottom"]);
+
+    // It grows over what another program left there.
+    let before = "$ app\r\nold 1\r\nold 2\r\nold 3\r\nold 4\r\nold 5\x1b[4A\r";
+    let mut s = Session::start(40, 12, before, "~100%,items=0,no-clear");
+    s.until_drawn();
+    assert_eq!(s.term.text(), ["$ app", ">", "40x3", "bottom", "old 4", "old 5"]);
+    s.type_keys("\x1b[17~");
+    s.until("one more item", |s| s.term.row(3) == "item 0");
+    assert_eq!(s.term.text(), ["$ app", ">", "40x4", "item 0", "bottom"]);
+    s.type_keys("\r");
+    s.finish("exit 0");
 
     let mut s = start("full,no-clear");
     s.until_drawn();
@@ -290,6 +327,20 @@ fn resize_moves_the_area() {
     assert_eq!(s.term.text().len(), top + 1);
 }
 
+/// The terminal keeps the cursor on the screen, but there may be too little
+/// room below it.
+fn resize_makes_room() {
+    let before = "x\r\n".repeat(15);
+    let mut s = Session::start(80, 24, &before, "8");
+    s.until_drawn();
+    s.resize(80, 10);
+    let area = [">", "80x8", "item 0", "item 1", "item 2", "item 3", "item 4", "bottom"];
+    s.until("the area", |s| s.term.text() == [&["x", "x"], &area[..]].concat());
+    s.type_keys("\r");
+    s.finish("exit 0");
+    assert_eq!(s.term.text(), ["x", "x", "$"]);
+}
+
 fn zoom() {
     let mut s = start("6");
     s.until_drawn();
@@ -304,9 +355,19 @@ fn zoom() {
     s.until("the same as before", |s| s.term.text() == before);
     s.type_keys("\x1bOR");
     s.until("the alternate screen", |s| s.term.alternate());
+    // Continues on the alternate screen, with the area below the shell's words.
+    s.type_keys("\x1a");
+    s.until_line("stopped, restored");
+    s.until_line("resize 80x24");
+    s.until("all of it", |s| s.term.alternate() && s.term.row(23) == "bottom");
+    s.type_keys("\x1bOR");
+    s.until("the area", |s| !s.term.alternate() && s.term.text().contains(&"bottom".to_owned()));
+    assert_eq!(s.term.text()[..6], ["one", "two", "$ app", "[stopped]", ">", "80x6"]);
+    s.type_keys("\x1bOR");
+    s.until("the alternate screen", |s| s.term.alternate());
     s.type_keys("\r");
     s.finish("exit 0");
-    assert_eq!(s.term.text(), ["one", "two", "$ app", "$"]);
+    assert_eq!(s.term.text(), ["one", "two", "$ app", "[stopped]", "$"]);
 }
 
 fn another_program_gets_the_terminal() {
@@ -323,6 +384,10 @@ fn another_program_gets_the_terminal() {
         // ctrl-c is for that program.
         s.type_keys("\x03");
         s.until("its reaction", |s| s.term.text().iter().any(|r| r.contains("caught")));
+        // ctrl-z stops both, and the application leaves the screen alone.
+        s.type_keys("\x1a");
+        s.until_line("stopped, restored");
+        s.until("the stop", |s| s.term.text().iter().any(|r| r.contains("[stopped]")));
         // The terminal echoes and edits lines for it.
         s.type_keys("jax\x7fne\r");
         s.until_line("child said jane");
@@ -352,7 +417,8 @@ fn stop_and_continue() {
             s.until_line("stopped, restored");
             s.until_line(if mode == "full" { "resize 80x24" } else { "resize 80x6" });
             if mode == "6" {
-                s.until("the new area", |s| s.term.text().starts_with(&["one", "two", "$ app", "[stopped]", "> a"].map(String::from)));
+                let start = ["one", "two", "$ app", "[stopped]", "> a"].map(String::from);
+                s.until("the new area", |s| s.term.text().starts_with(&start));
             }
             s.type_keys("b\r");
             s.finish("exit 0");

@@ -329,7 +329,8 @@ impl Search<'_> {
             let mut group: Vec<Contents> = slots.iter().map_while(ready).collect();
             if group.is_empty() {
                 let slots = &slots[..at_once.min(slots.len())];
-                let loaded: Vec<OnceLock<Contents>> = slots.iter().map(|_| OnceLock::new()).collect();
+                let loaded: Vec<OnceLock<Contents>> =
+                    slots.iter().map(|_| OnceLock::new()).collect();
                 pool.run(slots.len(), |_, i| {
                     if let Some(l) = slots[i].load(ctx, self.cancel) {
                         let _ = loaded[i].set((slots[i].clone(), l));
@@ -351,7 +352,8 @@ impl Search<'_> {
         let (ctx, pool) = (&self.inner.ctx, &self.inner.pool);
         // Never 0, which is how slots say that they must be checked.
         let since = start.saturating_sub(self.inner.check_age.load(Ordering::Relaxed)).max(1);
-        let stale: Vec<usize> = (0..seen.len()).filter(|&i| seen[i].0.unchecked_since(since)).collect();
+        let stale: Vec<usize> =
+            (0..seen.len()).filter(|&i| seen[i].0.unchecked_since(since)).collect();
         let changed: Mutex<Vec<(usize, Arc<Loaded>)>> = Mutex::default();
         let (begin, done) = (Instant::now(), AtomicUsize::new(0));
         pool.run(stale.len(), |_, k| {

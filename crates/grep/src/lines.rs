@@ -105,7 +105,8 @@ impl Scan<'_> {
                 && let Some(at) = self.regex_find(part, pos..part_end)
                 && at.start < part_end
             {
-                let line = memchr::memrchr(b'\n', &text[pos..at.start]).map_or(pos, |p| pos + p + 1);
+                let line =
+                    memchr::memrchr(b'\n', &text[pos..at.start]).map_or(pos, |p| pos + p + 1);
                 let line_end = self.line_end(at.start);
                 pos = line_end + 1;
                 let hit = Hit { start: line as u32, number: count.number(text, line) };

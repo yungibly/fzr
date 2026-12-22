@@ -125,7 +125,7 @@ fn next_cluster(text: &str) -> Option<(usize, usize)> {
     }
     let (mut last, mut joined) = (first, false);
     for c in chars {
-        let emoji = '\u{1f3fb}' <= c && c <= '\u{1f3ff}' || last == '\u{200d}' && char_width(c) == 2;
+        let emoji = ('\u{1f3fb}'..='\u{1f3ff}').contains(&c) || last == '\u{200d}' && char_width(c) == 2;
         let flag = is_regional(first) && is_regional(c) && len == first.len_utf8();
         if !(combines(c) || flag || emoji && width == 2) || len + c.len_utf8() > MAX_CLUSTER {
             break;

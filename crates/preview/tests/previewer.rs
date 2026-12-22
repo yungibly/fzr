@@ -304,6 +304,21 @@ fn long_lines_are_cut() {
 }
 
 #[test]
+fn windows_reach_lines_beyond_many_long_ones() {
+    let rig = Rig::new("many-long");
+    let rest = "x".repeat(1 << 20);
+    let text: String = (0..40).map(|n| format!("{n} {rest}\n")).collect();
+    let r = rig.file("a.txt", text);
+    let doc = rig.show(&r);
+    assert!(doc.truncated && doc.lines[0].text.starts_with("0 x"));
+    rig.previewer.scroll(&r, 35..37);
+    let doc = rig.until(&r, |d| d.line(35).is_some());
+    assert!(doc.line(35).unwrap().text.starts_with("35 x"));
+    let doc = rig.show(&Request { line: Some(39), ..r });
+    assert!(doc.lines[doc.focus.unwrap()].text.starts_with("38 x"));
+}
+
+#[test]
 fn changes_are_noticed_and_only_changes() {
     let rig = Rig::new("changes");
     let r = rig.file("a.txt", "one\n");

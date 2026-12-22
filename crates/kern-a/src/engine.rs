@@ -235,17 +235,16 @@ impl Input<'_> {
         // beyond that, reads are moved to where they stay inside of it.
         unsafe {
             let g = &*self.group;
-            let mut cols = [S::splat(0); BLOCK];
-            if at + BLOCK <= g.shortest + fzr_core::PAD {
-                S::transpose(self.text.as_ptr().add(at), &g.off, &mut cols);
-                if at + BLOCK <= g.shortest {
-                    return cols;
-                }
+            if at + BLOCK <= g.shortest {
+                return S::transpose(self.text.as_ptr().add(at), &g.off);
+            }
+            let mut cols = if at + BLOCK <= g.shortest + fzr_core::PAD {
+                S::transpose(self.text.as_ptr().add(at), &g.off)
             } else {
                 let last = self.text.len() - BLOCK;
                 let off = g.off.map(|o| (o as usize + at).min(last) as u32);
-                S::transpose(self.text.as_ptr(), &off, &mut cols);
-            }
+                S::transpose(self.text.as_ptr(), &off)
+            };
             let mut left = Line([0; 64]);
             for l in 0..S::LANES {
                 left.0[l] = g.len[l].saturating_sub(at as u32).min(BLOCK as u32) as u8;

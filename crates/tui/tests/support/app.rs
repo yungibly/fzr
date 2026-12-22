@@ -9,7 +9,7 @@ use std::time::Duration;
 /// `args`: one word such as `50%,min=5,no-clear`.
 pub fn run(args: &[String]) {
     let mut opts = TermOptions::default();
-    let (mut items, mut read_stdin) = (1000, false);
+    let (mut items, mut read_stdin, mut cursor_last) = (1000, false, false);
     for option in args[0].split(',') {
         let height = option.trim_start_matches('~');
         if let Some(n) = option.strip_prefix("items=") {
@@ -20,6 +20,8 @@ pub fn run(args: &[String]) {
             opts.clear_on_exit = false;
         } else if option == "no-mouse" {
             opts.mouse = false;
+        } else if option == "cursor-last" {
+            cursor_last = true;
         } else if option == "stdin" {
             read_stdin = true;
         } else if option == "slow-start" {
@@ -34,7 +36,7 @@ pub fn run(args: &[String]) {
             };
         }
     }
-    let query = match main_loop(opts, &mut items) {
+    let query = match main_loop(opts, &mut items, cursor_last) {
         Ok(query) => query,
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => std::process::exit(130),
         Err(e) => {
@@ -51,7 +53,7 @@ pub fn run(args: &[String]) {
     }
 }
 
-fn main_loop(opts: TermOptions, items: &mut usize) -> std::io::Result<String> {
+fn main_loop(opts: TermOptions, items: &mut usize, cursor_last: bool) -> std::io::Result<String> {
     let mut term = Terminal::open(opts)?;
     let mut line = LineEditor::new("", false);
     let mut selected = 0;
@@ -78,7 +80,8 @@ fn main_loop(opts: TermOptions, items: &mut usize) -> std::io::Result<String> {
             if h > 2 || h == 1 {
                 f.put(0, h - 1, w, "bottom", plain);
             }
-            f.cursor(Some((x + view.cursor as u16, 0)));
+            let row = if cursor_last { h - 1 } else { 0 };
+            f.cursor(Some((x + view.cursor as u16, row)));
         })?;
         println!("drawn");
         events.clear();

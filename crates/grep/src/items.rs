@@ -53,7 +53,8 @@ impl Batch {
     pub fn push(&mut self, path: &[u8], scan: &mut Scan, line: Line) {
         let (text, base) = (scan.text, self.text.len());
         let start = line.hit.start as usize;
-        let end = if line.end > start && text[line.end - 1] == b'\r' { line.end - 1 } else { line.end };
+        let end =
+            if line.end > start && text[line.end - 1] == b'\r' { line.end - 1 } else { line.end };
 
         self.text.extend_from_slice(path);
         self.span(0..path.len(), PATH);
@@ -331,7 +332,9 @@ impl<'a> Output<'a> {
         if self.full.load(Ordering::Relaxed) {
             return false;
         }
-        if done.piece_of.is_some() && let Items::Few(batch) = &mut done.items {
+        if done.piece_of.is_some()
+            && let Items::Few(batch) = &mut done.items
+        {
             if s.piece != done.piece_of {
                 (s.piece, s.piece_items) = (done.piece_of, 0);
             }

@@ -85,11 +85,11 @@ pub trait Simd: Copy + 'static {
     unsafe fn select(m: Self::M, a: Self::V, b: Self::V) -> Self::V;
     /// Lane-wise `m ? a : 0`.
     unsafe fn keep(m: Self::M, a: Self::V) -> Self::V;
-    /// The value 1, in a way the compiler cannot see: it would replace masked
+    /// The value 1, in a way the compiler cannot see: it replaces masked
     /// additions of a known 1 with a slower sequence.
     #[inline(always)]
     unsafe fn one() -> Self::V {
-        unsafe { Self::splat(1) }
+        unsafe { Self::splat(std::hint::black_box(1)) }
     }
     /// Adds `one` in the lanes of `m`.
     unsafe fn inc(m: Self::M, a: Self::V, one: Self::V) -> Self::V;
@@ -122,9 +122,54 @@ pub trait Simd: Copy + 'static {
     unsafe fn run_load(p: *const u8, m: *const u64) -> Self::Run;
     unsafe fn run_store(p: *mut u8, m: *mut u64, r: Self::Run);
 
-    /// Transposes 16 bytes from each of `LANES` rows: `out[c]` holds byte
+    /// 16 bytes from `text + rows[i]`, which must be readable, then as many
+    /// from `text + rows[i + 16]` and so on until the vector is full.
+    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> Self::V;
+    /// Interleaves the lower and the upper halves of each 16 bytes.
+    unsafe fn interleave(a: Self::V, b: Self::V) -> (Self::V, Self::V);
+
+    /// Transposes 16 bytes from each of `LANES` rows: vector c holds byte
     /// `rows[l] + c` from `text` in lane l. All of those must be readable.
-    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [Self::V; BLOCK]);
+    #[inline(always)]
+    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES]) -> [Self::V; BLOCK] {
+        unsafe {
+            let a = [
+                Self::row(text, rows, 0),
+                Self::row(text, rows, 1),
+                Self::row(text, rows, 2),
+                Self::row(text, rows, 3),
+                Self::row(text, rows, 4),
+                Self::row(text, rows, 5),
+                Self::row(text, rows, 6),
+                Self::row(text, rows, 7),
+                Self::row(text, rows, 8),
+                Self::row(text, rows, 9),
+                Self::row(text, rows, 10),
+                Self::row(text, rows, 11),
+                Self::row(text, rows, 12),
+                Self::row(text, rows, 13),
+                Self::row(text, rows, 14),
+                Self::row(text, rows, 15),
+            ];
+            Self::shuffle_once(Self::shuffle_once(Self::shuffle_once(Self::shuffle_once(a))))
+        }
+    }
+    /// A quarter of a transposition. Written out, because a loop over the
+    /// array would send every vector through memory.
+    #[inline(always)]
+    unsafe fn shuffle_once(a: [Self::V; BLOCK]) -> [Self::V; BLOCK] {
+        unsafe {
+            let (b0, b1) = Self::interleave(a[0], a[8]);
+            let (b2, b3) = Self::interleave(a[1], a[9]);
+            let (b4, b5) = Self::interleave(a[2], a[10]);
+            let (b6, b7) = Self::interleave(a[3], a[11]);
+            let (b8, b9) = Self::interleave(a[4], a[12]);
+            let (b10, b11) = Self::interleave(a[5], a[13]);
+            let (b12, b13) = Self::interleave(a[6], a[14]);
+            let (b14, b15) = Self::interleave(a[7], a[15]);
+            [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15]
+        }
+    }
 
     /// Asks for the cache line at `p`, which need not be a valid address.
     unsafe fn prefetch(p: *const u8);

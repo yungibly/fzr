@@ -4,6 +4,7 @@ use crate::items::{Derived, Items, View};
 use crate::source::Load;
 use fzr_core::{Cancel, Chunk, ChunkBuilder, Pool, Snapshot, Span, Store};
 use fzr_matcher::{Options, Results, Searcher};
+use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -274,7 +275,7 @@ impl Worker {
             self.header_lines = r.header_lines;
             self.header = Arc::default();
             if self.skipped > 0 {
-                self.revive(covered);
+                self.revive(covered, r, load.id);
             }
         }
         load.store.refresh(&mut self.raw);
@@ -378,7 +379,7 @@ impl Worker {
 
     /// Replaces the chunks with the first `covered` items by copies in which
     /// nothing is dead that `kill` would not kill again.
-    fn revive(&mut self, covered: u32) {
+    fn revive(&mut self, covered: u32, r: &Request, load: u64) {
         self.follow();
         let store = Store::new();
         for chunk in self.shown.chunks.iter().take_while(|c| c.base() < covered) {
@@ -391,8 +392,15 @@ impl Worker {
         let new = store.snapshot().chunks;
         if self.derived.is_none() {
             // The walker's removals have to survive.
+            let excluded: &[u32] = if r.excluded.0 == load { &r.excluded.1[..self.excluded] } else { &[] };
+            let excluded: HashSet<u32> = excluded.iter().copied().collect();
             for (old, new) in self.shown.chunks.iter().zip(&new) {
-                (0..old.len()).filter(|&i| old.is_dead(i) && old.base() + i as u32 >= self.skipped).for_each(|i| new.kill(i));
+                for i in (0..old.len()).filter(|&i| old.is_dead(i)) {
+                    let index = old.base() + i as u32;
+                    if index >= self.skipped && !excluded.contains(&index) {
+                        new.kill(i);
+                    }
+                }
             }
         }
         self.mirrored.iter_mut().take(new.len()).for_each(|n| *n = 0);

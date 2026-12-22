@@ -255,7 +255,10 @@ impl Terminal {
     }
 
     fn read_size(&mut self) {
-        let var = |name, default| std::env::var(name).ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(default);
+        let var = |name, default| {
+            let value = std::env::var(name).ok().and_then(|v| v.parse().ok());
+            value.filter(|&n| n > 0).unwrap_or(default)
+        };
         self.size = tty::size(&self.input).unwrap_or_else(|| (var("COLUMNS", 80), var("LINES", 24)));
     }
 
@@ -566,8 +569,6 @@ impl Terminal {
             self.out.extend_from_slice(b"\x1b[?1049h\x1b[H");
         }
         changes.alternate = !self.full;
-        // Whatever --no-clear says, this one is not ours to leave behind.
-        changes.stay = false;
         (changes.mouse, changes.paste) = (false, false);
         guard::set_changes(changes);
         self.suspended = true;
@@ -597,7 +598,6 @@ impl Terminal {
         }
         self.out.extend_from_slice(b"\x1b[?2004h");
         changes.paste = true;
-        changes.stay = self.full && !self.opts.clear_on_exit;
         changes.mouse = self.mouse;
         if self.mouse {
             self.out.extend_from_slice(guard::MOUSE_ON);

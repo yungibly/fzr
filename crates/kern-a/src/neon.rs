@@ -239,21 +239,11 @@ impl Simd for Neon {
         r
     }
     #[inline(always)]
-    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [V; BLOCK]) {
-        unsafe {
-            let mut a = [vdupq_n_u8(0); 16];
-            for i in 0..16 {
-                a[i] = vld1q_u8(text.add(rows[i] as usize));
-            }
-            for _ in 0..4 {
-                let mut b = [vdupq_n_u8(0); 16];
-                for i in 0..8 {
-                    b[2 * i] = vzip1q_u8(a[i], a[i + 8]);
-                    b[2 * i + 1] = vzip2q_u8(a[i], a[i + 8]);
-                }
-                a = b;
-            }
-            *out = a;
-        }
+    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> V {
+        unsafe { vld1q_u8(text.add(rows[i] as usize)) }
+    }
+    #[inline(always)]
+    unsafe fn interleave(a: V, b: V) -> (V, V) {
+        unsafe { (vzip1q_u8(a, b), vzip2q_u8(a, b)) }
     }
 }

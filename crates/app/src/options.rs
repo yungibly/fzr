@@ -261,6 +261,8 @@ pub struct Options {
     pub margin: Quad,
     pub padding: Quad,
     pub border: Border,
+    /// Whether `border` was asked for.
+    pub has_border: bool,
     pub list_border: Border,
     pub input_border: Border,
     pub header_border: Border,
@@ -380,6 +382,7 @@ impl Default for Options {
             margin: Quad::default(),
             padding: Quad::default(),
             border: Border::Undefined,
+            has_border: false,
             list_border: Border::Undefined,
             input_border: Border::Undefined,
             header_border: Border::Undefined,
@@ -1315,6 +1318,7 @@ impl Options {
                 *b = default;
             }
         };
+        self.has_border = self.border != Border::Undefined;
         or(&mut self.border, Border::None);
         or(&mut self.list_border, Border::None);
         or(&mut self.input_border, Border::None);

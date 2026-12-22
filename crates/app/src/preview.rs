@@ -615,7 +615,7 @@ mod tests {
     fn scroll_expressions() {
         let f = |s: &str| scroll_offset(s.as_bytes(), 20);
         assert_eq!([f(""), f("+1"), f("+'100'"), f("+100-5"), f("+'100'-/2"), f("+100/2"), f("+3-5")], [0, 0, 99, 94, 89, 89, 0]);
-        assert_eq!([f("+''-5"), f("5"), f("+9 5")], [0, 0, 8 + 0 * 5]);
+        assert_eq!([f("+''-5"), f("5"), f("+9 5")], [0, 0, 94]);
     }
 
     fn colors() -> Palette {

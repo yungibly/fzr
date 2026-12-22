@@ -12,6 +12,8 @@ mod query;
 mod rank;
 mod results;
 mod searcher;
+#[cfg(test)]
+mod tests;
 #[rustfmt::skip]
 mod unicode_data;
 

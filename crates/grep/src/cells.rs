@@ -44,7 +44,8 @@ impl Cells {
         }
         let mut masks = vec![0u64; BUCKETS].into_boxed_slice();
         for (i, &start) in starts.iter().enumerate() {
-            let end = starts.get(i + 1).map_or(text.len(), |&e| (e as usize + REACH).min(text.len()));
+            let end =
+                starts.get(i + 1).map_or(text.len(), |&e| (e as usize + REACH).min(text.len()));
             for w in text[start as usize..end].windows(3) {
                 masks[hash(w)] |= 1 << i;
             }

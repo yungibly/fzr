@@ -221,7 +221,8 @@ mod tests {
 
     /// Every key a terminal can send.
     fn all_keys() -> Vec<Key> {
-        let mut keys: Vec<Key> = (' '..='~').chain(['\u{e9}', '\u{d55c}']).flat_map(|c| [Key::char(c), Key::alt(c)]).collect();
+        let typed = (' '..='~').chain(['\u{e9}', '\u{d55c}']);
+        let mut keys: Vec<Key> = typed.flat_map(|c| [Key::char(c), Key::alt(c)]).collect();
         keys.extend(('a'..='z').flat_map(|c| [Key::ctrl(c), Key::ctrl_alt(c)]));
         keys.extend([' ', '\\', ']', '^', '/'].map(Key::ctrl));
         keys.extend((1..=12).map(|n| Key::plain(Code::F(n))));

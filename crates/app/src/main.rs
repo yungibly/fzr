@@ -18,6 +18,7 @@ mod list;
 mod mouse;
 mod options;
 mod placeholder;
+mod popup;
 mod preview;
 mod render;
 mod search;
@@ -29,7 +30,6 @@ mod theme;
 
 use app::{App, ERROR, Exit};
 use exec::Shell;
-use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 
 /// Ends the process at once. Handing gigabytes back to the system piece by
@@ -65,16 +65,20 @@ fn become_command(shell: &Shell, line: &[u8], env: env::Env) -> ! {
     leave(127)
 }
 
+/// Ends with a message.
+fn fail(message: &str) -> ! {
+    complain(message);
+    leave(ERROR)
+}
+
 fn main() {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let stdin_is_tty = io::stdin().is_terminal();
-    let options = match options::parse(&args, stdin_is_tty) {
-        Ok(options) => options,
-        Err(e) => {
-            complain(&e);
-            leave(ERROR)
-        }
+    let inside = popup::Inside::detect().map(|r| r.unwrap_or_else(|e| fail(&format!("--popup: {e}"))));
+    let args = match &inside {
+        Some(inside) => inside.args.clone(),
+        None => std::env::args_os().skip(1).collect(),
     };
+    let stdin_is_tty = io::stdin().is_terminal();
+    let options = options::parse(&args, stdin_is_tty).unwrap_or_else(|e| fail(&e));
     if let Some(script) = options.script {
         write_out(help::text(script).as_bytes());
         leave(0);
@@ -87,16 +91,32 @@ fn main() {
         leave(code);
     }
     let shell = Shell::new(&options.with_shell);
+    if popup::wanted(&options) {
+        let outcome = popup::run(&options, &args, stdin_is_tty).unwrap_or_else(|e| fail(&format!("--popup: {e}")));
+        let _ = io::stderr().write_all(&outcome.message);
+        write_out(&outcome.output);
+        match outcome.become_ {
+            Some((line, env)) => become_command(&shell, &line, env),
+            None => leave(outcome.code),
+        }
+    }
+
     let (exit, app) = App::new(options, stdin_is_tty, None).run_to_end();
     std::mem::forget(app);
-    if let Some(e) = &exit.message {
-        complain(e);
-    }
     if !exit.output.is_empty() {
         write_out(&exit.output);
     }
-    match exit.become_ {
-        Some((line, env)) => become_command(&shell, &line, env),
-        None => leave(exit.code),
+    match (&inside, exit.message) {
+        (_, None) => {}
+        (Some(inside), Some(e)) => inside.leave_message(&(e + "\n")),
+        (None, Some(e)) => complain(&e),
+    }
+    match (&inside, exit.become_) {
+        (_, None) => leave(exit.code),
+        (Some(inside), Some((line, env))) => match inside.leave_command(&line, &env) {
+            Ok(()) => leave(popup::BECOME),
+            Err(_) => leave(ERROR),
+        },
+        (None, Some((line, env))) => become_command(&shell, &line, env),
     }
 }

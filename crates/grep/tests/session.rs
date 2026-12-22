@@ -19,7 +19,8 @@ impl Tree {
     fn new() -> Tree {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("grep-{}-{n}", std::process::id()));
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("grep-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Tree { dir, files: BTreeMap::new() }
     }
@@ -122,9 +123,12 @@ fn items_have_rg_colours_and_positions() {
     assert_eq!(stats, GrepStats { matches: 2, files: 1, limited: false, cancelled: false });
 
     let c = &store.snapshot().chunks[0];
-    let styled: Vec<_> = c.colors(0)
+    let styled: Vec<_> = c
+        .colors(0)
         .iter()
-        .map(|s| (std::str::from_utf8(&c.text(0)[s.start as usize..s.end as usize]).unwrap(), s.style))
+        .map(|s| {
+            (std::str::from_utf8(&c.text(0)[s.start as usize..s.end as usize]).unwrap(), s.style)
+        })
         .map(|(text, s)| (text.to_string(), s.fg, s.attr))
         .collect();
     let want = [
@@ -165,7 +169,9 @@ fn encodings_and_binary_files() {
     let utf16 = |s: &str, unit: fn(u16) -> [u8; 2]| -> Vec<u8> {
         std::iter::once(0xfeff).chain(s.encode_utf16()).flat_map(unit).collect()
     };
-    let late_nul = [b"needle early\n".to_vec(), vec![b'x'; 70 << 10], b"\nneedle\0\nneedle\n".to_vec()].concat();
+    let late_nul =
+        [b"needle early\n".to_vec(), vec![b'x'; 70 << 10], b"\nneedle\0\nneedle\n".to_vec()]
+            .concat();
     let t = Tree::with(&[
         ("bin", b"needle\0needle\n"),
         ("bom", b"\xef\xbb\xbfneedle bom"),
@@ -177,7 +183,11 @@ fn encodings_and_binary_files() {
     ]);
     for budget in [PLENTY, 0] {
         for o in [GrepOptions::default(), regex()] {
-            let (store, _) = run(&t.session(budget), "^needle".trim_start_matches(if o.regex { ' ' } else { '^' }), &o);
+            let (store, _) = run(
+                &t.session(budget),
+                "^needle".trim_start_matches(if o.regex { ' ' } else { '^' }),
+                &o,
+            );
             let want = [
                 "bom:1:1:needle bom",
                 "late:1:1:needle early",
@@ -234,7 +244,8 @@ fn typing_while_files_change() {
                 std::thread::sleep(Duration::from_millis(60));
             }
             let ignore_case = !query.contains('A');
-            let mut want = if query.is_empty() { Vec::new() } else { t.expect(&query, ignore_case) };
+            let mut want =
+                if query.is_empty() { Vec::new() } else { t.expect(&query, ignore_case) };
             let start = Instant::now();
             loop {
                 let (store, stats) = run(&s, &query, &GrepOptions::default());
@@ -306,7 +317,10 @@ fn files_written_just_now_stay_in_order() {
 /// ASCII as another case.
 #[test]
 fn unusual_letters_fold() {
-    let t = Tree::with(&[("a", "\u{17f}ea\nsea\nSEA\n\u{212a}elvin\nkelvin\nSCHÖN\nschön\n".as_bytes())]);
+    let t = Tree::with(&[(
+        "a",
+        "\u{17f}ea\nsea\nSEA\n\u{212a}elvin\nkelvin\nSCHÖN\nschön\n".as_bytes(),
+    )]);
     let s = t.session(PLENTY);
     let lines = |q: &str, o: &GrepOptions| -> Vec<usize> {
         let (store, _) = run(&s, q, o);
@@ -329,7 +343,11 @@ fn unusual_letters_fold() {
 fn per_file_limit_covers_pieces_of_large_files() {
     let line = format!("needle {}\n", "x".repeat(200));
     let big = line.repeat((5 << 20) / line.len());
-    let t = Tree::with(&[("a", line.repeat(3).as_bytes()), ("b", big.as_bytes()), ("c", line.repeat(9).as_bytes())]);
+    let t = Tree::with(&[
+        ("a", line.repeat(3).as_bytes()),
+        ("b", big.as_bytes()),
+        ("c", line.repeat(9).as_bytes()),
+    ]);
     for budget in [PLENTY, 0] {
         let s = t.session(budget);
         for max in [0, 1, 5, 8000] {
@@ -338,14 +356,21 @@ fn per_file_limit_covers_pieces_of_large_files() {
             let mut per_file = BTreeMap::<String, usize>::new();
             t.found(&store).iter().for_each(|l| *per_file.entry(l[..1].into()).or_default() += 1);
             let of = |f: &str| per_file.get(f).copied().unwrap_or(0);
-            assert_eq!((of("a"), of("b"), of("c")), (max.min(3), max, max.min(9)), "budget {budget}");
+            assert_eq!(
+                (of("a"), of("b"), of("c")),
+                (max.min(3), max, max.min(9)),
+                "budget {budget}"
+            );
         }
     }
 }
 
 #[test]
 fn total_limit_is_reported() {
-    let t = Tree::with(&[("a", "x\n".repeat(400_000).as_bytes()), ("b", "x\n".repeat(400_000).as_bytes())]);
+    let t = Tree::with(&[
+        ("a", "x\n".repeat(400_000).as_bytes()),
+        ("b", "x\n".repeat(400_000).as_bytes()),
+    ]);
     let s = t.session(PLENTY);
     s.set_max_items(1000);
     let (store, stats) = run(&s, "x", &GrepOptions::default());
@@ -419,7 +444,9 @@ fn results_arrive_while_files_are_still_being_listed() {
         let tell = std::sync::Mutex::new(first.0);
         let (s, store) = (&s, &store);
         let progress = move || tell.lock().unwrap().send(()).unwrap_or(());
-        let search = scope.spawn(move || s.search("needle", &GrepOptions::default(), store, &Cancel::new(), &progress));
+        let search = scope.spawn(move || {
+            s.search("needle", &GrepOptions::default(), store, &Cancel::new(), &progress)
+        });
         first.1.recv_timeout(Duration::from_secs(10)).expect("a result before the list ends");
         assert_eq!(t.found(store), ["a:1:1:needle"]);
         go.send(()).unwrap();
@@ -449,7 +476,9 @@ fn files_come_from_the_walker() {
 
 #[test]
 fn a_failed_list_is_an_error() {
-    let list = |_: &Store, _: &Cancel, _: &(dyn Fn() + Sync)| Err(std::io::Error::other("no such directory"));
+    let list = |_: &Store, _: &Cancel, _: &(dyn Fn() + Sync)| {
+        Err(std::io::Error::other("no such directory"))
+    };
     let s = GrepSession::with_list(Box::new(list), false, Pool::new(2), PLENTY);
     let result = s.search("x", &GrepOptions::default(), &Store::default(), &Cancel::new(), &|| ());
     assert_eq!(result, Err(GrepError::List("no such directory".into())));
@@ -501,7 +530,8 @@ fn special_files_are_skipped() {
         };
         let s = GrepSession::with_list(Box::new(list), follow, Pool::new(2), PLENTY);
         let (store, _) = run(&s, "needle", &GrepOptions::default());
-        let want: &[_] = if follow { &["a:1:1:needle", "link:1:1:needle"] } else { &["a:1:1:needle"] };
+        let want: &[_] =
+            if follow { &["a:1:1:needle", "link:1:1:needle"] } else { &["a:1:1:needle"] };
         assert_eq!(t.found(&store), want);
     }
 }

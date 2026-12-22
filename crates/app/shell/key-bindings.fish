@@ -1,0 +1,329 @@
+# Key bindings for fish. Ported from fzf's shell/key-bindings.fish.
+# The names of functions and variables are those of fzf, so that settings
+# made for it apply here too.
+#
+# - $FZF_CTRL_T_COMMAND
+# - $FZF_CTRL_T_OPTS
+# - $FZF_CTRL_R_COMMAND
+# - $FZF_CTRL_R_OPTS
+# - $FZF_ALT_C_COMMAND
+# - $FZF_ALT_C_OPTS
+
+function fzf_key_bindings
+
+  # The oldest supported fish version is 3.4.0. For this message being able to be
+  # displayed on older versions, the command substitution syntax $() should not
+  # be used anywhere in the script, otherwise the source command will fail.
+  if string match -qr -- '^[12]\\.|^3\\.[0-3]' $version
+    echo "fzr key bindings script requires fish version 3.4.0 or newer." >&2
+    return 1
+  else if not command -q fzr
+    echo "fzr was not found in path." >&2
+    return 1
+  end
+
+  function __fzf_defaults
+    # $argv[1]: Goes before the default options
+    # $argv[2..]: Go after them
+    test -n "$FZF_TMUX_HEIGHT"; or set -l FZF_TMUX_HEIGHT 40%
+    set -l file $FZF_DEFAULT_OPTS_FILE
+    set -l opts $FZF_DEFAULT_OPTS
+    if set -q FZR_DEFAULT_OPTS; or set -q FZR_DEFAULT_OPTS_FILE
+      set file $FZR_DEFAULT_OPTS_FILE
+      set opts $FZR_DEFAULT_OPTS
+    end
+    string join ' ' -- \
+      "--height $FZF_TMUX_HEIGHT --min-height=20+ --bind=ctrl-z:ignore" $argv[1] \
+      (test -r "$file"; and string join -- ' ' <$file) \
+      $opts $argv[2..]
+  end
+
+  function __fzf_parse_commandline -d 'Parse the current command line token and return split of existing filepath, fzf query, and optional -option= prefix'
+    set -l fzf_query ''
+    set -l prefix ''
+    set -l dir '.'
+
+    set -l -- match_regex '(?<fzf_query>[\\s\\S]*?(?=\\n?$)$)'
+    set -l -- prefix_regex '^-[^\\s=]+=|^-(?!-)\\S'
+
+    # Set $prefix (unless after a standalone "--" token) and expanded
+    # $fzf_query with preserved trailing newlines.
+    if string match -qr -- '^\\d\\d+|^[4-9]' $version
+      # fish v4.0.0 and newer
+      commandline -xpc | string match -q -- --
+      or set -- match_regex "(?<prefix>$prefix_regex)?$match_regex"
+      string match -q -r -- $match_regex (commandline --current-token --tokens-expanded | string collect -N)
+    else
+      commandline -opc | string match -q -- --
+      or set -- match_regex "(?<prefix>$prefix_regex)?$match_regex"
+      string match -q -r -- $match_regex (commandline --current-token --tokenize | string collect -N)
+      eval set -- fzf_query (string escape -n -- $fzf_query | string replace -r -a '^\\\\(?=~)|\\\\(?=\\$\\w)' '')
+    end
+
+    if test -n "$fzf_query"
+      # Normalize path in $fzf_query, set $dir to the longest existing directory.
+      if string match -qr -- '^\\d\\d+|^4|^3\\.[5-9]' $version
+        # fish v3.5.0 and newer
+        set -- fzf_query (path normalize -- $fzf_query)
+        set -- dir $fzf_query
+        while not path is -d $dir
+          set -- dir (path dirname $dir)
+        end
+      else
+        string match -q -r -- '(?<fzf_query>^[\\s\\S]*?(?=\\n?$)$)' \
+          (string replace -r -a -- '(?<=/)/|(?<!^)/+(?!\\n)$' '' $fzf_query | string collect -N)
+        set -- dir $fzf_query
+        while not test -d "$dir"
+          set -- dir (dirname -z -- "$dir" | string split0)
+        end
+      end
+
+      if not string match -q -- '.' $dir; or string match -qr -- '^\\.(/|$)' $fzf_query
+        # Strip $dir from $fzf_query - preserve trailing newlines.
+        if string match -qr -- '^\\d\\d+|^[4-9]' $version
+          # fish v4.0.0 and newer
+          string match -q -r -- '^'(string escape --style=regex -- $dir)'/?(?<fzf_query>[\\s\\S]*)' $fzf_query
+        else
+          string match -q -r -- '^/?(?<fzf_query>[\\s\\S]*?(?=\\n?$)$)' \
+            (string replace -- "$dir" '' $fzf_query | string collect -N)
+        end
+      end
+    end
+
+    string escape -n -- "$dir" "$fzf_query" "$prefix"
+  end
+
+  # Store current token in $dir as root for the 'find' command
+  function fzf-file-widget -d "List files and folders"
+    set -l commandline (__fzf_parse_commandline)
+    set -l dir $commandline[1]
+    set -l fzf_query $commandline[2]
+    set -l prefix $commandline[3]
+
+    set -lx FZR_DEFAULT_OPTS (__fzf_defaults \
+      "--reverse --walker=file,dir,follow,hidden --scheme=path" \
+      "--multi $FZF_CTRL_T_OPTS --print0")
+
+    set -lx FZR_DEFAULT_OPTS_FILE ''
+
+    set -lx FZR_DEFAULT_COMMAND ''
+
+    if test -n "$FZF_CTRL_T_COMMAND"
+      set -f result (eval $FZF_CTRL_T_COMMAND \| fzr --query=$fzf_query | string split0)
+    else
+      set -f result (eval fzr --walker-root=$dir --query=$fzf_query | string split0)
+    end
+
+    test -n "$result"
+    and commandline -rt -- (string join -- ' ' $prefix(string escape -n -- $result))' '
+
+    commandline -f repaint
+  end
+
+  function fzf-history-widget -d "Show command history"
+    # Get fish major, minor, patch (empty on beta releases) version numbers
+    set -l -- v (string match -rg -- '^(\\d+)\\.(\\d+)(?:\\.(\\d+))?' $version)
+    or set -- v 3 4 0
+
+    # Get the command line data
+    set -l -- command_line (commandline)
+    set -l -- cursor_line (commandline --line)
+
+    # Set the history list command
+    set -l -- FZF_CTRL_R_COMMAND 'builtin history --null' \
+      '--show-time=(set_color $fish_color_comment 2>/dev/null; or set_color normal)"%F %T%t%s%t"(set_color normal)'
+
+    # Fish 4.3.3+: Enable syntax highlighting colors of commands in history list
+    test "$v[1]" -gt 4 -o \( "$v[1]" -eq 4 -a \( "$v[2]" -gt 3 -o \( "$v[2]" -eq 3 -a -n "$v[3]" -a "$v[3]" -ge 3 \) \) \)
+    and set -a -- FZF_CTRL_R_COMMAND '--color=always'
+
+    # The name of the main function will be used as prefix for the functions
+    # that are going to be run in a subshell by fzf.
+    set -l -- f (status function)
+
+    # Output the optimal value of `with-nth` according to the available columns
+    function $f.with_nth
+      set -l -- columns (string match -r -- '^\\d+$' "$FZF_COLUMNS")
+      or set -- columns $COLUMNS
+
+      if test "$columns" -gt 120
+        echo -- 1,3..
+      else if test "$columns" -gt 100
+        echo -- 2..
+      else
+        echo -- 3..
+      end
+    end
+
+    # Output the show or hide preview option, according to the terminal size,
+    # the type of highlighted command, and selection count.
+    function $f.transform_preview
+      switch $FZF_WITH_NTH;
+        case 1,3..; set -f -- hidden_columns 8
+        case 2..; set -f -- hidden_columns 16
+        case 3..; set -f -- hidden_columns 28
+        case '*'; return 1
+      end
+
+      set -l -- command_length (math (string length -- $FZF_CURRENT_ITEM) - $hidden_columns)
+      set -l -- command_count (string collect -- $FZF_CURRENT_ITEM | fish_indent | count)
+
+      if test "$FZF_COLUMNS" -gt 88 -a \( "$FZF_SELECT_COUNT" -gt 0 -o \( -z "$FZF_WRAP" -a $command_length -gt $FZF_COLUMNS \) -o $command_count -gt 1 \)
+        echo show-preview
+      else
+        echo hide-preview
+      end
+    end
+
+    # Preview the selected and/or highlighted commands, using syntax
+    # highlighting colors that are passed as arguments.
+    function $f.preview -a fzf_file
+      for fish_color in $argv[2..]
+        set -g -- (string split -- \t $fish_color)
+      end
+
+      set -l -- indent_opt '--ansi'
+      string match -q -- '3.*' $version
+      or set -a -- indent_opt '--only-indent'
+
+      if test "$FZF_SELECT_COUNT" -gt 0
+        string split0 <$fzf_file | fish_indent $indent_opt
+        echo -n \n
+      end
+
+      string replace -r -- '\\t\\d+\\t' '\\n' \#\ $FZF_CURRENT_ITEM | fish_indent $indent_opt[1]
+    end
+
+    # The arguments for the preview function, containing the currently defined
+    # fish color variables of the active shell session.
+    set -l -- preview_color_args (
+      for i in (set -n | string match 'fish_color_*')
+        string join -- \t $i $$i | string escape -n
+      end
+    )
+
+    # The number of prepended wrap sign tabs, and initial value of `with-nth`
+    set -l -- with_nth ($f.with_nth)
+    switch $with_nth;
+      case 1,3..; set -f -- wrap_tabs \t\t\t\t\t
+      case 2..; set -f -- wrap_tabs \t\t\t
+      case 3..; set -f -- wrap_tabs
+    end
+
+    # Store the definitions of subshell functions, so that they can be made
+    # available when fzf executes shell commands, and then erase them.
+    set -l -- subshell_functions (string escape -n -- (functions (functions | string match -- "$f.*") | string collect))
+    functions --erase (functions | string match -- "$f.*")
+
+    # Create local copy for prepending extra options
+    set -la -- FZF_CTRL_R_OPTS
+
+    # Set prefix transform on resize unless `with-nth` is set by user
+    string match -qr -- '--with-nth[= ]' "$FZF_CTRL_R_OPTS"
+    or set -p -- FZF_CTRL_R_OPTS "--bind='resize:+transform-with-nth($f.with_nth)'"
+
+    # Set preview options unless a preview command is already set by user
+    string match -qr -- '--preview[= ]' "$FZF_CTRL_R_OPTS"
+    or set -p -- FZF_CTRL_R_OPTS \
+      "--bind='focus,multi,resize:bg-transform:$f.transform_preview'" \
+      "--preview='$f.preview {+sf3..} $preview_color_args'" \
+      "--preview-window='right,50%,wrap-word,follow,info,hidden'"
+
+    # Create temporary files for storing commands selected for deletion, and
+    # for flagging the reformat action.
+    set -l -- delete_file (mktemp); or return 1
+    set -l -- no_reformat_flag (mktemp); or return 1
+
+    # Finalize fzf options
+    set -lx -- FZR_DEFAULT_OPTS (__fzf_defaults '' \
+      "--with-nth=$with_nth --nth=3..,.. --scheme=history --multi --no-multi-line" \
+      "--no-wrap --wrap-sign='$wrap_tabs↳ ' --preview-wrap-sign='↳ ' --freeze-left=1" \
+      '--bind="alt-t:change-with-nth(1,3..|3..|2..)"' \
+      "--bind='alt-enter:execute-silent(unlink -- $no_reformat_flag &>/dev/null)+accept'" \
+      "--bind='shift-delete:execute-silent(cat {+sf3..} >>$delete_file)+exclude-multi'" \
+      "--bind=ctrl-r:toggle-sort,alt-r:toggle-raw --highlight-line $FZF_CTRL_R_OPTS" \
+      '--accept-nth=3.. --delimiter="\t" --tabstop=4 --ansi --read0 --print0' \
+      '--with-shell='(string escape -n -- (status fish-path)" -C $subshell_functions -c"))
+
+    # Options file is already processed by __fzf_defaults
+    set -lx FZR_DEFAULT_OPTS_FILE ''
+
+    # Run fzf
+    set -l -- fzf_query (string escape -n -- $command_line[$cursor_line])
+    set -l -- result (eval $FZF_CTRL_R_COMMAND \| fzr --query=$fzf_query | string split0 | string collect)
+
+    # Process commands marked for deletion
+    if test -s "$delete_file"
+      builtin history delete -Ce -- (string split0 <$delete_file)
+      builtin history save
+    end
+    unlink -- $delete_file &>/dev/null
+
+    # Insert selected commands to command line
+    if test -n "$result"
+      test -O "$no_reformat_flag"
+      or set -- result (printf '%s' $result | fish_indent -i | string collect)
+
+      set -- command_line[$cursor_line] "$result"
+      commandline -- $command_line[..$cursor_line]
+
+      string match -q -- $cursor_line (count $command_line)
+      or commandline -a -- '' $command_line[(math $cursor_line + 1)..]
+    end
+    unlink -- $no_reformat_flag &>/dev/null
+
+    # Repaint the command line
+    commandline -f repaint
+  end
+
+  function fzf-cd-widget -d "Change directory"
+    set -l commandline (__fzf_parse_commandline)
+    set -l dir $commandline[1]
+    set -l fzf_query $commandline[2]
+    set -l prefix $commandline[3]
+
+    set -lx FZR_DEFAULT_OPTS (__fzf_defaults \
+      "--reverse --walker=dir,follow,hidden --scheme=path" \
+      "$FZF_ALT_C_OPTS --no-multi --print0")
+
+    set -lx FZR_DEFAULT_OPTS_FILE ''
+    set -lx FZR_DEFAULT_COMMAND ''
+
+    if test -n "$FZF_ALT_C_COMMAND"
+      set -f result (eval $FZF_ALT_C_COMMAND \| fzr --query=$fzf_query | string split0)
+    else
+      set -f result (eval fzr --walker-root=$dir --query=$fzf_query | string split0)
+    end
+
+    if test -n "$result"
+      echo -n \n
+      cd -- $result
+      and commandline -rt -- $prefix
+      string repeat -Nn (fish_prompt | count) \n
+    end
+
+    commandline -f repaint
+  end
+
+  if not set -q FZF_CTRL_R_COMMAND; or test -n "$FZF_CTRL_R_COMMAND"
+    if test -n "$FZF_CTRL_R_COMMAND"
+      echo "warning: FZF_CTRL_R_COMMAND is set to a custom command, but custom commands are not yet supported for CTRL-R" >&2
+    end
+    bind \cr fzf-history-widget
+    bind -M insert \cr fzf-history-widget
+  end
+
+  if not set -q FZF_CTRL_T_COMMAND; or test -n "$FZF_CTRL_T_COMMAND"
+    bind \ct fzf-file-widget
+    bind -M insert \ct fzf-file-widget
+  end
+
+  if not set -q FZF_ALT_C_COMMAND; or test -n "$FZF_ALT_C_COMMAND"
+    bind \ec fzf-cd-widget
+    bind -M insert \ec fzf-cd-widget
+  end
+
+end
+
+# Run setup
+fzf_key_bindings

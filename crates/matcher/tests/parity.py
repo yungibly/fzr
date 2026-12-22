@@ -5,8 +5,9 @@
     parity.py --fzf FZF --filter target/release/examples/filter [--paths LIST]
 
 Exits with 1 if any output differs, and prints the commands to reproduce the
-differences. `--record DIR` instead writes the cases that `cargo test` checks,
-with fzf's answers.
+differences. `--positions FZF` also compares what is highlighted, for which it
+needs an fzf built with tests/tools/positions.go. `--record DIR` instead writes
+the cases that `cargo test` checks, with the answers of both.
 """
 import argparse
 import concurrent.futures
@@ -162,8 +163,8 @@ def options(r, name):
     return o
 
 
-def run(command, text):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FZF")}
+def run(command, text, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FZF")} | extra
     p = subprocess.run(command, input=text, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
     return p.returncode, p.stdout, p.stderr
 
@@ -180,11 +181,13 @@ def record(args, r):
             o = [x for x in options(r, name) if not x.startswith(("--with-nth", "--accept-nth"))] + ["--filter=" + query(r, lines)]
             if any(c in x for x in o for c in "\t\n\r\0") or not all(x.isprintable() or "\u00a0" <= x for x in o):
                 continue
-            code, out, err = run([args.fzf, *o, "--accept-nth={n}"], text)
+            code, out, _ = run([args.fzf, *o, "--accept-nth={n}"], text)
             # Mostly cases with an answer.
             if code > 1 or code == 1 and r.random() < .9:
                 continue
-            cases.append("\t".join([name, *o, "=" + out.decode().replace("\n", " ").strip()]))
+            lit = run([args.positions, *o], text, FZF_POSITIONS="1")[1].decode()
+            lit = ";".join(l.replace(" ", ":") for l in lit.splitlines()[:5])
+            cases.append("\t".join([name, *o, out.decode().replace("\n", " ").strip(), lit]))
             n += 1
     with open(os.path.join(args.record, "cases.tsv"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(cases) + "\n")
@@ -194,6 +197,7 @@ def record(args, r):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--fzf", default="fzf")
+    p.add_argument("--positions", metavar="FZF", help="an fzf that can print positions")
     p.add_argument("--filter", help="the example binary")
     p.add_argument("--paths", help="a file with real paths to take samples from")
     p.add_argument("--cases", type=int, default=2000)
@@ -213,7 +217,11 @@ def main():
             want = run([args.fzf, *o], text)
             if want[0] > 1:
                 return case, None, want
-            return case, run([args.filter, f"--chunk={chunk}", *o, file], b""), want
+            got = run([args.filter, f"--chunk={chunk}", *o, file], b"")
+            if args.positions and got[:2] == want[:2] and not any(x.startswith("--with-nth") for x in o):
+                want = run([args.positions, *o], text, FZF_POSITIONS="1")
+                got = run([args.filter, "--positions", *o, file], b"")
+            return case, got, want
 
         batch = 0
         while checked < args.cases:
@@ -234,7 +242,7 @@ def main():
                 rejected += got is None
                 if got is None:
                     continue
-                matched += want[0] == 0
+                matched += want[1] != b""
                 if got[:2] != want[:2]:
                     failed += 1
                     if failed <= 20:

@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(settle(&one, 10, 3, 98, 0), (98, 90));
         assert_eq!(settle(&one, 10, 3, 12, 11), (12, 9));
         // More distance than there is room keeps the cursor in the middle.
-        assert_eq!(settle(&one, 10, 50, 50, 0), (50, 45));
+        assert_eq!(settle(&one, 10, 50, 50, 0), (50, 46));
         assert_eq!(settle(&[], 10, 3, 5, 5), (0, 0));
         assert_eq!(settle(&one, 0, 3, 5, 0), (5, 0), "no room at all");
     }

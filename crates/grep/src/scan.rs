@@ -259,8 +259,26 @@ mod x86 {
             }
         };
     }
-    vector!(__m128i, 16, _mm_loadu_si128, _mm_set1_epi8, _mm_or_si128, _mm_and_si128, _mm_cmpeq_epi8, _mm_movemask_epi8);
-    vector!(__m256i, 32, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_or_si256, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_movemask_epi8);
+    vector!(
+        __m128i,
+        16,
+        _mm_loadu_si128,
+        _mm_set1_epi8,
+        _mm_or_si128,
+        _mm_and_si128,
+        _mm_cmpeq_epi8,
+        _mm_movemask_epi8
+    );
+    vector!(
+        __m256i,
+        32,
+        _mm256_loadu_si256,
+        _mm256_set1_epi8,
+        _mm256_or_si256,
+        _mm256_and_si256,
+        _mm256_cmpeq_epi8,
+        _mm256_movemask_epi8
+    );
 }
 
 #[cfg(target_arch = "aarch64")]

@@ -81,16 +81,20 @@ pub fn kill_group(child: &Child) {
 
 /// Waits for a child that others may signal in the meantime.
 pub fn wait(slot: &Mutex<Option<Child>>) -> Option<ExitStatus> {
+    let id = slot.lock().unwrap().as_ref()?.id();
     loop {
-        let mut child = slot.lock().unwrap();
-        let status = child.as_mut()?.try_wait();
-        if !matches!(status, Ok(None)) {
-            *child = None;
-            return status.ok().flatten();
+        // SAFETY: an all-zero siginfo_t is valid, and it is writable.
+        let result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, id as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        if result == 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break;
         }
-        drop(child);
-        std::thread::sleep(Duration::from_millis(5));
     }
+    // It has ended, but its id stays taken until here, so nobody can have
+    // signalled another process.
+    slot.lock().unwrap().take()?.wait().ok()
 }
 
 /// Waits until there is something to read, or an end or error to find out about.

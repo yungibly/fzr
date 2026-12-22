@@ -56,13 +56,16 @@ impl Memo {
             .filter(|(rel, _)| *rel != Relation::Unrelated)
             .collect();
         // Longer literals match fewer lines.
-        v.sort_by_key(|(rel, e)| (*rel, std::cmp::Reverse(e.plan.literal.as_ref().map(|l| l.len()))));
+        v.sort_by_key(|(rel, e)| {
+            (*rel, std::cmp::Reverse(e.plan.literal.as_ref().map(|l| l.len())))
+        });
         v.truncate(4);
         Bases(v)
     }
 
     pub fn add(&mut self, entry: Entry) {
-        if let Some(i) = self.0.iter().position(|e| entry.plan.relation(&e.plan) == Relation::Same) {
+        if let Some(i) = self.0.iter().position(|e| entry.plan.relation(&e.plan) == Relation::Same)
+        {
             let old = self.0.remove(i);
             if old.covered > entry.covered {
                 return self.0.push(old);

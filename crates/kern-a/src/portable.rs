@@ -201,12 +201,12 @@ impl Simd for Portable {
     #[inline(always)]
     unsafe fn prefetch(_: *const u8) {}
     #[inline(always)]
-    unsafe fn transpose(text: *const u8, rows: &[u32; MAX_LANES], out: &mut [A; BLOCK]) {
-        for (i, &row) in rows[..N].iter().enumerate() {
-            let r = unsafe { text.add(row as usize).cast::<[u8; BLOCK]>().read() };
-            for c in 0..BLOCK {
-                out[c].0[i] = r[c];
-            }
-        }
+    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> A {
+        A(unsafe { text.add(rows[i] as usize).cast::<[u8; N]>().read() })
+    }
+    #[inline(always)]
+    unsafe fn interleave(a: A, b: A) -> (A, A) {
+        let pair = |i: usize| if i % 2 == 0 { a.0[i / 2] } else { b.0[i / 2] };
+        (A(std::array::from_fn(pair)), A(std::array::from_fn(|i| pair(i + N))))
     }
 }

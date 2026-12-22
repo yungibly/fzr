@@ -18,7 +18,7 @@ const WINDOW: usize = 512;
 /// A window that already holds enough stops growing at this many bytes.
 const ENOUGH: usize = 256 << 10;
 /// Bytes read for one window. Reached only by lines of many megabytes.
-const BUDGET: u64 = 32 << 20;
+const BUDGET: u64 = 8 << 20;
 /// How far back to go for certainty about the state at a line. Beyond it, a
 /// guess is made from `RUN_UP` bytes.
 const LOOK_BACK: u64 = 2 << 20;
@@ -135,6 +135,12 @@ impl Facts {
         }
         self.remember(&new);
         Ok(true)
+    }
+
+    /// The offset of the last mark up to `line`.
+    fn near(&self, line: usize) -> u64 {
+        let marks = self.marks();
+        marks[marks.partition_point(|m| m.line <= line).saturating_sub(1)].offset
     }
 
     /// Where to start reading so as to know the state at `line`, and whether
@@ -326,14 +332,18 @@ impl Loader {
                 to_end = true;
             }
         }
-        let first = visible.start.saturating_sub(WINDOW / 2);
+        let mut first = visible.start.saturating_sub(WINDOW / 2);
+        if facts.near(visible.start) - facts.near(first) > BUDGET / 4 {
+            // Lines so long that the way to the visible ones is too far.
+            first = visible.start;
+        }
         let enough = visible.end.saturating_add(2 * self.margin());
         // A file that grows may have more lines by now than were counted.
         let last = if to_end { usize::MAX } else { enough.max(first + WINDOW) };
 
         let (from, sure) = facts.before(first);
         let head = if from.line == 0 { head } else { Vec::new() };
-        let mut lines = Lines::new(source, from.offset, head, BUDGET, cancel);
+        let mut lines = Lines::new(source, from.offset, head, BUDGET, facts.size, cancel);
         let middle = || Carry { state: facts.lang.map_or(State::default(), Lang::middle), ..Carry::default() };
         let mut carry = from.carry.unwrap_or_else(middle);
         let mut number = from.line;
@@ -412,6 +422,8 @@ impl Loader {
             number += 1;
         };
         facts.remember(&marks);
+        // The budget may have run out within the very last line.
+        let truncated = truncated && facts.total() != Some(number);
         let first = first.min(number);
         Ok(Some(Doc {
             focus: focus.filter(|n| (first..number).contains(n)).map(|n| n - first),

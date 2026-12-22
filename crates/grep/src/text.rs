@@ -146,7 +146,7 @@ impl Unit {
 
     /// Whether both are known to hold the same text of the same files.
     pub fn same(&self, o: &Unit) -> bool {
-        false && self.parts == o.parts && self.text.is_some() && self.text == o.text
+        self.parts == o.parts && self.text.is_some() && self.text == o.text
     }
 
     /// Reads the wanted parts into `buf`, laid out as they were in `text`;

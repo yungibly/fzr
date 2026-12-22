@@ -205,9 +205,11 @@ impl Slot {
             let run: Vec<u32> = (file as u32..end as u32).collect();
             // Often the contents turn out to be the same after all. Results
             // from the old unit then stay where they are.
-            units.extend(self.read(ctx, cancel, &run, &mut stamps)?.into_iter().map(|new| {
-                old.units.iter().find(|u| u.same(&new)).cloned().unwrap_or(new)
-            }));
+            units.extend(
+                self.read(ctx, cancel, &run, &mut stamps)?
+                    .into_iter()
+                    .map(|new| old.units.iter().find(|u| u.same(&new)).cloned().unwrap_or(new)),
+            );
             file = end;
         }
         units.extend(kept.map(|(u, _)| u.clone()));
@@ -239,10 +241,7 @@ impl Slot {
 
     /// Whoever holds the lock may be reading a large file, so waiting for it
     /// has to end when `cancel` does.
-    fn lock(
-        &self,
-        cancel: &Cancel,
-    ) -> Option<std::sync::MutexGuard<'_, Option<Arc<Loaded>>>> {
+    fn lock(&self, cancel: &Cancel) -> Option<std::sync::MutexGuard<'_, Option<Arc<Loaded>>>> {
         loop {
             match self.loaded.try_lock() {
                 Ok(g) => return Some(g),

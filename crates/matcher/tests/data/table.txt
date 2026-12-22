@@ -1,0 +1,72 @@
+utils  CAFÉ  333  linux
+CAFÉ
+ÜBER  include  __init__.py  mod.rs  __init__.py
+.config	asm-generic	fooBar	1	1	Café	Über
+docs:util:FooBarBaz
+HTTPServer
+
+foo_bar,string.h,333,333
+v1 : c : naïve : mod.rs
+lib : LICENSE : __init__.py : include : core
+kernel  config  fooBar  node_modules
+über
+Ångström,__init__.py
+café:foo:22:fooBar
+Café,core,api
+c : foo : string.h : x86_64 : README.md : asm-generic : LICENSE
+parseJSON,string.h,Café,über
+1 : fooBar
+c docs 333 x86_64 café
+asm-generic	.config	b	util
+src:lib:index:main:string.h:a:Café
+bar:asm-generic:Cargo.toml:README.md:README.md
+foo  v1
+asm-generic
+core:333:Über
+a::ÜBER
+22
+main::Café::bar::::FooBarBaz::Cargo.toml
+linux:api:.git:foo:baz:foo_bar
+src	src	LICENSE	café	node_modules	Ångström
+Über  a  src  mod.rs  v1
+foo-bar lib kernel config
+
+Ångström:foo_bar:333:net:drivers
+über src 22
+
+1:core:c:asm-generic:__init__.py
+1::a::config::straße::.config::über
+.config Café test utils
+mod.rs:index
+x86_64
+foo_bar	CAFÉ
+café : string.h : v2.10 : parseJSON : .git
+util:main:tests:333
+drivers::FooBarBaz::parseJSON::ÜBER::src
+LICENSE:café:1:node_modules
+api config ÜBER util Ångström foo_bar
+
+Ångström:drivers:test
+docs,include
+
+include
+lib:parseJSON:22:FooBarBaz:straße:v1:kernel
+README.md : fooBar
+tests:ÜBER
+include
+.config : .git : ÜBER : api
+linux:straße
+
+
+node_modules::über::string.h::foo-bar
+config  straße  CAFÉ  .config  baz
+parseJSON::fooBar::b::kernel::Cargo.toml
+index:.config:main
+tests,test,linux,lib,v1,bar
+
+index	straße
+kernel,lib,tests,mod.rs,index
+a  config
+string.h
+__init__.py
+Über	foo

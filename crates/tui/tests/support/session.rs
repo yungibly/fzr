@@ -232,9 +232,8 @@ pub fn shell(args: &[String]) {
     let fd = tty.as_raw_fd();
     let original = mode(fd);
     let restored = || {
-        let now = mode(fd);
-        let same = (now.c_lflag, now.c_iflag, now.c_oflag, now.c_cc) == (original.c_lflag, original.c_iflag, original.c_oflag, original.c_cc);
-        if same { "restored" } else { "NOT restored" }
+        let flags = |t: libc::termios| (t.c_lflag, t.c_iflag, t.c_oflag, t.c_cc);
+        if flags(mode(fd)) == flags(original) { "restored" } else { "NOT restored" }
     };
     // Raw output, as the text says where the lines end.
     tty.write_all(args[1].as_bytes()).unwrap();
@@ -251,6 +250,8 @@ pub fn shell(args: &[String]) {
             Ok(())
         });
     }
+    // `Child` cannot wait for a stop, so `waitpid` does it.
+    #[allow(clippy::zombie_processes)]
     let app = command.spawn().unwrap();
     let pid = app.id() as libc::pid_t;
     println!("pid {pid}");

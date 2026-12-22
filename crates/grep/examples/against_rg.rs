@@ -86,8 +86,18 @@ fn check(s: &GrepSession, dir: &str, q: &str, o: &GrepOptions) -> bool {
     let good = stats.matches == ours.len()
         && ours.len() == theirs.len()
         && ours.iter().zip(&theirs).all(|(a, b)| same(a, b));
-    let flags = format!("{:?}{}{}", o.case, if o.word { " word" } else { "" }, if o.regex { " regex" } else { "" });
-    println!("{} {q:24} {flags:16} {:>8} {:>8}", if good { "ok  " } else { "DIFF" }, ours.len(), theirs.len());
+    let flags = format!(
+        "{:?}{}{}",
+        o.case,
+        if o.word { " word" } else { "" },
+        if o.regex { " regex" } else { "" }
+    );
+    println!(
+        "{} {q:24} {flags:16} {:>8} {:>8}",
+        if good { "ok  " } else { "DIFF" },
+        ours.len(),
+        theirs.len()
+    );
     if !good {
         let first = ours.iter().zip(&theirs).position(|(a, b)| !same(a, b));
         let i = first.unwrap_or(ours.len().min(theirs.len()));
@@ -174,7 +184,8 @@ fn main() {
         for q in &queries {
             for case in [Case::Smart, Case::Ignore, Case::Respect] {
                 for word in [false, true] {
-                    good &= check(&session, &dir, q, &GrepOptions { case, word, ..literal.clone() });
+                    good &=
+                        check(&session, &dir, q, &GrepOptions { case, word, ..literal.clone() });
                 }
             }
             good &= check(&session, &dir, &regex_escape(q), &regex);
@@ -186,13 +197,20 @@ fn main() {
         std::process::exit(!good as i32);
     }
 
-    println!("{:26} {:>9} {:>8} {:>8} {:>8} | {:>8}", "query", "matches", "first", "all", "checked", "rg");
+    println!(
+        "{:26} {:>9} {:>8} {:>8} {:>8} | {:>8}",
+        "query", "matches", "first", "all", "checked", "rg"
+    );
     let cases = queries.iter().map(|q| (*q, &literal)).chain(REGEXES.iter().map(|q| (*q, &regex)));
     for (q, o) in cases {
         for (end, _) in q.char_indices().skip(1).chain([(q.len(), ' ')]) {
             let typed = &q[..end];
             let probe = GrepOptions { regex: o.regex, ..GrepOptions::default() };
-            if o.regex && session.search(typed, &probe, &Store::default(), &pre_cancelled(), &|| ()).is_err() {
+            if o.regex
+                && session
+                    .search(typed, &probe, &Store::default(), &pre_cancelled(), &|| ())
+                    .is_err()
+            {
                 println!("{typed:26} (not a regex yet)");
                 continue;
             }
@@ -220,5 +238,7 @@ fn pre_cancelled() -> Cancel {
 }
 
 fn regex_escape(q: &str) -> String {
-    q.chars().flat_map(|c| (!c.is_alphanumeric() && c != ' ').then_some('\\').into_iter().chain([c])).collect()
+    q.chars()
+        .flat_map(|c| (!c.is_alphanumeric() && c != ' ').then_some('\\').into_iter().chain([c]))
+        .collect()
 }

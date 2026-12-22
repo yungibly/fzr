@@ -93,6 +93,8 @@ pub(crate) struct Lines<'a> {
     ended: bool,
     /// How many more bytes may be read.
     budget: u64,
+    /// Size of the source, as far as it is known.
+    size: u64,
     /// The start of a line that is too long for `buf`.
     long: Vec<u8>,
 }
@@ -114,8 +116,16 @@ pub(crate) enum At {
 impl<'a> Lines<'a> {
     /// Starts at `offset`, which must be the start of a line. `head`, if not
     /// empty, is what the source holds there.
-    pub fn new(source: &'a Source, offset: u64, head: Vec<u8>, budget: u64, cancel: &'a Cancel) -> Self {
-        Lines { source, cancel, buf: head, base: offset, pos: 0, ended: false, budget, long: Vec::new() }
+    pub fn new(
+        source: &'a Source,
+        offset: u64,
+        head: Vec<u8>,
+        budget: u64,
+        size: u64,
+        cancel: &'a Cancel,
+    ) -> Self {
+        let long = Vec::new();
+        Lines { source, cancel, buf: head, base: offset, pos: 0, ended: false, budget, size, long }
     }
 
     /// Offset of the next line.
@@ -184,8 +194,13 @@ impl<'a> Lines<'a> {
             }
             hidden += (self.buf.len() - self.pos) as u64;
             self.pos = self.buf.len();
-            // Out of budget, this line is still worth returning.
-            if self.ended || !self.fill()? {
+            if self.ended {
+                break;
+            }
+            if !self.fill()? {
+                // This line is still worth returning. Most likely it is all
+                // there is: files of one line are what gets this far.
+                hidden += self.size.saturating_sub(self.offset());
                 break;
             }
         }

@@ -131,7 +131,7 @@ fn damaged_files_do_no_harm() {
     let file = t.saved_files().remove(0);
     let good = fs::read(&file).unwrap();
     let mut rng = Rng::new(1);
-    let mut check = |bytes: &[u8], what: String| {
+    let check = |bytes: &[u8], what: String| {
         fs::write(&file, bytes).unwrap();
         let (got, stats) = run(&opts, &t.caching());
         assert_eq!(got, want, "{what}");
