@@ -24,11 +24,17 @@ fn rd4(b: &[u8], i: usize) -> u64 {
 
 #[inline]
 pub fn hash(b: &[u8]) -> u64 {
+    keyed(b, K1)
+}
+
+/// Whoever knows `key` can make any number of names with the same hash.
+#[inline(always)]
+pub fn keyed(b: &[u8], key: u64) -> u64 {
     let n = b.len();
     let mut h = n as u64 ^ K0;
     let mut i = 0;
     while n - i > 16 {
-        h = fold(rd8(b, i) ^ K1, rd8(b, i + 8) ^ h);
+        h = fold(rd8(b, i) ^ key, rd8(b, i + 8) ^ h);
         i += 16;
     }
     let (x, y) = if n >= 16 {
@@ -42,7 +48,7 @@ pub fn hash(b: &[u8]) -> u64 {
     } else {
         (0, 0)
     };
-    fold(fold(x ^ K1, y ^ h) ^ K0, K2)
+    fold(fold(x ^ key, y ^ h) ^ K0, K2)
 }
 
 /// Combines hashes; order matters.
