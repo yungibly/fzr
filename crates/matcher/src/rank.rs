@@ -236,6 +236,10 @@ impl Histogram {
         }
         part.scores.iter().for_each(|&s| self.0[s as usize] += 1);
     }
+    /// Undoes `add`.
+    pub fn remove(&mut self, part: &Part) {
+        part.scores.iter().for_each(|&s| self.0[s as usize] -= 1);
+    }
     pub fn merge(&mut self, other: &Histogram) {
         if self.0.len() < other.0.len() {
             self.0.resize(other.0.len(), 0);
@@ -282,7 +286,7 @@ pub fn best(
         best.bound = best.bound.min(bound);
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
             let chunk = &m.chunks[c];
-            let (mut aligned, mut stopped) = (0, false);
+            let mut stopped = false;
             m.parts[c].for_each(|item, score| {
                 if score < cutoff || score_key(score) >= best.bound || stopped {
                     return;
@@ -294,8 +298,7 @@ pub fn best(
                     if score_key(score) | floor << 32 | tie >= best.bound {
                         return;
                     }
-                    aligned += 1;
-                    stopped = aligned % 64 == 0 && cancel.is_cancelled();
+                    stopped = cancel.is_cancelled();
                 }
                 let criteria = m.query.tiebreak(chunk, item, scratch) as Key;
                 best.push(score_key(score) | criteria << 32 | tie);

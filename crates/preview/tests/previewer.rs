@@ -210,7 +210,7 @@ fn unreadable_files_say_so() {
     }
     let rig = Rig::new("unreadable");
     let r = rig.file("secret", "x");
-    fs::set_permissions(&r.path, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&r.path, fs::Permissions::from_mode(0o000)).unwrap();
     let doc = rig.show(&r);
     assert_eq!((doc.kind, texts(&doc)), (Kind::Error, vec!["permission denied"]));
 }
@@ -303,6 +303,24 @@ fn long_lines_are_cut() {
     assert!(doc.lines[3].text.ends_with("z \u{2026} 1 B more"));
 }
 
+/// Lines are cut at the same place whether or not their end is already in
+/// memory, and what is cut off does not colour the lines after it.
+#[test]
+fn a_long_line_does_not_disturb_the_next() {
+    let rig = Rig::new("long-between");
+    for len in [15_000, 30_000, 60_000, 2_000_000] {
+        // The string closes after what is read of the line.
+        let text = format!("let a = \"{}\"; /* b */\nlet c = 1;\n/* d\n{}\nstill */ let e;\n", "x".repeat(len), "y".repeat(len));
+        let doc = rig.show(&rig.file("a.rs", text));
+        let theme = Theme::default();
+        assert_eq!(doc.lines.len(), 5, "{len}");
+        assert!(doc.lines[0].text.ends_with(" more"));
+        for (line, class) in [(1, Class::Keyword), (2, Class::Comment), (3, Class::Comment), (4, Class::Comment)] {
+            assert_eq!(style_at(&doc, line, 0), theme.style(class), "{len}, line {line}");
+        }
+    }
+}
+
 #[test]
 fn windows_reach_lines_beyond_many_long_ones() {
     let rig = Rig::new("many-long");
@@ -316,6 +334,13 @@ fn windows_reach_lines_beyond_many_long_ones() {
     assert!(doc.line(35).unwrap().text.starts_with("35 x"));
     let doc = rig.show(&Request { line: Some(39), ..r });
     assert!(doc.lines[doc.focus.unwrap()].text.starts_with("38 x"));
+
+    // One line that is too long to look for its end.
+    let r = rig.file("one.txt", "y".repeat(20 << 20));
+    assert!(rig.show(&r).lines[0].text.ends_with("y \u{2026} 20 MB more"));
+    rig.previewer.scroll(&r, usize::MAX - 50..usize::MAX);
+    let doc = rig.until(&r, |d| !d.truncated);
+    assert_eq!((doc.total(), doc.lines.len()), (Some(1), 1));
 }
 
 #[test]

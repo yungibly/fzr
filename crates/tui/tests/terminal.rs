@@ -368,6 +368,15 @@ fn zoom() {
     s.type_keys("\r");
     s.finish("exit 0");
     assert_eq!(s.term.text(), ["one", "two", "$ app", "[stopped]", "$"]);
+
+    // Where the cursor was on the alternate screen says nothing about the area.
+    let mut s = start("6,cursor-last");
+    s.until_drawn();
+    s.type_keys("\x1bOR");
+    s.until("the cursor", |s| s.term.alternate() && s.term.y == 23);
+    s.type_keys("\r");
+    s.finish("exit 0");
+    assert_eq!(s.term.text(), ["one", "two", "$ app", "$"]);
 }
 
 fn another_program_gets_the_terminal() {
@@ -574,7 +583,7 @@ fn tmux_shows_the_same() {
                 // Whatever the key does is done when its last report is in.
                 s.until_line(if *name == "Enter" { "all ended" } else { "drawn" });
                 s.pump_for(Duration::from_millis(20));
-                        real.compare(&mut s, &format!("{app}, after {name}"));
+                real.compare(&mut s, &format!("{app}, after {name}"));
             }
         }
     }

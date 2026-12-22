@@ -77,7 +77,7 @@ impl Source {
     }
 }
 
-/// Lines longer than this are not read whole.
+/// Only this much is returned of longer lines.
 pub(crate) const LONG: usize = 16 << 10;
 const FIRST_BLOCK: usize = 32 << 10;
 const BLOCK: usize = 256 << 10;
@@ -145,9 +145,10 @@ impl<'a> Lines<'a> {
         loop {
             if let Some(n) = memchr(b'\n', &self.buf[scanned..]) {
                 let end = scanned + n;
-                let at = At::Buffer(self.pos..end);
+                let shown = end.min(self.pos + LONG);
+                let at = At::Buffer(self.pos..shown);
                 self.pos = end + 1;
-                return Ok(Next::Line { at, hidden: 0 });
+                return Ok(Next::Line { at, hidden: (end - shown) as u64 });
             }
             if self.ended {
                 let at = At::Buffer(self.pos..self.buf.len());

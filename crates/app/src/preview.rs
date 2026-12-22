@@ -5,6 +5,7 @@ use crate::exec::{Shell, TempFile, kill_group, readable, wait};
 use crate::layout::Rect;
 use crate::list::scrollbar;
 use crate::options::{Options, PreviewCommand, PreviewWindow};
+use crate::render::{SPINNER_PACE, spinner};
 use crate::text::{clusters, fit, width};
 use crate::theme::{Pair, Palette};
 use fzr_core::{Attr, Color, Style};
@@ -24,6 +25,8 @@ use std::time::{Duration, Instant};
 const PARTIAL: Duration = Duration::from_millis(100);
 /// How long nothing happens before the window says so.
 const LOADING: Duration = Duration::from_millis(500);
+/// How long a command may run before a spinner tells that there is more to come.
+const SPINNING: Duration = Duration::from_millis(200);
 /// Least time between wakes caused by a command's output.
 const PACE: Duration = Duration::from_millis(30);
 /// Clears the screen; programs that redraw themselves use it.
@@ -157,7 +160,8 @@ impl LineReader<'_> {
 
 enum Body {
     Empty,
-    Command(Run),
+    /// The command and when it was started.
+    Command(Run, Instant),
     File(Request, Arc<Doc>),
 }
 
@@ -181,6 +185,7 @@ pub struct Preview {
     /// `preview(…)` shows its output even in a hidden window.
     pub forced: bool,
     tabstop: usize,
+    unicode: bool,
     colored: bool,
     previewer: Option<Previewer>,
     body: Body,
@@ -203,6 +208,7 @@ impl Preview {
             initial: o.preview_window.clone(),
             forced: false,
             tabstop: o.tabstop,
+            unicode: o.unicode,
             colored: o.base_theme.as_ref().is_none_or(|t| t.colored),
             previewer: None,
             body: Body::Empty,
@@ -216,10 +222,7 @@ impl Preview {
 
     /// Runs a command and shows its output when there is some.
     pub fn run(&mut self, shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, offset: usize, wake: Wake) {
-        self.pending = None;
-        if let Body::Command(run) = &self.body {
-            run.stop();
-        }
+        self.cancel();
         let run = Run::start(shell, line, env, files, self.tabstop, wake);
         self.pending = Some(Pending { since: Instant::now(), offset: Some(offset), next: Next::Command(run) });
     }
@@ -246,7 +249,7 @@ impl Preview {
     /// Stops what is running, but keeps what is shown.
     pub fn cancel(&mut self) {
         self.pending = None;
-        if let Body::Command(run) = &self.body {
+        if let Body::Command(run, _) = &self.body {
             run.stop();
         }
     }
@@ -268,12 +271,12 @@ impl Preview {
         });
         let height = area.h.max(0) as usize;
         if ready {
-            let Pending { offset, next, .. } = self.pending.take().expect("something is ready");
+            let Pending { since, offset, next } = self.pending.take().expect("something is ready");
             self.cleared = 0;
             self.follow = window.follow.then_some(true);
             self.offset = offset.unwrap_or(0);
             match next {
-                Next::Command(run) => self.body = Body::Command(run),
+                Next::Command(run) => self.body = Body::Command(run, since),
                 Next::File(request) => {
                     let doc = self.previewer.as_ref().and_then(|v| v.get(&request)).unwrap_or_default();
                     if let (None, Some(focus)) = (offset, doc.focus) {
@@ -285,7 +288,7 @@ impl Preview {
         }
         match &mut self.body {
             Body::Empty => {}
-            Body::Command(run) => {
+            Body::Command(run, _) => {
                 let cleared = run.output.lock().unwrap().cleared;
                 if cleared != self.cleared {
                     self.cleared = cleared;
@@ -310,16 +313,29 @@ impl Preview {
 
     /// When to look again even if nobody calls.
     pub fn deadline(&self) -> Option<Instant> {
-        let p = self.pending.as_ref()?;
         let now = Instant::now();
-        [PARTIAL, LOADING].into_iter().map(|d| p.since + d).find(|t| *t > now)
+        match &self.pending {
+            Some(p) => [PARTIAL, LOADING].into_iter().map(|d| p.since + d).find(|t| *t > now),
+            None => self.streaming_since().map(|since| match now - since {
+                past if past < SPINNING => since + SPINNING,
+                past => now + SPINNER_PACE - Duration::from_millis(past.as_millis() as u64 % SPINNER_PACE.as_millis() as u64),
+            }),
+        }
+    }
+
+    /// Since when the command runs whose output so far is shown.
+    fn streaming_since(&self) -> Option<Instant> {
+        match &self.body {
+            Body::Command(run, since) if self.pending.is_none() && !run.output.lock().unwrap().done => Some(*since),
+            _ => None,
+        }
     }
 
     /// Number of lines, as far as known.
     pub fn total(&self) -> usize {
         match &self.body {
             Body::Empty => 0,
-            Body::Command(run) => run.output.lock().unwrap().lines.len(),
+            Body::Command(run, _) => run.output.lock().unwrap().lines.len(),
             Body::File(_, doc) => doc.total().unwrap_or(doc.end()),
         }
     }
@@ -327,7 +343,7 @@ impl Preview {
     fn with_line<R>(&self, n: usize, f: impl FnOnce(&Line) -> R) -> Option<R> {
         match &self.body {
             Body::Empty => None,
-            Body::Command(run) => run.output.lock().unwrap().lines.get(n).map(f),
+            Body::Command(run, _) => run.output.lock().unwrap().lines.get(n).map(f),
             Body::File(_, doc) => doc.line(n).map(f),
         }
     }
@@ -370,9 +386,6 @@ impl Preview {
         }
         changed
     }
-    pub fn scroll_by(&mut self, lines: i64, w: &PreviewWindow, height: i32) -> bool {
-        self.scroll_to(self.offset as i64 + lines, w, height)
-    }
     pub fn follow(&mut self, on: bool) {
         self.follow = on.then_some(true);
     }
@@ -409,10 +422,10 @@ impl Preview {
             full |= y > height;
         }
         self.scrollable.set(full || self.offset > w.header_lines || total as i64 > height as i64);
-        self.draw_status(win, w, p, total, waiting);
+        self.draw_status(win, w, p, total, waiting, now);
     }
 
-    fn draw_status(&self, win: &mut Win, w: &PreviewWindow, p: &Palette, total: usize, waiting: Option<Duration>) {
+    fn draw_status(&self, win: &mut Win, w: &PreviewWindow, p: &Palette, total: usize, waiting: Option<Duration>, now: Instant) {
         let columns = win.rect.w;
         let info = p.info.with_attr(Attr::REVERSE.0).style();
         if waiting.is_some_and(|t| t >= LOADING) {
@@ -421,12 +434,23 @@ impl Preview {
             win.put(x, 0, message, info);
             return;
         }
+        let past = self.streaming_since().map(|t| now.saturating_duration_since(t)).filter(|t| *t >= SPINNING);
+        let picture = past.map(|t| spinner(self.unicode, t));
         if !self.scrollable.get() || !w.info {
+            if let Some(picture) = picture {
+                win.put(columns - 1, 0, picture, p.preview_spinner.style());
+            }
             return;
         }
         let text = format!("{}/{total}", self.offset + 1);
-        let (n, columns_used) = fit(&text, columns.max(0) as usize);
-        win.put(columns - columns_used as i32, 0, &text[..n], info);
+        let room = columns - if picture.is_some() { 2 } else { 0 };
+        let (n, columns_used) = fit(&text, room.max(0) as usize);
+        let mut x = room - columns_used as i32;
+        if let Some(picture) = picture {
+            x = win.put(x, 0, picture, p.preview_spinner.style());
+            x = win.put(x, 0, " ", p.preview_spinner.style());
+        }
+        win.put(x, 0, &text[..n], info);
     }
 }
 
@@ -651,9 +675,9 @@ mod tests {
         p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", env, Vec::new(), 1, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 6 && p.pending.is_none());
         assert_eq!(show(&p, &w, 12, 4), ["head     2/6", "10", "11", "12"]);
-        p.scroll_by(3, &w, 4);
+        p.scroll_to(p.offset as i64 + 3, &w, 4);
         assert_eq!(show(&p, &w, 12, 4), ["head     5/6", "13", "aaaaaaaaaaaa", "> bbbb"]);
-        p.scroll_by(-100, &w, 4);
+        p.scroll_to(-100, &w, 4);
         assert_eq!(p.offset, 1, "header lines stay");
     }
 
@@ -670,6 +694,23 @@ mod tests {
         assert_eq!(show(&p, &w, 10, 3), ["18   18/20", "19", "20"]);
         settle(&mut p, &w, area, |p| p.total() == 1);
         assert_eq!(show(&p, &w, 10, 3), ["new", "", ""]);
+    }
+
+    #[test]
+    fn a_spinner_shows_that_there_is_more_to_come() {
+        let o = crate::options::tests::opts(&["--preview=x", "--no-unicode"]);
+        let mut p = Preview::new(&o);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 10, h: 3 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        p.run(&Shell::new("sh -c"), b"seq 9; sleep 1", env, Vec::new(), 0, Arc::new(|| {}));
+        settle(&mut p, &w, area, |p| p.total() == 9 && p.streaming_since().is_some_and(|t| t.elapsed() > SPINNING));
+        let status = show(&p, &w, 10, 3)[0].clone();
+        assert!(status.ends_with(" 1/9") && status.contains(['-', '\\', '|', '/']), "{status}");
+        assert!(p.deadline().is_some_and(|t| t <= Instant::now() + SPINNER_PACE));
+        settle(&mut p, &w, area, |p| p.streaming_since().is_none());
+        assert_eq!(show(&p, &w, 10, 3)[0], "1      1/9");
+        assert_eq!(p.deadline(), None);
     }
 
     #[test]

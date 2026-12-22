@@ -8,14 +8,19 @@ use rustix::fs::CWD;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Further roots are not kept open, so that any number of them fits within the
+/// limit on descriptors (256 by default on macOS).
+const OPEN: usize = 32;
+
 pub struct Root {
     /// What the paths below start with: `dir/`, `/`, or nothing for `.`.
     pub print: Vec<u8>,
-    pub dir: Dir,
+    dir: Option<Dir>,
     /// Absolute, free of symbolic links, ending in a slash.
     pub real: Vec<u8>,
     /// `real` and all directories above it. Links to them are not listed.
@@ -129,6 +134,7 @@ pub fn open(opts: &WalkOptions, filter: &Filter, repos: &Repos) -> (Vec<Root>, T
             real.push(b'/');
         }
         let scope = Scope::new(roots.len(), rules);
+        let dir = (roots.len() < OPEN).then_some(dir);
         roots.push(Root { print, dir, real, above, outer, scope });
     }
     (roots, files, None)
@@ -179,6 +185,15 @@ fn rule_file(path: &Path, base: usize, repo: Option<&Repo>) -> Option<Arc<RuleSe
 }
 
 impl Root {
+    /// How to reach what is below: the directory to start from, and what to
+    /// put before the path.
+    pub fn base(&self) -> (BorrowedFd<'_>, &[u8]) {
+        match &self.dir {
+            Some(dir) => (dir.as_fd(), b""),
+            None => (CWD, &self.real),
+        }
+    }
+
     /// Publishes what git tracks here if there is an index of at least
     /// `min_bytes`.
     pub fn seed_from_index(

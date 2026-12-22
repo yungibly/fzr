@@ -111,17 +111,14 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(chunk: &Chunk, query: &Query) -> View {
+    /// Returns `None` if cancelled.
+    pub fn new(chunk: &Chunk, query: &Query, cancel: &Cancel) -> Option<View> {
         let longest = chunk.items().iter().map(|s| s.len).max().unwrap_or(0) as usize;
         let non_ascii = &chunk.meta().non_ascii;
         let mut folds = vec![0; non_ascii.len()];
         for_each_bit(non_ascii, |i| {
-            let mut text = chunk.text(i);
-            while !text.is_empty() {
-                let (c, n) = chars::decode_one(text);
-                folds[i / 64] |= (chars::may_become_ascii(c) as u64) << (i % 64);
-                text = &text[n..];
-            }
+            let folds_any = !cancel.is_cancelled() && chars::any_becomes_ascii(chunk.text(i));
+            folds[i / 64] |= (folds_any as u64) << (i % 64);
         });
 
         let opts = &query.config.opts;
@@ -129,6 +126,9 @@ impl View {
         if !parts.is_empty() {
             let mut fields = Vec::new();
             for i in 0..chunk.len() {
+                if cancel.is_cancelled() {
+                    return None;
+                }
                 let text = chunk.text(i);
                 opts.delimiter.split(text, &mut fields);
                 for (part, range) in parts.iter_mut().zip(select(text, &fields, opts)) {
@@ -137,7 +137,8 @@ impl View {
             }
         }
         let build = |b| Store::new().push(b);
-        View { longest, folds, fields: parts.into_iter().map(build).collect() }
+        let view = View { longest, folds, fields: parts.into_iter().map(build).collect() };
+        (!cancel.is_cancelled()).then_some(view)
     }
 
     pub fn bytes(&self) -> usize {

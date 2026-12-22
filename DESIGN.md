@@ -157,6 +157,8 @@ The `fzr` binary: options, key bindings and actions, layout, the event loop,
   `CARGO_TARGET_DIR` under the scratch directory you are given. Build
   benchmarks first, then run only the finished binary through
   `scripts/bench-lock`; keep each run under a minute.
+- Keep any one process under 2 GB of memory. The machine has 16 GB for
+  everyone and no swap, and running out can restart it.
 - Support Linux and macOS, x86-64 and aarch64. Every SIMD path needs runtime
   detection or a baseline the target guarantees, and a scalar fallback.
   Check both: `cargo check --target aarch64-apple-darwin` and, for SIMD code,

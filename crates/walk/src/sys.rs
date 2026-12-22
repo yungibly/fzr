@@ -2,11 +2,14 @@
 use crate::hash::mix;
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
+use rustix::path::Arg;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use getdents as reader;
@@ -95,14 +98,28 @@ pub fn fd_stamp(fd: BorrowedFd) -> Result<Stamp, Errno> {
     retry(|| rustix::fs::fstat(fd)).map(|st| Stamp::new(&st))
 }
 
+/// Opens `path`. If the process has no descriptor left, waits for others to
+/// close theirs, but only for some seconds in total.
+fn open_at(dir: BorrowedFd, path: impl Arg + Copy, flags: OFlags) -> Result<OwnedFd, Errno> {
+    static PATIENCE: AtomicU32 = AtomicU32::new(2000);
+    loop {
+        match rustix::fs::openat(dir, path, flags | OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
+            Err(Errno::INTR) => {}
+            Err(Errno::MFILE | Errno::NFILE)
+                if PATIENCE.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Opens and reads a whole regular file. Never blocks on a FIFO or device
 /// that happens to have the name.
 pub fn read_file(dir: BorrowedFd, path: &Path, follow: bool, max: u64) -> Option<(Vec<u8>, Stamp)> {
-    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    if !follow {
-        flags |= OFlags::NOFOLLOW;
-    }
-    let fd = retry(|| rustix::fs::openat(dir, path, flags, Mode::empty())).ok()?;
+    let link = if follow { OFlags::empty() } else { OFlags::NOFOLLOW };
+    let fd = open_at(dir, path, OFlags::NONBLOCK | link).ok()?;
     let st = retry(|| rustix::fs::fstat(&fd)).ok()?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size as u64 > max {
         return None;
@@ -142,15 +159,18 @@ impl AsFd for Dir {
 }
 
 impl Dir {
+    /// Opens the directory at `path`, which may have any length.
     pub fn open(base: BorrowedFd, path: &CStr, follow: bool) -> Result<Dir, Errno> {
-        let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        if !follow {
-            flags |= OFlags::NOFOLLOW;
+        match Dir::open_short(base, path, follow) {
+            Err(Errno::NAMETOOLONG) => Dir::open_deep(base, path, follow),
+            r => r,
         }
-        reader::Handle::new(retry(|| rustix::fs::openat(base, path, flags, Mode::empty()))?).map(Dir)
     }
-    /// As [`Dir::open`], for a path of any length.
-    pub fn open_deep(base: BorrowedFd, path: &CStr, follow: bool) -> Result<Dir, Errno> {
+    fn open_short(base: BorrowedFd, path: impl Arg + Copy, follow: bool) -> Result<Dir, Errno> {
+        let link = if follow { OFlags::empty() } else { OFlags::NOFOLLOW };
+        reader::Handle::new(open_at(base, path, OFlags::DIRECTORY | link)?).map(Dir)
+    }
+    fn open_deep(base: BorrowedFd, path: &CStr, follow: bool) -> Result<Dir, Errno> {
         let mut path = path.to_bytes();
         let mut dir: Option<Dir> = None;
         loop {
@@ -161,7 +181,7 @@ impl Dir {
             };
             let part = CString::new(&path[..end]).map_err(|_| Errno::INVAL)?;
             let from = dir.as_ref().map_or(base, |d| d.as_fd());
-            let next = Dir::open(from, &part, follow)?;
+            let next = Dir::open_short(from, &part, follow)?;
             dir = Some(next);
             if end == path.len() {
                 return dir.ok_or(Errno::INVAL);
@@ -170,8 +190,7 @@ impl Dir {
         }
     }
     pub fn open_path(path: &Path) -> Result<Dir, Errno> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        reader::Handle::new(retry(|| rustix::fs::openat(CWD, path, flags, Mode::empty()))?).map(Dir)
+        Dir::open_short(CWD, path, true)
     }
 }
 

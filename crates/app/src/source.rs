@@ -99,7 +99,7 @@ impl Reading {
                 read_fd(io::stdin().as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &progress)
                     .map_err(|e| format!("Cannot read standard input: {e}"))
             }
-            Input::Command(job) => self.command(&job, store, state, notify),
+            Input::Command(job) => self.command(job, store, state, notify),
             Input::Walk(options) => fzr_walk::list(&options, store, &state.cancel, &progress)
                 .map(drop)
                 .map_err(|e| format!("Cannot list files: {e}")),
@@ -112,12 +112,13 @@ impl Reading {
         }
     }
 
-    fn command(&self, job: &Job, store: &Store, state: &State, notify: &Notify) -> Result<(), String> {
-        let failed = || format!("Command failed: {}", String::from_utf8_lossy(&job.line));
-        let mut command = self.shell.background(&job.line);
+    fn command(&self, job: Job, store: &Store, state: &State, notify: &Notify) -> Result<(), String> {
+        let Job { line, env, files } = job;
+        let failed = || format!("Command failed: {}", String::from_utf8_lossy(&line));
+        let mut command = self.shell.background(&line);
         command.stdin(Stdio::null()).stdout(Stdio::piped());
-        if !job.env.is_empty() {
-            command.env_clear().envs(job.env.iter().map(|(k, v)| (k, v)));
+        if !env.is_empty() {
+            command.env_clear().envs(env);
         }
         let mut child = command.spawn().map_err(|_| failed())?;
         let out = child.stdout.take().expect("stdout is a pipe");
@@ -128,7 +129,9 @@ impl Reading {
         let read = read_fd(out.as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &|| notify());
         drop(out);
         // The process can still run after closing its output.
-        match wait(&state.child) {
+        let status = wait(&state.child);
+        drop(files);
+        match status {
             Some(s) if s.success() && read.is_ok() => Ok(()),
             _ => Err(failed()),
         }

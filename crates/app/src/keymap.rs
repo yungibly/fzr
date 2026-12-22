@@ -22,9 +22,6 @@ macro_rules! named {
             pub fn parse(name: &str) -> Option<$type> {
                 Some(match name { $($text => $type::$name,)* _ => return None })
             }
-            pub fn name(self) -> &'static str {
-                match self { $($type::$name => $text,)* }
-            }
         }
     };
 }
@@ -73,6 +70,18 @@ impl Trigger {
 
 /// Parses a comma-separated list of keys. A key named twice appears once.
 pub fn parse_chords(list: &str, if_empty: &str) -> Result<Vec<(Trigger, String)>, String> {
+    let mut keys: Vec<(Trigger, String)> = Vec::new();
+    for (key, name) in parse_sequence(list, if_empty)? {
+        match keys.iter_mut().find(|k| k.0 == key) {
+            Some(k) => k.1 = name,
+            None => keys.push((key, name)),
+        }
+    }
+    Ok(keys)
+}
+
+/// As `parse_chords`, but keeps repeated keys, for `trigger(…)`.
+pub fn parse_sequence(list: &str, if_empty: &str) -> Result<Vec<(Trigger, String)>, String> {
     if list.is_empty() {
         return Err(if_empty.to_owned());
     }
@@ -90,16 +99,11 @@ pub fn parse_chords(list: &str, if_empty: &str) -> Result<Vec<(Trigger, String)>
     if s == "," || s.starts_with(",,") || s.ends_with(",,") || s.contains(",,,") {
         names.push(",");
     }
-    let mut keys: Vec<(Trigger, String)> = Vec::new();
-    for name in names.into_iter().filter(|n| !n.is_empty()) {
+    let key = |name: &str| {
         let name = name.replace(COMMA as char, ",").replace(COLON as char, ":").replace(PLUS as char, "+");
-        let key = parse_one(&name)?;
-        match keys.iter_mut().find(|k| k.0 == key) {
-            Some(k) => k.1 = name,
-            None => keys.push((key, name)),
-        }
-    }
-    Ok(keys)
+        Ok((parse_one(&name)?, name))
+    };
+    names.into_iter().filter(|n| !n.is_empty()).map(key).collect()
 }
 
 fn parse_one(name: &str) -> Result<Trigger, String> {
@@ -205,6 +209,12 @@ mod tests {
             assert!(got.contains(&k(',')), "{list}");
         }
         assert_eq!(keys(",ALT-,,"), [Trigger::Key(Key::alt(','))]);
+    }
+
+    #[test]
+    fn sequences_keep_repeated_keys() {
+        assert_eq!(parse_sequence("a,up,a", "").unwrap().len(), 3);
+        assert_eq!(parse_chords("a,up,a", "").unwrap().len(), 2);
     }
 
     #[test]

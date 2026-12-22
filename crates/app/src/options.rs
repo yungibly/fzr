@@ -1471,6 +1471,7 @@ pub fn parse(args: &[OsString], stdin_is_tty: bool) -> Result<Options, String> {
             opts.tiebreak = Some(default_tiebreak(scheme));
         }
     }
+    fzr_tui::text::set_ambiguous_wide(opts.ambidouble);
     opts.validate()?;
     opts.finish();
     Ok(opts)

@@ -1,5 +1,5 @@
 //! Markdown, reStructuredText, TeX and patches.
-use super::{Ctx, Paint, State, blank, detect, embed, embedded, indent, is_word, langs, run, trimmed};
+use super::{Ctx, Paint, State, ahead, blank, detect, embed, embedded, indent, is_word, langs, run, trimmed};
 use crate::theme::Class;
 use memchr::{memchr, memmem};
 
@@ -141,8 +141,8 @@ fn inline(s: &[u8], mut i: usize, p: &mut Paint) {
                 }
             }
             b'*' | b'_' if (i == 0 || !is_word(s[i - 1]) || b == b'*') && !next.is_ascii_whitespace() => {
-                let n = run(rest, |c| c == b).min(3);
-                match emphasis_end(rest, n) {
+                let n = run(&rest[..rest.len().min(3)], |c| c == b);
+                match emphasis_end(ahead(rest), n) {
                     Some(end) => {
                         p.put(i, i + end, if n == 1 { Class::Emphasis } else { Class::Strong });
                         end
@@ -284,7 +284,7 @@ fn inline_rst(s: &[u8], mut i: usize, p: &mut Paint) {
             (closed(b"*"), Class::Emphasis)
         } else if apart && rest[0] == b':' {
             // A role: `:ref:` before a backtick.
-            let n = 1 + run(&rest[1..], |b| is_word(b) || matches!(b, b'-' | b':' | b'.' | b'+'));
+            let n = 1 + run(&ahead(rest)[1..], |b| is_word(b) || matches!(b, b'-' | b':' | b'.' | b'+'));
             ((n > 2 && rest[n - 1] == b':' && rest.get(n) == Some(&b'`')).then_some(n), Class::Keyword)
         } else {
             (None, Class::Text)
@@ -347,7 +347,7 @@ pub(super) fn tex(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
                 i += n;
             }
             b'$' => {
-                let n = run(&s[i..], |b| b == b'$').min(2);
+                let n = 1 + (next == b'$') as usize;
                 let mut end = i + n;
                 if ctx.kind == 1 {
                     ctx.kind = 0;

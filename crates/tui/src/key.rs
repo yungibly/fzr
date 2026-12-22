@@ -182,7 +182,7 @@ impl Key {
                 return if mods.is_empty() {
                     let n = single(base.strip_prefix('f')?)?.to_digit(10)?;
                     (n > 0).then_some(Key::plain(Code::F(n as u8)))
-                } else if lower.starts_with("ctrl-alt-") {
+                } else if mods == Mods::CTRL_ALT && lower.starts_with("ctrl-alt-") {
                     letter(base).map(Key::ctrl_alt)
                 } else if mods == Mods::CTRL {
                     letter(base).map(Key::ctrl)
@@ -262,7 +262,7 @@ mod tests {
     fn rejects_what_fzf_rejects() {
         for bad in [
             "", "ab", "f0", "f13", "f01", "ctrl-", "ctrl-1", "shift-a", "alt-ctrl-a", "ctrl-alt-1", "ctrl-insert",
-            "alt-del", "ctrl-pgup", "shift-ctrl-alt-up", "alt-ab", "change", "every(1)", "left-click",
+            "ctrl-alt-shift-a", "alt-del", "ctrl-pgup", "shift-ctrl-alt-up", "alt-ab", "change", "every(1)", "left-click",
         ] {
             assert_eq!(Key::parse(bad), None, "{bad:?}");
         }

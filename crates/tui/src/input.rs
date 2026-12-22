@@ -727,6 +727,40 @@ mod tests {
         }
     }
 
+    /// Whatever came before, a key pressed after a pause gets through.
+    #[test]
+    fn no_input_blocks_later_keys() {
+        const PIECES: &[u8] = b"\x1b\x1b\x1b\x1b[[[[OP]_<?$;;;0123456789~~MmRyuA\\GZa \x07\x7f\x01\xed\x95\x9c\xff";
+        let now = Instant::now();
+        let mut n = 1u64;
+        let mut below = |max: usize| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (n >> 33) as usize % max
+        };
+        for _ in 0..20_000 {
+            let mut d = decoder();
+            let mut items = Vec::new();
+            let mut sent = Vec::new();
+            for _ in 0..below(4) {
+                let start = sent.len();
+                sent.extend((0..below(12)).map(|_| PIECES[below(PIECES.len())]));
+                if below(8) == 0 {
+                    sent.extend(b"\x1b[200~");
+                }
+                d.feed(&sent[start..], now, &mut items);
+                if below(3) == 0 {
+                    d.expire(now, &mut items);
+                }
+            }
+            for _ in 0..2 {
+                d.expire(now, &mut items);
+            }
+            assert_eq!(d.deadline(), None, "{:?}", String::from_utf8_lossy(&sent));
+            d.feed(b"q", now, &mut items);
+            assert_eq!(items.last(), Some(&Item::Event(Event::Key(Key::char('q')))), "{:?}", String::from_utf8_lossy(&sent));
+        }
+    }
+
     #[test]
     fn invalid_text_is_dropped() {
         assert_eq!(decode(b"a\xffb\xe2\x82c\xc3"), ["a", "b", "c"]);

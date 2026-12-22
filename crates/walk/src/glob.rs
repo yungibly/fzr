@@ -193,7 +193,8 @@ fn bracket(p: &[u8], mut i: usize, fold: bool) -> Option<([u64; 4], usize)> {
     if negated {
         set = set.map(|w| !w);
     }
-    set[b'/' as usize / 64] &= !(1 << (b'/' % 64));
+    // The slash is in the first word.
+    set[0] &= !(1 << b'/');
     Some((set, i))
 }
 

@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Memory that matches of earlier queries may take up.
 const MATCHES_LIMIT: usize = 64 << 20;
+/// How many queries are remembered. Each search looks through all of them.
+const SEEN_LIMIT: usize = 64;
 /// Memory that the fields selected by `--nth` may take up. Chunks beyond it
 /// are split anew for each query.
 const VIEWS_LIMIT: usize = 512 << 20;
@@ -46,6 +48,17 @@ impl Seen {
     fn bytes(&self) -> usize {
         self.parts.iter().flatten().map(|p| p.bytes()).sum()
     }
+
+    fn drop_front(&mut self, chunks: usize) {
+        let scores = Arc::make_mut(&mut self.scores);
+        let chunks = chunks.min(self.parts.len());
+        self.parts.drain(..chunks).flatten().for_each(|p| scores.remove(&p));
+        self.rank_anew();
+    }
+
+    fn rank_anew(&mut self) {
+        (self.head, self.ranked, self.results) = (Vec::new(), 0, None);
+    }
 }
 
 impl Searcher {
@@ -72,6 +85,9 @@ impl Searcher {
     /// query, and the matches of any query that this one narrows.
     pub fn search(&mut self, items: &Snapshot, query: &str, cancel: &Cancel) -> Option<Arc<Results>> {
         self.follow(items);
+        if cancel.is_cancelled() {
+            return None;
+        }
         let query = Arc::new(Query::new(&self.config, query));
         if query.pattern.is_empty() {
             let parts = self.chunks.iter().map(|c| alive(c)).collect();
@@ -107,16 +123,24 @@ impl Searcher {
         query.positions(text)
     }
 
-    /// Notes which chunks there are now. Forgets everything if they are not a
-    /// continuation of the previous ones.
+    /// Notes which chunks there are now. What is known about chunks that are
+    /// still there is kept if only leading ones have gone and new ones come
+    /// after them.
     fn follow(&mut self, items: &Snapshot) {
-        let continues = self.chunks.len() <= items.chunks.len()
-            && self.chunks.iter().zip(&items.chunks).all(|(a, b)| Arc::ptr_eq(a, b));
-        if !continues {
-            self.chunks.clear();
-            self.views.clear();
-            self.views_size = AtomicUsize::new(0);
+        let first = |c: &Arc<Chunk>| items.chunks.first().is_some_and(|f| Arc::ptr_eq(c, f));
+        let gone = self.chunks.iter().position(first).unwrap_or(self.chunks.len());
+        let kept = &self.chunks[gone..];
+        let continues = kept.len() <= items.chunks.len()
+            && kept.iter().zip(&items.chunks).all(|(a, b)| Arc::ptr_eq(a, b));
+        let gone = if continues { gone } else { self.chunks.len() };
+        if gone == self.chunks.len() {
             self.seen.clear();
+        }
+        if gone > 0 {
+            self.chunks.drain(..gone);
+            let views = self.views.drain(..gone).filter_map(|v| v.into_inner());
+            *self.views_size.get_mut() -= views.map(|v| v.bytes()).sum::<usize>();
+            self.seen.iter_mut().for_each(|s| s.drop_front(gone));
         }
         self.chunks.extend_from_slice(&items.chunks[self.chunks.len()..]);
         self.views.resize_with(self.chunks.len(), OnceLock::new);
@@ -128,7 +152,7 @@ impl Searcher {
         let latest = self.seen.len() - 1;
         let keep = self.seen.iter().enumerate().rev().take_while(|(i, s)| {
             size += s.bytes();
-            size <= MATCHES_LIMIT || *i == latest
+            size <= MATCHES_LIMIT && latest - i < SEEN_LIMIT || *i == latest
         });
         let keep = keep.count();
         self.seen.drain(..self.seen.len() - keep);
@@ -147,24 +171,21 @@ impl Searcher {
         {
             return Some(results.clone());
         }
-        // Killed items were counted and may be in the head: start over there.
-        let killed = todo.iter().any(|&c| seen.parts[c].is_some());
         let found = self.run(seen, &todo, cancel);
         let mut scores = std::mem::take(Arc::make_mut(&mut seen.scores));
-        if killed {
-            (seen.head, seen.ranked) = (Vec::new(), 0);
-            scores.clear();
-            seen.parts.iter().flatten().for_each(|p| scores.add(p));
-        }
-        for (c, part) in todo.iter().zip(found) {
-            if let Some(part) = part.into_inner() {
-                seen.parts[*c] = Some(part);
-            }
-        }
         for w in &self.workers {
             let new = &mut w.lock().unwrap().1;
             scores.merge(new);
             new.clear();
+        }
+        for (c, part) in todo.iter().zip(found) {
+            if let Some(part) = part.into_inner()
+                && let Some(old) = seen.parts[*c].replace(part)
+            {
+                // Killed items were counted, and may be in the head.
+                scores.remove(&old);
+                seen.rank_anew();
+            }
         }
         seen.scores = Arc::new(scores);
         if cancel.is_cancelled() || seen.parts.iter().any(|p| p.is_none()) {
@@ -231,7 +252,7 @@ impl Searcher {
                 let base = wider.iter().filter_map(|s| part(s, c)).min_by_key(|p| p.count);
                 let known: Vec<_> =
                     sets.iter().map(|s| part((*s)?, c).filter(|p| !p.inexact)).collect();
-                self.with_view(c, query, |view| {
+                self.with_view(c, query, cancel, |view| {
                     chunk::search(query, chunk, view, base, &known, worker, cancel)
                 })
             };
@@ -243,11 +264,18 @@ impl Searcher {
         found
     }
 
-    fn with_view<R>(&self, c: usize, query: &Query, f: impl FnOnce(&View) -> R) -> R {
+    /// Calls `f` with what there is to know about a chunk, unless cancelled.
+    fn with_view<R>(
+        &self,
+        c: usize,
+        query: &Query,
+        cancel: &Cancel,
+        f: impl FnOnce(&View) -> Option<R>,
+    ) -> Option<R> {
         if let Some(view) = self.views[c].get() {
             return f(view);
         }
-        let view = View::new(&self.chunks[c], query);
+        let view = View::new(&self.chunks[c], query, cancel)?;
         let size = view.bytes();
         if self.views_size.fetch_add(size, Ordering::Relaxed) + size > VIEWS_LIMIT {
             self.views_size.fetch_sub(size, Ordering::Relaxed);

@@ -223,14 +223,6 @@ impl<'a> Walk<'a> {
         (stats, stale, records)
     }
 
-    fn open(&self, root: &Root, path: &CStr) -> Result<Dir, Errno> {
-        let follow = self.input.opts.follow;
-        match Dir::open(root.dir.as_fd(), path, follow) {
-            Err(Errno::NAMETOOLONG) => Dir::open_deep(root.dir.as_fd(), path, follow),
-            r => r,
-        }
-    }
-
     fn index_is_unchanged(&self, repo: &git::Repo) -> bool {
         self.indexes.get(&repo.name()) == Some(&repo.index_stamp.hash())
     }
@@ -249,7 +241,7 @@ struct Worker<'a> {
     flushed: Instant,
 
     // Scratch space.
-    rel: Vec<u8>,
+    path: Vec<u8>,
     abs: Vec<u8>,
     folded: Vec<u8>,
     names: Names,
@@ -279,15 +271,20 @@ struct Here<'t> {
     changed: bool,
 }
 
-/// `path`, which ends in a slash, as an argument for system calls.
-fn c_path<'b>(path: &[u8], buf: &'b mut Vec<u8>) -> &'b CStr {
+/// The directory `rel` below `root` as arguments for system calls. `rel` ends
+/// in a slash or is empty.
+fn locate<'r>(root: &'r Root, rel: &[u8], buf: &'r mut Vec<u8>) -> (BorrowedFd<'r>, &'r CStr) {
+    let (base, prefix) = root.base();
     buf.clear();
-    match path {
-        [rest @ .., b'/'] => buf.extend_from_slice(rest),
-        _ => buf.push(b'.'),
+    buf.extend_from_slice(prefix);
+    buf.extend_from_slice(rel);
+    match &buf[..] {
+        [] => buf.push(b'.'),
+        b"/" => {}
+        _ => buf.truncate(buf.len() - 1),
     }
     buf.push(0);
-    CStr::from_bytes_until_nul(buf).unwrap_or(c"")
+    (base, CStr::from_bytes_until_nul(buf).unwrap_or(c""))
 }
 
 impl<'a> Worker<'a> {
@@ -301,7 +298,7 @@ impl<'a> Worker<'a> {
             text: Text::new(),
             run_start: 0,
             flushed: Instant::now(),
-            rel: Vec::new(),
+            path: Vec::new(),
             abs: Vec::new(),
             folded: Vec::new(),
             names: Names::default(),
@@ -415,10 +412,11 @@ impl<'a> Worker<'a> {
         }
         let root = &input.roots[scope.root];
         let rel = &input.seed.path(dir)[root.print.len()..];
-        let path = c_path(rel, &mut self.rel);
-        let Ok(st) = sys::stat_at(root.dir.as_fd(), path, input.opts.follow) else { return false };
+        let (base, path) = locate(root, rel, &mut self.path);
+        let Ok(st) = sys::stat_at(base, path, input.opts.follow) else { return false };
         if dir.flags & HAS_ANY != 0 {
-            *inner = self.enter(scope, root, rel, dir.flags, root.dir.as_fd(), rel);
+            let (base, prefix) = root.base();
+            *inner = self.enter(scope, root, rel, dir.flags, base, &[prefix, rel].concat());
         }
         let scope = inner.as_ref().unwrap_or(scope);
         if key(&Stamp::new(&st), scope) != dir.key {
@@ -516,7 +514,8 @@ impl<'a> Worker<'a> {
             self.item(&mut here, b"");
         }
         let mut done = ReadDir { node, path: None, key: 0, tracked: 0, flags: 0, runs: 0..0, children: 0..0 };
-        if let Ok(mut dir) = walk.open(root, c_path(rel, &mut self.rel)) {
+        let (base, at) = locate(root, rel, &mut self.path);
+        if let Ok(mut dir) = Dir::open(base, at, walk.input.opts.follow) {
             // Taken before reading: later changes then show.
             let racy_from = walk.input.racy_from;
             let stamp = racy_from.and_then(|t| Some((sys::fd_stamp(dir.as_fd()).ok()?, t)));
@@ -667,10 +666,12 @@ impl<'a> Worker<'a> {
             let mut ids = here.root.outer.clone();
             let rel = &here.path[here.root.print.len()..];
             for (end, _) in rel.iter().enumerate().filter(|(_, b)| **b == b'/') {
-                let path = c_path(&rel[..end + 1], &mut self.rel);
-                if let Ok(st) = sys::stat_at(here.root.dir.as_fd(), path, true) {
-                    ids.push(Stamp::new(&st).id());
-                }
+                let (base, path) = locate(here.root, &rel[..end + 1], &mut self.path);
+                let id = match sys::stat_at(base, path, true) {
+                    Err(Errno::NAMETOOLONG) => Dir::open(base, path, true).and_then(|d| sys::fd_stamp(d.as_fd())),
+                    st => st.map(|st| Stamp::new(&st)),
+                };
+                ids.extend(id.map(|s| s.id()));
             }
             ids
         })

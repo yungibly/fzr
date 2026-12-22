@@ -84,6 +84,18 @@ pub fn may_become_ascii(c: u32) -> bool {
     }
 }
 
+/// Whether `text` has a character for which [`may_become_ascii`] holds.
+pub fn any_becomes_ascii(mut text: &[u8]) -> bool {
+    while let Some(at) = text.iter().position(|b| !b.is_ascii()) {
+        let (c, n) = decode_one(&text[at..]);
+        if may_become_ascii(c) {
+            return true;
+        }
+        text = &text[at + n..];
+    }
+    false
+}
+
 /// The characters outside ASCII whose lowercase form is `c`, except itself.
 fn uppercase_of(c: u32) -> impl Iterator<Item = u32> {
     LOWER.iter().filter_map(move |&(first, last, delta)| {

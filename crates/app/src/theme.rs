@@ -287,9 +287,6 @@ impl Pair {
         let reversed = fg.color == Some(Color::Default) && fg.attr & REVERSE != 0;
         Pair { fg: fg.color, bg: if reversed { Some(Color::Default) } else { bg.color }, attr: fg.attr }
     }
-    pub fn attr(attr: u16) -> Pair {
-        Pair { attr, ..Pair::default() }
-    }
     pub fn style(self) -> Style {
         let bold = if self.attr & BOLD_FORCE != 0 { BOLD } else { 0 };
         Style {

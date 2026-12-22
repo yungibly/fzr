@@ -14,7 +14,7 @@ use crate::source::Load;
 use crate::text::{lossy, width};
 use crate::theme::{self, Palette, Sections, Theme};
 use fzr_matcher::Results;
-use fzr_matcher::fields::{Delimiter, Range, join};
+use fzr_matcher::fields::{Range, join};
 use fzr_tui::LineEditor;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -857,14 +857,5 @@ impl State {
     /// The nth fields in force, or none if they cover everything.
     pub fn nth_fields(&self) -> &[Range] {
         if self.o.nth.iter().any(Range::is_full) { &[] } else { &self.o.nth }
-    }
-
-    pub fn delimiter(&self) -> &Delimiter {
-        &self.o.delimiter
-    }
-
-    /// Info on the prompt's row.
-    pub fn info_inline(&self) -> bool {
-        matches!(self.o.info, InfoStyle::Inline | InfoStyle::InlineRight)
     }
 }

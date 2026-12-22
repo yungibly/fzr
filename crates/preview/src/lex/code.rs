@@ -1,5 +1,5 @@
 //! The lexer for programming languages, driven by a table per language.
-use super::{Ctx, Paint, char_len, escape_len, hash, is_word, number_len, run};
+use super::{Ctx, Paint, ahead, char_len, escape_len, hash, is_word, number_len, run};
 use crate::theme::Class;
 use memchr::memmem;
 use std::sync::OnceLock;
@@ -535,17 +535,14 @@ impl Lexer<'_, '_> {
                     self.p.put(i, end + 1, Class::Preproc);
                     *prev = Prev::Open;
                     return end + 1;
-                } else if was == Prev::Function {
-                    Class::Function
                 } else if was == Prev::TypeName {
                     Class::Type
-                } else if self.has(LISP) && i > 0 && s[i - 1] == b'(' {
-                    Class::Function
-                } else if self.has(CALLS) && self.calls(end) {
-                    Class::Function
-                } else if self.has(OPTIONS) && w.contains(&b'-') {
-                    Class::Function
-                } else if self.has(FIRST) && i == 0 {
+                } else if was == Prev::Function
+                    || (self.has(LISP) && i > 0 && s[i - 1] == b'(')
+                    || (self.has(CALLS) && self.calls(end))
+                    || (self.has(OPTIONS) && w.contains(&b'-'))
+                    || (self.has(FIRST) && i == 0)
+                {
                     Class::Function
                 } else if self.has(UPPER) && w.len() > 1 && w[0].is_ascii_uppercase() && !w.iter().any(u8::is_ascii_lowercase) {
                     Class::Constant
@@ -737,14 +734,13 @@ impl Lexer<'_, '_> {
             let mut special = 0;
             if b == close[0] && s[i..].starts_with(close) {
                 let after = self.at(i + close.len());
-                if r.how & NIX != 0 && matches!(after, b'\'' | b'$' | b'\\') {
-                    special = close.len() + 1;
-                } else if r.how & DOUBLED != 0 && after == close[0] {
-                    special = close.len() + 1;
-                } else {
+                let stands = (r.how & NIX != 0 && matches!(after, b'\'' | b'$' | b'\\'))
+                    || (r.how & DOUBLED != 0 && after == close[0]);
+                if !stands {
                     self.p.put(from, i + close.len(), r.class);
                     return Some(i + close.len());
                 }
+                special = close.len() + 1;
             } else if b == b'\\' && r.how & ESCAPES != 0 {
                 if raw {
                     // Not an escape, yet a quote after it does not close.
@@ -752,7 +748,7 @@ impl Lexer<'_, '_> {
                     continue;
                 }
                 special = match self.at(i + 1) {
-                    b'(' if r.how & SLASHES != 0 => 1 + balanced(&s[i + 1..], b'(', b')').unwrap_or(1),
+                    b'(' if r.how & SLASHES != 0 => 1 + balanced(ahead(&s[i + 1..]), b'(', b')').unwrap_or(1),
                     _ => escape_len(&s[i..]),
                 };
             } else if inserts != 0 {
@@ -903,7 +899,7 @@ impl Lexer<'_, '_> {
                 }
                 let open = i + 1 + (next == b'!') as usize;
                 // If it goes on, what follows is read like other code.
-                let end = attribute_len(&s[open..]).map_or_else(|| self.name_end(open + 1), |n| open + n);
+                let end = attribute_len(ahead(&s[open..])).map_or_else(|| self.name_end(open + 1), |n| open + n);
                 self.p.put(i, end, Class::Preproc);
                 *prev = Prev::Open;
                 Some(end)
@@ -926,9 +922,9 @@ impl Lexer<'_, '_> {
                     *prev = Prev::Value;
                     return Some(self.hashed(i, i + hashes + 1, hashes));
                 }
-                let end = self.name_end(i + 1);
+                let end = self.name_end(i + hashes);
                 self.p.put(i, end, Class::Preproc);
-                Some(end.max(i + 1))
+                Some(end)
             }
             b'#' => {
                 if i != first {
@@ -1095,7 +1091,7 @@ impl Lexer<'_, '_> {
                 {
                     return None;
                 }
-                let Some(end) = regex_len(&s[i..]).map(|n| i + n) else {
+                let Some(end) = regex_len(ahead(&s[i..])).map(|n| i + n) else {
                     if !bold || matches!(next, b'=' | b' ') {
                         return None;
                     }
@@ -1134,7 +1130,8 @@ impl Lexer<'_, '_> {
             b'-' if self.has(OPTIONS) => {
                 let name = i + run(&s[i..], |b| b == b'-');
                 if (i > 0 && !super::blank(s[i - 1])) || !self.at(name).is_ascii_alphabetic() {
-                    return None;
+                    *prev = Prev::Open;
+                    return Some(name);
                 }
                 let end = self.name_end(name);
                 self.p.put(i, end, Class::Attribute);
@@ -1246,7 +1243,7 @@ fn insert_len(s: &[u8], how: u32) -> usize {
             return 0;
         }
         if s.get(1) == Some(&b'(') {
-            return balanced(&s[1..], b'(', b')').map_or(0, |n| n + 1);
+            return balanced(ahead(&s[1..]), b'(', b')').map_or(0, |n| n + 1);
         }
         let name = run(&s[1..], is_word);
         return if name > 0 && !s[1].is_ascii_digit() { name + 1 } else { 0 };
@@ -1254,12 +1251,12 @@ fn insert_len(s: &[u8], how: u32) -> usize {
     if open == 0 && s.get(1) == Some(&b'{') {
         return 2;
     }
-    match balanced(&s[open..], b'{', b'}') {
-        Some(n) => open + n,
-        // A brace that never closes here is just a brace in formats.
-        None if open == 0 => 0,
-        None => s.len(),
+    // A brace that never closes here is just a brace in formats, but after a
+    // sign it takes the rest of the line.
+    if open == 0 {
+        return balanced(ahead(s), b'{', b'}').unwrap_or(0);
     }
+    balanced(&s[open..], b'{', b'}').map_or(s.len(), |n| open + n)
 }
 
 /// Length of what lies between the bracket at `s[0]` and its partner.

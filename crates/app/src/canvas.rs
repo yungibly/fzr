@@ -3,7 +3,6 @@ use crate::layout::Rect;
 use fzr_core::Style;
 
 pub trait Canvas {
-    fn size(&self) -> (u16, u16);
     /// See [`fzr_tui::Frame::put`].
     fn put(&mut self, x: u16, y: u16, max_x: u16, text: &str, style: Style) -> u16;
     fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, style: Style);
@@ -11,9 +10,6 @@ pub trait Canvas {
 }
 
 impl Canvas for fzr_tui::Frame<'_> {
-    fn size(&self) -> (u16, u16) {
-        self.size()
-    }
     fn put(&mut self, x: u16, y: u16, max_x: u16, text: &str, style: Style) -> u16 {
         self.put(x, y, max_x, text, style)
     }
@@ -89,9 +85,6 @@ pub mod tests {
     }
 
     impl Canvas for Page {
-        fn size(&self) -> (u16, u16) {
-            (self.w, (self.cells.len() / self.w as usize) as u16)
-        }
         fn put(&mut self, x: u16, y: u16, max_x: u16, text: &str, style: Style) -> u16 {
             let mut x = x;
             for c in clusters(text) {

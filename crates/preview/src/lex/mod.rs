@@ -181,6 +181,14 @@ fn trimmed(s: &[u8]) -> &[u8] {
     s.trim_ascii()
 }
 
+/// How far lexers look ahead for a partner that may not be there. Without a
+/// limit, a long line full of opening brackets takes time by its square.
+const AHEAD: usize = 1 << 10;
+
+fn ahead(s: &[u8]) -> &[u8] {
+    &s[..s.len().min(AHEAD)]
+}
+
 /// Length of the character that starts at `s[0]`; at least 1, and never
 /// ends inside a well-formed character.
 fn char_len(s: &[u8]) -> usize {

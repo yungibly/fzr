@@ -1,5 +1,5 @@
 //! JSON, YAML, TOML and INI: files of keys and values.
-use super::{Ctx, Paint, blank, indent, is_word, number_len, run, string, string_body, trimmed};
+use super::{Ctx, Paint, ahead, blank, indent, is_word, number_len, run, string, string_body, trimmed};
 use crate::theme::Class;
 use memchr::{memchr, memmem};
 
@@ -9,7 +9,7 @@ const CONSTANTS: &[&str] =
 /// The class of a bare value, by what it looks like as a whole.
 fn scalar(s: &[u8]) -> Class {
     let is = |c: &&str| s.eq_ignore_ascii_case(c.as_bytes());
-    if CONSTANTS.iter().any(|c| is(&c)) || s == b"~" {
+    if CONSTANTS.iter().any(is) || s == b"~" {
         return Class::Constant;
     }
     let digits = s.strip_prefix(b"-").or(s.strip_prefix(b"+")).unwrap_or(s);
@@ -136,9 +136,9 @@ pub(super) fn yaml(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
             b'-' | b'?' if fresh && depth == 0 && blank(next) => {
                 p.put(i, i + 1, Class::Marker);
                 i += 1;
-                let ahead = i + indent(&s[i..]);
-                if key_end(&s[ahead..], false).is_some() {
-                    parent = ahead;
+                let from = i + indent(&s[i..]);
+                if key_end(&s[from..], false).is_some() {
+                    parent = from;
                 }
             }
             b'[' | b'{' => {
@@ -217,7 +217,7 @@ pub(super) fn yaml(s: &[u8], ctx: &mut Ctx, p: &mut Paint) {
 /// Length of the plain key at the start of `s`: up to a colon that is
 /// followed by a blank.
 fn key_end(s: &[u8], flow: bool) -> Option<usize> {
-    for (i, &b) in s.iter().enumerate() {
+    for (i, &b) in ahead(s).iter().enumerate() {
         match b {
             b':' if s.get(i + 1).is_none_or(|&b| blank(b)) => return (i > 0).then_some(i),
             b'#' if i > 0 && blank(s[i - 1]) => return None,

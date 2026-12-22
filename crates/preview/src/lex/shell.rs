@@ -1,6 +1,6 @@
 //! Shell scripts, and the files that hold shell commands: makefiles and
 //! Dockerfiles.
-use super::{Ctx, Paint, State, blank, escape_len, hash, indent, is_word, run, string_body, trimmed};
+use super::{Ctx, Paint, State, ahead, blank, escape_len, hash, indent, is_word, run, string_body, trimmed};
 use crate::theme::Class;
 use memchr::{memchr, memmem};
 
@@ -278,7 +278,7 @@ pub(super) fn line(s: &[u8], ctx: &mut Ctx, dialect: Dialect, p: &mut Paint) {
 /// Length of the patterns `a|b)` of a case at the start of `s`.
 fn pattern_len(s: &[u8]) -> Option<usize> {
     let mut last = b'|';
-    for (i, &b) in s.iter().enumerate() {
+    for (i, &b) in ahead(s).iter().enumerate() {
         match b {
             b')' => return Some(i + 1),
             b'(' | b';' | b'&' | b'<' | b'>' | b'"' | b'\'' | b'`' => return None,

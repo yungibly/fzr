@@ -16,6 +16,15 @@ use std::time::{Duration, Instant};
 /// How long each picture of the spinner stays.
 pub const SPINNER_PACE: Duration = Duration::from_millis(100);
 
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const ASCII_SPINNER: [&str; 8] = ["-", "\\", "|", "/", "-", "\\", "|", "/"];
+
+/// The default spinner after some time.
+pub fn spinner(unicode: bool, past: Duration) -> &'static str {
+    let pictures = if unicode { &SPINNER[..] } else { &ASCII_SPINNER };
+    pictures[(past.as_millis() / SPINNER_PACE.as_millis()) as usize % pictures.len()]
+}
+
 /// Text with the colours that its escape sequences asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Styled {
@@ -54,8 +63,6 @@ fn blank(p: Pair) -> Style {
 struct Part<'a, 'b> {
     win: Win<'a>,
     state: &'b State,
-    /// Colours of whatever has no style of its own.
-    blank: Style,
     order: Order,
 }
 
@@ -108,8 +115,8 @@ impl State {
         }
     }
 
-    fn part<'a>(&'a self, canvas: &'a mut dyn Canvas, rect: Rect, kind: Kind, order: Order) -> Part<'a, 'a> {
-        Part { win: Win { canvas, rect }, state: self, blank: blank(self.colors(kind).0), order }
+    fn part<'a>(&'a self, canvas: &'a mut dyn Canvas, rect: Rect, order: Order) -> Part<'a, 'a> {
+        Part { win: Win { canvas, rect }, state: self, order }
     }
 
     /// The order of rows in a section with a window of its own.
@@ -370,7 +377,7 @@ impl State {
             if let Some((rect, border)) = lines_apart {
                 let indent = self.spec().indent(self.pointer_width() + self.marker_width(), border);
                 let order = self.section_order(true);
-                let mut part = self.part(canvas, rect, Kind::Header, order);
+                let mut part = self.part(canvas, rect, order);
                 for (i, line) in items.iter().take(rect.h.max(0) as usize).enumerate() {
                     self.draw_note(&mut part, i as i32, indent, line, self.palette.header);
                 }
@@ -395,7 +402,7 @@ impl State {
                 (a.list.inner, self.list_order())
             }
         };
-        let mut part = self.part(canvas, rect, if own.is_some() { Kind::Header } else { Kind::List }, order);
+        let mut part = self.part(canvas, rect, order);
         for (i, line) in text.iter().enumerate() {
             let i = if i < own_count && self.o.layout != Layout::Reverse { own_count - i - 1 } else { i };
             let row = first + i as i32;
@@ -409,7 +416,7 @@ impl State {
         let indent = self.spec().indent(self.pointer_width() + self.marker_width(), self.borders[5]);
         let mut state = Style::default();
         let shown = self.o.footer.len().min(rect.h.max(0) as usize);
-        let mut part = self.part(canvas, rect, Kind::Footer, self.section_order(false));
+        let mut part = self.part(canvas, rect, self.section_order(false));
         for (i, line) in self.o.footer[..shown].iter().enumerate() {
             let text = Styled::new(line, &mut state);
             let row = if self.o.layout == Layout::Reverse { i } else { shown - i - 1 };
@@ -422,8 +429,8 @@ impl State {
     /// Where the prompt and the info line go.
     fn input_part<'a>(&'a self, canvas: &'a mut dyn Canvas) -> Part<'a, 'a> {
         match &self.areas.input {
-            Some(s) => self.part(canvas, s.inner, Kind::Input, self.section_order(false)),
-            None => self.part(canvas, self.areas.list.inner, Kind::List, self.list_order()),
+            Some(s) => self.part(canvas, s.inner, self.section_order(false)),
+            None => self.part(canvas, self.areas.list.inner, self.list_order()),
         }
     }
 
@@ -512,15 +519,13 @@ impl State {
     }
 
     fn spinner(&self, now: Instant) -> (String, i32) {
-        let pictures: Vec<&str> = match &self.o.spinner {
-            Some(s) => crate::text::clusters(s).map(|c| c.text).collect(),
-            None if self.o.unicode => "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".split_inclusive(|_| true).collect(),
-            None => vec!["-", "\\", "|", "/", "-", "\\", "|", "/"],
-        };
+        let past = now - self.started;
+        let Some(s) = &self.o.spinner else { return (spinner(self.o.unicode, past).to_owned(), 1) };
+        let pictures: Vec<&str> = crate::text::clusters(s).map(|c| c.text).collect();
         let Some(columns) = pictures.iter().map(|p| width(p)).max().filter(|w| *w > 0) else {
             return (String::new(), 0);
         };
-        let n = (now - self.started).as_millis() / SPINNER_PACE.as_millis();
+        let n = past.as_millis() / SPINNER_PACE.as_millis();
         (pictures[n as usize % pictures.len()].to_owned(), columns as i32)
     }
 
@@ -709,7 +714,7 @@ impl State {
     fn draw_list(&self, canvas: &mut dyn Canvas) {
         let first = self.input_rows_in_list() + self.header_rows_in_list();
         let last = first + self.rows() as i32;
-        let mut part = self.part(canvas, self.areas.list.inner, Kind::List, self.list_order());
+        let mut part = self.part(canvas, self.areas.list.inner, self.list_order());
         let mut row = first;
         let flow = self.flow();
         let mut n = 0;
@@ -758,7 +763,7 @@ impl State {
     }
 
     /// The styles of an item's characters.
-    fn paint(&self, index: u32, current: bool, selected: bool, alt: Option<Tint>, matched: bool) -> Paint<'_> {
+    fn paint(&self, current: bool, selected: bool, alt: Option<Tint>, matched: bool) -> Paint<'_> {
         let p = &self.palette;
         let (mut base, mut on_match, mut overlay) = match (current, selected) {
             (true, false) => (p.current, p.current_match, p.nth_current),
@@ -773,7 +778,6 @@ impl State {
             base = base.with_bg(bg);
             on_match = on_match.with_bg(bg);
         }
-        let _ = index;
         if self.nth_fields().is_empty() {
             // `nth:regular` undoes what the other fields would have.
             if p.nth & REGULAR != 0 {
@@ -868,7 +872,7 @@ impl State {
             colors = own.into();
         }
         let positions = found.matches.positions(text.as_bytes());
-        let paint = self.paint(index, current, selected, stripe, matched);
+        let paint = self.paint(current, selected, stripe, matched);
         let runs = paint.runs(&colors, &positions, &self.nth_ranges(&text));
         let base = if matched { paint.base } else { paint.base.with_fg(p.nomatch) };
         let split = self.frozen(&text, flow);

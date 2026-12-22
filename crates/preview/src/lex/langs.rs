@@ -354,7 +354,7 @@ JULIA = Code {
         Rule::block("#=", "=#").nests(), Rule::line("#"), Rule::text("\"\"\"").names(), Rule::text("\"").names(),
         Rule::char().apart(), Rule::str("`"),
     ],
-    prefixes: "r b v s raw html md", ident: "!", flags: CALLS | CAPS | AT | SYMBOLS, ..BASE
+    prefixes: "r b v s raw html md", ident: "!", flags: CALLS | CAPS | AT | SYMBOLS,
 };
 MATLAB = Code {
     words: "arguments break case catch continue do else elseif end endfor endfunction endif endwhile enumeration \

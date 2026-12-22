@@ -209,3 +209,29 @@ fn any_text_will_do() {
         }
     }
 }
+
+/// Looking ahead from every bracket for a partner that never comes must not
+/// take time by the square of a line's length.
+#[test]
+fn long_lines_take_no_longer_per_byte() {
+    let cases = [
+        ("Rust", "", "#["), ("PHP code", "", "#["), ("Swift", "", "#"), ("JavaScript", "", "/["),
+        ("Ruby", "", "/["), ("Kotlin", "\"", "$("), ("Swift", "\"", "\\("), ("Python", "f\"", "{a"),
+        ("PowerShell", "", "-"), ("Shell", "", "a|"), ("Makefile", "\t", "a|"), ("YAML", "", " - "),
+        ("Markdown", "", " **a"), ("Markdown", "", "*"), ("reStructuredText", "", ":"), ("TeX", "", "$"),
+    ];
+    let theme = Theme::default();
+    for (name, start, piece) in cases {
+        let lang = langs::named(name).unwrap();
+        let time = |len: usize| {
+            let line = start.to_string() + &piece.repeat(len / piece.len());
+            let begun = std::time::Instant::now();
+            lang.line(line.as_bytes(), &mut lang.start(), &mut Paint::new(&theme));
+            begun.elapsed()
+        };
+        // Ten times the length: a hundred times the time if it is squared.
+        let (short, long) = (time(10_000), time(100_000));
+        let limit = short * 40 + std::time::Duration::from_secs(1);
+        assert!(long < limit, "{name} {piece:?}: {short:?}, then {long:?}");
+    }
+}

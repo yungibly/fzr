@@ -233,9 +233,6 @@ impl Index {
         &self.data[e.off as usize..][..e.len()]
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
     pub fn get(&self, i: usize) -> (&[u8], EntryKind) {
         let e = self.entries[i];
         (self.name_of(e), e.kind())
@@ -329,7 +326,7 @@ mod tests {
     #[test]
     fn finds_files_and_directories() {
         let ix = index(&["a", "b-c", "b.c", "b/x/y", "b0", "c/d/e", "c/d0"]);
-        let find = |p: &str| ix.find(0..ix.len(), p.as_bytes());
+        let find = |p: &str| ix.find(0..ix.entries.len(), p.as_bytes());
         assert_eq!(find("a"), Tracked::File);
         assert_eq!(find("b"), Tracked::Dir);
         assert_eq!(find("b/x"), Tracked::Dir);

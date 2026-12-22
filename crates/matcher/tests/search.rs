@@ -84,6 +84,14 @@ fn read(results: &Results, items: &Snapshot, r: &mut Rng) -> Vec<u32> {
     order
 }
 
+/// What is in the store, except for some leading chunks: the way `--tail`
+/// takes items away.
+fn snapshot(store: &Store, gone: usize) -> Snapshot {
+    let mut items = store.snapshot();
+    items.chunks.drain(..gone.min(items.chunks.len()));
+    items
+}
+
 #[test]
 fn history_does_not_matter() {
     let mut r = Rng(3);
@@ -95,8 +103,9 @@ fn history_does_not_matter() {
         let mut opts = options(&mut r);
         let mut searcher = Searcher::new(opts.clone(), pool.clone());
         let mut query = String::new();
+        let mut gone = 0;
         for _ in 0..40 {
-            match r.below(24) {
+            match r.below(26) {
                 // Type, delete, or start anew.
                 0..=9 => query += r.pick(&["a", "b", "o", "f", "F", "t", "/", " ", " ", "'", "^", "$", " | ", "!", "é", "ⅳ", "1"]),
                 10..=14 => _ = query.pop(),
@@ -108,19 +117,23 @@ fn history_does_not_matter() {
                 }
                 20 | 21 => {
                     // Kill some items.
-                    let items = store.snapshot();
-                    for _ in 0..r.below(20).min(items.total as usize) {
-                        let (c, i) = items.locate(r.below(items.total as usize) as u32);
-                        c.kill(i);
+                    let items = snapshot(&store, gone);
+                    for _ in 0..r.below(20).min(items.chunks.len() * 20) {
+                        let c = &items.chunks[r.below(items.chunks.len())];
+                        c.kill(r.below(c.len()));
                     }
                 }
-                22 => store.clear(),
+                22 => {
+                    store.clear();
+                    gone = 0;
+                }
+                23 | 24 => gone += r.below(2),
                 _ => {
                     // Interrupted before or while it runs.
                     let cancel = Cancel::new();
                     if r.below(2) == 0 {
                         cancel.cancel();
-                        assert!(query.trim().is_empty() || searcher.search(&store.snapshot(), &query, &cancel).is_none());
+                        assert!(searcher.search(&snapshot(&store, gone), &query, &cancel).is_none());
                     } else {
                         let delay = Duration::from_micros(r.below(300) as u64);
                         std::thread::scope(|s| {
@@ -128,7 +141,7 @@ fn history_does_not_matter() {
                                 std::thread::sleep(delay);
                                 cancel.cancel();
                             });
-                            searcher.search(&store.snapshot(), &query, &cancel);
+                            searcher.search(&snapshot(&store, gone), &query, &cancel);
                         });
                     }
                     if r.below(4) == 0 {
@@ -137,7 +150,7 @@ fn history_does_not_matter() {
                     }
                 }
             }
-            let items = store.snapshot();
+            let items = snapshot(&store, gone);
             let results = searcher.search(&items, &query, &Cancel::new()).unwrap();
             let fresh = Searcher::new(opts.clone(), pool.clone())
                 .search(&items, &query, &Cancel::new())
@@ -228,13 +241,13 @@ fn results_are_independent() {
 #[test]
 fn cancelling_is_quick() {
     let store = Store::new();
-    let mut b = ChunkBuilder::new();
     let mut r = Rng(11);
     let long: String = (0..60_000).map(|_| r.pick(PIECES)).collect();
-    for _ in 0..200 {
-        b.push(long.as_bytes());
+    for _ in 0..100 {
+        let mut b = ChunkBuilder::new();
+        (0..2).for_each(|_| b.push(long.as_bytes()));
+        store.push(b);
     }
-    store.push(b);
     let items = store.snapshot();
     let nth = Options { nth: parse_ranges("2..").unwrap(), ..Options::default() };
     let v1 = Options { tiebreak: Criterion::parse_list("chunk").unwrap(), ..Options::default() };

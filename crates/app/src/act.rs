@@ -2,7 +2,7 @@
 use crate::actions::{self, Action, Kind, Target};
 use crate::app::{App, Exit, OK, matcher_options, output_of, view_of};
 use crate::jobs::{Keep, Prepared};
-use crate::keymap::{Trigger, parse_chords};
+use crate::keymap::{Trigger, parse_chords, parse_sequence};
 use crate::options::{Layout, MAX_MULTI, PreviewCommand, PreviewWindow, lines, parse_preview_window};
 use crate::state::{Clicked, Jump, Track};
 use crate::text::width;
@@ -522,7 +522,7 @@ impl App {
 
     fn trigger(&mut self, keys: &str) {
         let was_blocked = self.s.waiting.since.is_some();
-        let keys: Vec<Trigger> = parse_chords(keys, "").unwrap_or_default().into_iter().map(|k| k.0).collect();
+        let keys: Vec<Trigger> = parse_sequence(keys, "").unwrap_or_default().into_iter().map(|k| k.0).collect();
         for (n, &key) in keys.iter().enumerate() {
             // Not from within itself.
             if self.turn.triggering.contains(&key) {

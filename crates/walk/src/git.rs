@@ -252,9 +252,12 @@ impl<'a> Config<'a> {
     }
 }
 
-/// Calls `f(section, subsection, key, value)` for every setting, section and
-/// key in lower case; a key alone has no value. Stops at a syntax error.
-fn parse_config(text: &[u8], f: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<&[u8]>)) {
+/// Gets section, subsection, key and value of a setting.
+type OnSetting<'a> = dyn FnMut(&[u8], &[u8], &[u8], Option<&[u8]>) + 'a;
+
+/// Calls `f` for every setting, section and key in lower case; a key alone has
+/// no value. Stops at a syntax error.
+fn parse_config(text: &[u8], f: &mut OnSetting) {
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     let mut it = text.iter().copied().filter(|&b| b != b'\r').peekable();
     let (mut section, mut sub) = (Vec::new(), Vec::new());

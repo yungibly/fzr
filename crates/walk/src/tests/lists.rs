@@ -2,6 +2,7 @@
 //! 0.76 prints.
 use super::*;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 
 fn opts(walker: &str, skip: &str, roots: &[&Path]) -> WalkOptions {
     let has = |k: &str| walker.split(',').any(|w| w == k);
@@ -144,8 +145,43 @@ fn one_huge_directory_and_a_deep_one() {
         path += &format!("{name}/");
         want.push(format!("{path}f"));
     }
+    // A link that leads back to where it is, with a name long enough that the
+    // system never sees too many links in one path.
+    rustix::fs::symlinkat(".", &dir, "loop".repeat(20)).unwrap();
     want.sort();
     assert_eq!(listed(&options(&t.root), &t.setup), want);
+}
+
+#[test]
+fn many_roots_with_few_descriptors() {
+    const NAME: &str = "tests::lists::many_roots_with_few_descriptors";
+    if std::env::var_os("FZR_TEST_FEW_DESCRIPTORS").is_none() {
+        // The limit holds for a whole process, so this needs its own.
+        let mut child = Command::new("sh");
+        child.args(["-c", "ulimit -n 64 && exec \"$0\" --exact \"$1\""]);
+        child.arg(std::env::current_exe().unwrap()).arg(NAME).env("FZR_TEST_FEW_DESCRIPTORS", "1");
+        let out = child.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        return;
+    }
+    let t = tree("many");
+    let roots: Vec<PathBuf> = (0..200).map(|i| t.root.join(format!("root-{i:03}"))).collect();
+    let mut want = Vec::new();
+    for r in &roots {
+        for f in ["a", "d/b", "e/f/c"] {
+            let file = r.join(f);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            want.push(file.display().to_string());
+        }
+    }
+    let opts = WalkOptions { roots, threads: 4, cache: true, ..WalkOptions::default() };
+    let setup = Setup { cache_dir: Some(t.dir.path().join("cache")), ..setup(t.dir.path()) };
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(run(&opts, &setup).0, want);
+    let (got, stats) = run(&opts, &setup);
+    assert_eq!(got, want);
+    assert_eq!((stats.dirs_read, stats.dirs_reused), (0, 200 * 4));
 }
 
 #[test]

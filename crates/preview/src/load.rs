@@ -360,15 +360,11 @@ impl Loader {
         let mut next_mark = from.offset + facts.spacing();
         let mut seen = 0;
         let truncated = loop {
-            if number % 64 == 0 && cancel.is_cancelled() {
+            if cancel.is_cancelled() {
                 facts.remember(&marks);
                 return Ok(None);
             }
             let offset = lines.offset();
-            if sure && offset >= next_mark {
-                marks.push(Mark { line: number, offset, carry: Some(carry) });
-                next_mark = offset + facts.spacing();
-            }
             let (at, hidden) = match lines.next()? {
                 Next::Line { at, hidden } => (at, hidden),
                 Next::End => {
@@ -378,6 +374,11 @@ impl Loader {
                 Next::Stopped if cancel.is_cancelled() => return Ok(None),
                 Next::Stopped => break true,
             };
+            // Only now is it certain that a line starts at `offset`.
+            if sure && offset >= next_mark {
+                marks.push(Mark { line: number, offset, carry: Some(carry) });
+                next_mark = offset + facts.spacing();
+            }
             if number >= last || (number >= enough && seen > ENOUGH) {
                 break true;
             }
@@ -390,6 +391,7 @@ impl Loader {
                 after_blank = raw.is_empty();
             }
             paint.spans.clear();
+            let before = carry;
             let show = number >= first;
             let (text, spans) = match facts.lang {
                 Some(lang) => {
@@ -404,6 +406,11 @@ impl Loader {
                 }
                 None => (raw, &[][..]),
             };
+            if hidden > 0 {
+                // Most lines leave things as they found them, and the rest
+                // of this one is unseen.
+                carry = before;
+            }
             if show {
                 let mut line = if text.len() > self.max_line || hidden > 0 {
                     let cut = floor_char(text, self.max_line);
