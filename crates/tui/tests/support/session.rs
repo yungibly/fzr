@@ -231,9 +231,15 @@ pub fn shell(args: &[String]) {
     let mut tty = File::options().read(true).write(true).open("/dev/tty").unwrap();
     let fd = tty.as_raw_fd();
     let original = mode(fd);
+    // The kernel sets this by itself when raw mode ends, until the next read.
+    #[cfg(target_vendor = "apple")]
+    const NOT_OURS: libc::tcflag_t = libc::PENDIN;
+    #[cfg(not(target_vendor = "apple"))]
+    const NOT_OURS: libc::tcflag_t = 0;
     let restored = || {
-        let flags = |t: libc::termios| (t.c_lflag, t.c_iflag, t.c_oflag, t.c_cc);
-        if flags(mode(fd)) == flags(original) { "restored" } else { "NOT restored" }
+        let flags = |t: libc::termios| (t.c_lflag & !NOT_OURS, t.c_iflag, t.c_oflag, t.c_cc);
+        let (now, before) = (flags(mode(fd)), flags(original));
+        if now == before { "restored".into() } else { format!("NOT restored: {now:x?}, was {before:x?}") }
     };
     // Raw output, as the text says where the lines end.
     tty.write_all(args[1].as_bytes()).unwrap();
