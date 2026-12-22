@@ -79,3 +79,14 @@ fn editing_while_the_input_is_shown_for_a_moment() {
     s.keys("a");
     s.see_rows(&["▌ 55"]);
 }
+
+/// Later keys must not take the place of the one that began it.
+#[test]
+fn put_in_the_background_types_the_key_that_asked_for_it() {
+    let mut s = Session::start(&format!("seq 9 | $FZR --bind 'a:bg-transform:{WAIT}; echo put'"));
+    s.see("9/9");
+    s.keys("ab");
+    s.see("> b");
+    s.dir.write("go", "");
+    s.see("> ba");
+}

@@ -495,7 +495,7 @@ impl App {
             }
             Kind::BgTransform(_) => {
                 let job = self.prepare(&arg());
-                self.jobs.add((a.kind, arg()), job);
+                self.jobs.add((a.kind, arg()), job, self.turn.typed);
             }
 
             // Bindings.

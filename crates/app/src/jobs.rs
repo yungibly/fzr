@@ -104,6 +104,7 @@ pub struct Finished {
 struct Active {
     id: u64,
     key: Key,
+    typed: Option<char>,
     /// Dropped with `bg-cancel`: its result does not count any more.
     cancelled: bool,
     running: Running,
@@ -114,13 +115,14 @@ struct Active {
 #[derive(Default)]
 pub struct Jobs {
     active: Vec<Active>,
-    waiting: HashMap<Key, Prepared>,
+    /// With the character that was typed when they were asked for.
+    waiting: HashMap<Key, (Prepared, Option<char>)>,
     ids: u64,
 }
 
 impl Jobs {
-    pub fn add(&mut self, key: Key, job: Prepared) {
-        self.waiting.insert(key, job);
+    pub fn add(&mut self, key: Key, job: Prepared, typed: Option<char>) {
+        self.waiting.insert(key, (job, typed));
     }
 
     /// Starts what may run. `done` gets the output on another thread.
@@ -131,20 +133,21 @@ impl Jobs {
         let keys: Vec<Key> = self.waiting.keys().cloned().collect();
         for key in keys {
             if may_run(&self.active, &key) {
-                let job = self.waiting.remove(&key).expect("it is waiting");
+                let (job, typed) = self.waiting.remove(&key).expect("it is waiting");
                 self.ids += 1;
                 let (id, done) = (self.ids, done.clone());
                 let running = run(shell, job, keep(&key), true, move |output| done(Finished { id, output }));
-                self.active.push(Active { id, key, cancelled: false, running });
+                self.active.push(Active { id, key, typed, cancelled: false, running });
             }
         }
     }
 
-    /// The action a finished job was for, unless it has been cancelled.
-    pub fn finish(&mut self, id: u64) -> Option<Key> {
+    /// The action a finished job was for and the character typed back then,
+    /// unless it has been cancelled.
+    pub fn finish(&mut self, id: u64) -> Option<(Key, Option<char>)> {
         let at = self.active.iter().position(|a| a.id == id)?;
         let job = self.active.swap_remove(at);
-        (!job.cancelled).then_some(job.key)
+        (!job.cancelled).then_some((job.key, job.typed))
     }
 
     pub fn cancel(&mut self) {
@@ -190,14 +193,14 @@ mod tests {
         let mut jobs = Jobs::default();
         let key: Key = (Kind::BgTransform(Target::Prompt), String::new());
         for n in 0..6 {
-            jobs.add(key.clone(), job(&format!("sleep 0.2; echo {n}")));
+            jobs.add(key.clone(), job(&format!("sleep 0.2; echo {n}")), None);
             let send = send.clone();
             jobs.start(&shell, |_| Keep::FirstLine, move |f| send.send(f).unwrap());
         }
         let mut seen = Vec::new();
         while !jobs.active.is_empty() {
             let f = receive.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_eq!(jobs.finish(f.id).as_ref(), Some(&key));
+            assert_eq!(jobs.finish(f.id), Some((key.clone(), None)));
             seen.push(f.output);
             let send = send.clone();
             jobs.start(&shell, |_| Keep::FirstLine, move |f| send.send(f).unwrap());
@@ -205,7 +208,7 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["0", "1", "2", "5"]);
 
-        jobs.add(key.clone(), job("sleep 30; echo late"));
+        jobs.add(key.clone(), job("sleep 30; echo late"), None);
         jobs.start(&shell, |_| Keep::FirstLine, move |f| send.send(f).unwrap());
         jobs.cancel();
         let f = receive.recv_timeout(Duration::from_secs(10)).unwrap();

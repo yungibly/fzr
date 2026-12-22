@@ -803,11 +803,13 @@ impl App {
             Cause::Finished(list) => {
                 self.turn.from_job = true;
                 for f in list {
-                    if let Some((Kind::BgTransform(target), _)) = self.jobs.finish(f.id) {
+                    if let Some(((Kind::BgTransform(target), _), typed)) = self.jobs.finish(f.id) {
+                        self.turn.typed = typed;
                         self.guarded(|app| app.assign(target, f.output, None));
                     }
                 }
                 self.turn.from_job = false;
+                self.turn.typed = None;
             }
             Cause::Released => {
                 let pending = std::mem::take(&mut self.s.waiting.pending);
