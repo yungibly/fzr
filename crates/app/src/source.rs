@@ -120,12 +120,15 @@ impl Reading {
         if !env.is_empty() {
             command.env_clear().envs(env);
         }
-        let mut child = command.spawn().map_err(|_| failed())?;
-        let out = child.stdout.take().expect("stdout is a pipe");
-        *state.child.lock().unwrap() = Some(child);
-        if state.cancel.is_cancelled() {
-            state.stop();
-        }
+        let out = {
+            // `stop` waits here: nobody would end the command after us.
+            let mut slot = state.child.lock().unwrap();
+            if state.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let child = slot.insert(command.spawn().map_err(|_| failed())?);
+            child.stdout.take().expect("stdout is a pipe")
+        };
         let read = read_fd(out.as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &|| notify());
         drop(out);
         // The process can still run after closing its output.

@@ -619,10 +619,16 @@ impl State {
             out.released = self.waiting.since.take().is_some();
         }
         let same_load = self.found.as_ref().is_some_and(|f| f.load == found.load);
+        let old = self.found.as_ref().filter(|_| same_load);
+        let withdrawn = old.is_some_and(|f| f.withdrawn != found.withdrawn);
+        let same_request = old.is_some_and(|f| f.request == found.request);
         // The item to keep the cursor on.
         let mut keep = None;
         if same_load && self.track != Track::Off {
             keep = self.current().or_else(|| found.matches.get(0));
+        } else if withdrawn && same_request {
+            // Items that go away by themselves do not move others to the cursor.
+            keep = self.current();
         }
         keep = self.target.take().or(keep);
 
@@ -636,6 +642,14 @@ impl State {
             let first = found.items.shown.chunks.first().map_or(0, |c| c.base());
             let first = first.max(found.items.shown.total.saturating_sub(self.o.tail));
             self.selected.retain(|i| i >= first);
+        }
+        if withdrawn && !self.selected.is_empty() {
+            let count = self.selected.len();
+            self.selected.retain(|i| {
+                let (chunk, n) = found.items.shown.locate(i);
+                !chunk.is_dead(n)
+            });
+            self.version += (self.selected.len() < count) as u64;
         }
         let current_load = found.load == load.id;
         let old = self.found.replace(found);
@@ -868,5 +882,35 @@ impl State {
     /// The nth fields in force, or none if they cover everything.
     pub fn nth_fields(&self) -> &[Range] {
         if self.o.nth.iter().any(Range::is_full) { &[] } else { &self.o.nth }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::tests::opts;
+    use crate::search::tests::Bench;
+
+    /// The walker shows a saved list at once, and then takes out the files
+    /// that are gone.
+    #[test]
+    fn the_cursor_stays_on_its_item_when_others_are_withdrawn() {
+        let b = Bench::new();
+        let r = b.request("seq 9");
+        let found = b.ask(&r);
+        let mut s = State::new(opts(&["-m"]), Theme::empty(), (80, 24));
+        s.apply(found.clone(), found.request, &r.load);
+        s.cursor = 5;
+        [1, 5, 8].iter().for_each(|i| _ = s.select(*i));
+        let mut withdraw = |i: usize| {
+            r.load.store.snapshot().chunks[0].kill(i);
+            // The query is still the same.
+            let next = Found { request: found.request, ..b.ask(&r) };
+            s.apply(next, found.request, &r.load);
+            (s.len(), s.cursor, s.current(), s.selected.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(withdraw(1), (8, 4, Some(5), vec![5, 8]), "before the cursor");
+        assert_eq!(withdraw(7), (7, 4, Some(5), vec![5, 8]), "after it");
+        assert_eq!(withdraw(5), (6, 4, Some(6), vec![8]), "under it");
     }
 }

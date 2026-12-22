@@ -74,8 +74,6 @@ struct News {
     found: Option<Found>,
     finished: Vec<Finished>,
     info: Option<String>,
-    /// The output of the command that `capture` waits for.
-    captured: Option<String>,
     waker: Option<Waker>,
 }
 
@@ -422,20 +420,27 @@ impl App {
     /// typed, not those that happen to be on the screen.
     fn catch_up(&mut self, key: Trigger) {
         use Kind::{Accept, AcceptNonEmpty, AcceptOrPrintQuery, Become, Execute, ExecuteSilent};
-        let uses_item =
-            |a: &Rc<Action>| matches!(a.kind, Accept | AcceptNonEmpty | AcceptOrPrintQuery | Become | Execute | ExecuteSilent);
+        // What `transform` prints may well be `accept`.
+        let uses_item = |a: &Rc<Action>| {
+            let runs = matches!(a.kind, Become | Execute | ExecuteSilent | Kind::Transform(Target::Actions));
+            runs || matches!(a.kind, Accept | AcceptNonEmpty | AcceptOrPrintQuery)
+        };
         let expected = self.s.o.expect.iter().any(|e| e.0 == key);
         if !expected && !self.keymap.get(key).is_some_and(|list| list.iter().any(uses_item)) {
             return;
         }
         let until = Instant::now() + SEARCH_PATIENCE;
-        while self.exit.is_none()
-            && self.s.found.as_ref().is_none_or(|f| f.request < self.query_since)
-            && self.inbox.wait(Some(until))
-        {
+        while self.exit.is_none() && !self.has_caught_up() && self.inbox.wait(Some(until)) {
             self.read_inbox();
             self.settle();
         }
+    }
+
+    fn has_caught_up(&self) -> bool {
+        // Until a content search finds something, the list is that of the
+        // search before it.
+        let live = self.grep.as_ref().is_some_and(|g| g.live);
+        self.s.found.as_ref().is_some_and(|f| f.request >= self.query_since && (!live || f.load == self.load.id))
     }
 
     fn start_load(&mut self, input: Input, sync: bool) {
@@ -470,6 +475,8 @@ impl App {
     /// Takes over new results.
     fn apply(&mut self, found: Found) {
         let (old, applied) = self.s.apply(found, self.submitted, &self.load);
+        // The actions below find the cursor on an item if there is one.
+        self.arrange();
         if let Some(old) = old {
             self.search.discard(old);
         }
@@ -550,15 +557,18 @@ impl App {
     /// Runs a command and returns what it prints. Input that arrives in the
     /// meantime is kept, except that ctrl-c ends the command.
     pub fn capture(&mut self, job: Prepared, keep: Keep) -> String {
-        let to = self.inbox.clone();
-        let running = jobs::run(&self.shell, job, keep, false, move |s| to.post(|n| n.captured = Some(s)));
+        // Nobody looks at this any more if the command has been given up.
+        let captured: Arc<Mutex<Option<String>>> = Arc::default();
+        let (to, slot) = (self.inbox.clone(), captured.clone());
+        let done = move |output| to.post(|_| *slot.lock().unwrap() = Some(output));
+        let running = jobs::run(&self.shell, job, keep, false, done);
         let patience = Instant::now() + COMMAND_PATIENCE;
         let mut drawn = false;
         loop {
             {
                 // Everything else stays there for later.
                 let mut news = self.inbox.news.lock().unwrap();
-                if let Some(output) = news.captured.take() {
+                if let Some(output) = captured.lock().unwrap().take() {
                     return output;
                 }
                 news.any = false;
@@ -579,16 +589,23 @@ impl App {
                 self.fail(&e);
                 return String::new();
             }
+            let mut stopped = false;
             for e in events {
                 match e {
                     tui::Event::Wake => {}
-                    tui::Event::Key(k) if k == Key::ctrl('c') => running.stop(),
+                    tui::Event::Key(k) if k == Key::ctrl('c') => stopped = true,
                     tui::Event::Resize => {
                         self.resized();
                         drawn = false;
                     }
                     e => self.early.push_back(e),
                 }
+            }
+            if stopped {
+                // What the command has started can go on, and keep its output open.
+                running.stop();
+                self.inbox.post(|_| {});
+                return String::new();
             }
         }
     }

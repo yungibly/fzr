@@ -215,7 +215,8 @@ impl Terminal {
     fn begin(&mut self) -> io::Result<()> {
         // Stops here if in the background, so first of all.
         tty::set_mode(&self.input, &tty::raw(&self.original))?;
-        let mut changes = Changes { paste: true, stay: self.full && !self.opts.clear_on_exit, ..guard::changes() };
+        let before = guard::changes();
+        let mut changes = Changes { paste: true, stay: self.full && !self.opts.clear_on_exit, ..before };
         guard::arm(self.output.as_raw_fd(), &self.original);
         self.read_size();
 
@@ -234,8 +235,9 @@ impl Terminal {
         }
         changes.area = None;
         changes.step_up = None;
-        // Terminal.app would print the p of this query.
-        if std::env::var_os("TERM_PROGRAM").is_none_or(|p| p != "Apple_Terminal") {
+        // Terminal.app would print the p of this query. After a stop that was
+        // not our doing, the answer would be about our own setting.
+        if !before.paste && std::env::var_os("TERM_PROGRAM").is_none_or(|p| p != "Apple_Terminal") {
             self.out.extend_from_slice(b"\x1b[?2004$p");
             self.ask(Query::End);
         }
