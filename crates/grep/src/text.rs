@@ -324,6 +324,12 @@ impl<'a> Loader<'a> {
                     break self.text.len() & !1;
                 }
             };
+            // Of what makes a file binary, the first piece may have only the
+            // lines before.
+            let prefix = &self.text[..self.text.len().min(BINARY_PREFIX)];
+            if head && encoding == Encoding::Utf8 && encoding.has_nul(prefix) {
+                break;
+            }
             let rest = self.text[cut..].to_vec();
             self.text.truncate(cut);
             let (len, nul) = self.decode(0, encoding, head);
