@@ -160,6 +160,16 @@ fn fit(popup: &mut Popup) {
     }
 }
 
+/// tmux expands formats in the directory, and ends a command at an argument
+/// that ends in `;`.
+fn in_format(path: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = path.iter().flat_map(|&b| if b == b'#' { vec![b, b] } else { vec![b] }).collect();
+    if out.last() == Some(&b';') {
+        out.insert(out.len() - 1, b'\\');
+    }
+    out
+}
+
 struct Directory(PathBuf);
 
 impl Drop for Directory {
@@ -206,8 +216,7 @@ pub fn run(o: &Options, args: &[OsString], stdin_is_tty: bool) -> io::Result<Out
     line.push(" exec ");
     line.push(quote(std::env::current_exe()?.as_os_str()));
     let here = std::env::current_dir().unwrap_or_else(|_| ".".into()).into_os_string().into_vec();
-    // tmux expands formats in the directory.
-    let here: Vec<u8> = here.iter().flat_map(|&b| if b == b'#' { vec![b, b] } else { vec![b] }).collect();
+    let here = in_format(&here);
     let mut tmux = Command::new("tmux");
     tmux.arg("display-popup").arg("-E").args(placement(popup));
     tmux.arg("-d").arg(OsStr::from_bytes(&here)).args(["sh", "-c"]).arg(line);
@@ -346,6 +355,11 @@ mod tests {
         assert!(like_fzf_tmux(&mut args).is_err_and(|e| e.contains("invalid popup option")));
         let mut args = vec!["-d".into(), "--fzf-tmux".into()];
         assert_eq!((like_fzf_tmux(&mut args), args.len()), (Ok(None), 2));
+    }
+
+    #[test]
+    fn directories_that_mean_something_to_tmux() {
+        assert_eq!(in_format(b"/a;/#(b)#;"), b"/a;/##(b)##\\;");
     }
 
     #[test]
