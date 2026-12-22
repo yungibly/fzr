@@ -54,3 +54,15 @@ fn put_of_nothing_is_not_put_of_the_key() {
     s.keys("ab");
     s.see("> xb");
 }
+
+/// The way to change the query of a finder without an input line.
+#[test]
+fn editing_while_the_input_is_shown_for_a_moment() {
+    let mut s = Session::start(
+        "seq 100 | $FZR --no-input --bind 'a:show-input+change-query(55)+hide-input,b:change-query(66)+up'",
+    );
+    s.see("▌ 9");
+    s.keys("b");
+    s.keys("a");
+    s.see_rows(&["▌ 55"]);
+}

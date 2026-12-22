@@ -758,7 +758,8 @@ impl App {
             self.run_cause(cause);
         }
 
-        let edited = !self.s.o.no_input && typed_query != self.s.line.as_str();
+        // Actions have already undone what they did to a hidden query.
+        let edited = typed_query != self.s.line.as_str();
         self.turn.changed |= edited;
         if edited {
             self.run_event(Event::Change);
