@@ -9,16 +9,6 @@ ingestion, a walker that knows `.gitignore` and the git index, saved file
 lists shown before the walk finishes, and content search and previews that
 run in-process.
 
-## Baseline (fzf 0.76.0, 4 cores, 1,630,801 paths, 127 MB)
-
-| step | time |
-| --- | --- |
-| read the list from stdin | 400 ms |
-| query `a` (93% match) | 185 ms |
-| query `src` (75% match) | 523 ms |
-| query `chrbrowsui` (5% match) | 126 ms |
-| query `webkitlayouttest` (20% match) | 899 ms |
-
 ## Deliberate differences from fzf
 
 - Output keeps the original bytes of items that are not valid UTF-8. fzf
@@ -31,6 +21,8 @@ run in-process.
   `__fzfcmd` prints `fzr --fzf-tmux LAYOUT --`; what stands between the two is
   read as fzf-tmux would read it.
 - Previews show control characters, such as `^@` for NUL. fzf leaves them out.
+- `--grep` does not follow symbolic links unless `--walker` says so. Listing
+  files does, as in fzf.
 - The list stays as it is until a `reload` has items to show, even if the query
   is edited in the meantime. fzf empties it then.
 
@@ -40,7 +32,7 @@ Data flows left to right: a source (`core::ingest`, `walk`, `grep`) appends
 chunks to a `Store`; `matcher` turns a `Snapshot` and a query into `Results`;
 `app` draws them with `tui` and `preview`.
 
-Signatures below are contracts. Owners may add to them but not change them.
+The signatures below are the ones that the crates rely on; there are more.
 
 ### core
 `Chunk`, `ChunkBuilder`, `Store`, `Snapshot`, `Pool`, `Cancel`, `Style`,
@@ -58,6 +50,7 @@ pub struct IngestOptions {
     pub delimiter: u8,              // b'\n', or 0 for --read0
     pub ansi: bool,                 // strip colours into Chunk::colors
     pub transform: Option<Transform>, // --with-nth and friends
+    pub pace: Option<Pace>,         // told how much was read; may wait
 }
 /// Appends display text for one line; returning false drops the line.
 pub type Transform = Arc<dyn Fn(&[u8], &mut Vec<u8>) -> bool + Send + Sync>;
@@ -171,26 +164,15 @@ pub enum Event { Key(Key), Mouse(Mouse), Paste(String), Resize, Wake }
 The `fzr` binary: options, key bindings and actions, layout, the event loop,
 `--filter`, and shell integration.
 
-## Working rules
+## Working on it
 
-- Touch only the files you own. To get something changed elsewhere, work
-  around it and say so in your report.
-- The orchestrator commits. Do not run git commands that write.
-- Run every build and test through `scripts/build-lock`, with your own
-  `CARGO_TARGET_DIR` under the scratch directory you are given. Build
-  benchmarks first, then run only the finished binary through
-  `scripts/bench-lock`; keep each run under a minute.
-- Keep any one process under 2 GB of memory. The machine has 16 GB for
-  everyone and no swap, and running out can restart it.
-- Support Linux and macOS, x86-64 and aarch64. Every SIMD path needs runtime
-  detection or a baseline the target guarantees, and a scalar fallback.
-  Check both: `cargo check --target aarch64-apple-darwin` and, for SIMD code,
-  tests under `--target aarch64-unknown-linux-gnu` with
+- Every vector path needs runtime detection or a baseline that the target
+  guarantees, and plain code to fall back on. `FZR_VERIFY=4000 cargo test -p
+  fzr-matcher --profile bench` compares all that the CPU has with the scalar
+  reference for longer than the default does.
+- The ARM code can be tested on x86-64 with `--target aarch64-unknown-linux-gnu`,
   `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc` and
   `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64-static -L /usr/aarch64-linux-gnu"`.
 - `unsafe` needs a `// SAFETY:` comment that names the invariant relied on.
-- Few dependencies: each must earn its start-up time and build time.
-- Comments say what the code cannot. No history, no narration, no TODOs left
-  behind. Nothing in the repository mentions the tools or models used.
+- Dependencies are few: each must earn its start-up time and build time.
 - Code ported from fzf says so once per file; `NOTICE` carries its licence.
-- Report measurements as measured, including the ones that disappoint.
