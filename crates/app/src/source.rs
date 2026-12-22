@@ -11,7 +11,8 @@ use std::io;
 use std::os::fd::AsFd;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Called from any thread when a load has more items, or is done.
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -43,6 +44,8 @@ pub struct Load {
     pub id: u64,
     /// Show nothing of it before it is complete, for `reload-sync`.
     pub sync: bool,
+    /// Reading waits if it is too far ahead, see [`Load::taken`].
+    pub paced: bool,
     pub store: Arc<Store>,
     state: Arc<State>,
 }
@@ -56,6 +59,27 @@ struct State {
     error: OnceLock<String>,
     /// The command, as long as it has not been waited for.
     child: Mutex<Option<Child>>,
+    lead: Lead,
+}
+
+/// How far reading is ahead of whoever takes the items, in bytes.
+#[derive(Default)]
+struct Lead {
+    bytes: Mutex<usize>,
+    less: Condvar,
+}
+
+/// The most that [`Lead`] may be if there is a limit.
+pub const MAX_LEAD: usize = if cfg!(test) { 4 << 20 } else { 64 << 20 };
+
+impl Lead {
+    fn wait(&self, read: usize, cancel: &Cancel) {
+        let mut bytes = self.bytes.lock().unwrap();
+        *bytes += read;
+        while *bytes > MAX_LEAD && !cancel.is_cancelled() {
+            bytes = self.less.wait_timeout(bytes, Duration::from_millis(50)).unwrap().0;
+        }
+    }
 }
 
 impl State {
@@ -72,6 +96,9 @@ impl State {
 pub struct Reading {
     pub delimiter: u8,
     pub ansi: bool,
+    /// Items are taken one after the other, and only the last ones are kept.
+    /// Without a limit, those that wait for that could fill the memory.
+    pub paced: bool,
     pub shell: Shell,
     pub pool: Arc<Pool>,
 }
@@ -82,21 +109,28 @@ impl Reading {
         Reading {
             delimiter: if o.read0 { 0 } else { b'\n' },
             ansi: o.ansi && !raw,
+            paced: o.ansi && raw && o.tail > 0,
             shell: Shell::new(&o.with_shell),
             pool,
         }
     }
 
-    fn ingest(&self) -> IngestOptions {
-        IngestOptions { delimiter: self.delimiter, ansi: self.ansi, transform: None }
+    fn ingest(&self, state: &Arc<State>) -> IngestOptions {
+        let state = state.clone();
+        IngestOptions {
+            delimiter: self.delimiter,
+            ansi: self.ansi,
+            transform: None,
+            pace: self.paced.then(|| Arc::new(move |n| state.lead.wait(n, &state.cancel)) as _),
+        }
     }
 
     /// Reads all of `input` into `store`. An error is one to show to the user.
-    fn run(&self, input: Input, store: &Store, state: &State, notify: &Notify) -> Result<(), String> {
+    fn run(&self, input: Input, store: &Store, state: &Arc<State>, notify: &Notify) -> Result<(), String> {
         let progress = || notify();
         match input {
             Input::Stdin => {
-                read_fd(io::stdin().as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &progress)
+                read_fd(io::stdin().as_fd(), store, &self.ingest(state), &self.pool, &state.cancel, &progress)
                     .map_err(|e| format!("Cannot read standard input: {e}"))
             }
             Input::Command(job) => self.command(job, store, state, notify),
@@ -112,7 +146,7 @@ impl Reading {
         }
     }
 
-    fn command(&self, job: Job, store: &Store, state: &State, notify: &Notify) -> Result<(), String> {
+    fn command(&self, job: Job, store: &Store, state: &Arc<State>, notify: &Notify) -> Result<(), String> {
         let Job { line, env, files } = job;
         let failed = || format!("Command failed: {}", String::from_utf8_lossy(&line));
         let mut command = self.shell.background(&line, env);
@@ -126,7 +160,7 @@ impl Reading {
             let child = slot.insert(command.spawn().map_err(|_| failed())?);
             child.stdout.take().expect("stdout is a pipe")
         };
-        let read = read_fd(out.as_fd(), store, &self.ingest(), &self.pool, &state.cancel, &|| notify());
+        let read = read_fd(out.as_fd(), store, &self.ingest(state), &self.pool, &state.cancel, &|| notify());
         drop(out);
         // The process can still run after closing its output.
         let status = wait(&state.child);
@@ -143,8 +177,10 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 impl Load {
     pub fn start(input: Input, sync: bool, reading: &Reading, notify: Notify) -> Load {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let load = Load { id, sync, store: Store::new(), state: Arc::default() };
-        let (store, state, reading) = (load.store.clone(), load.state.clone(), reading.clone());
+        // If `sync` is set, nobody takes items before they are all there.
+        let reading = Reading { paced: reading.paced && !sync, ..reading.clone() };
+        let load = Load { id, sync, paced: reading.paced, store: Store::new(), state: Arc::default() };
+        let (store, state) = (load.store.clone(), load.state.clone());
         let run = move || {
             if let Err(e) = reading.run(input, &store, &state, &notify) {
                 let _ = state.error.set(e);
@@ -158,8 +194,9 @@ impl Load {
 
     /// Reads everything before returning.
     pub fn complete(input: Input, reading: &Reading) -> Load {
-        let load = Load { id: 0, sync: true, store: Store::new(), state: Arc::default() };
+        let load = Load { id: 0, sync: true, paced: false, store: Store::new(), state: Arc::default() };
         let quiet: Notify = Arc::new(|| {});
+        let reading = Reading { paced: false, ..reading.clone() };
         if let Err(e) = reading.run(input, &load.store, &load.state, &quiet) {
             let _ = load.state.error.set(e);
         }
@@ -180,6 +217,15 @@ impl Load {
     /// Its items can replace those of the load before it.
     pub fn ready(&self) -> bool {
         self.done() || !self.sync && self.store.total() > 0
+    }
+    /// How far reading is ahead, to be told to [`Load::taken`] once all that
+    /// is in the store by now has been taken.
+    pub fn lead(&self) -> usize {
+        *self.state.lead.bytes.lock().unwrap()
+    }
+    pub fn taken(&self, lead: usize) {
+        *self.state.lead.bytes.lock().unwrap() -= lead;
+        self.state.lead.less.notify_all();
     }
     /// Stops reading, and kills the command if there is one.
     pub fn stop(&self) {
@@ -220,9 +266,9 @@ pub fn default_input(stdin_is_tty: bool, o: &Options) -> Input {
     }
 }
 
-/// The most memory that `--grep` may use for file contents: an eighth of what
-/// the machine has, and no more than 2 GB. Larger trees are read from disk.
-pub fn grep_budget() -> usize {
+/// The most memory for file contents with `--grep`, and for the output of a
+/// preview command: an eighth of what the machine has, and no more than 2 GB.
+pub fn budget() -> usize {
     // SAFETY: sysconf has no preconditions.
     let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
     let total = (pages.max(0) as usize).saturating_mul(size.max(0) as usize);
@@ -235,7 +281,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn reading() -> Reading {
-        Reading { delimiter: b'\n', ansi: false, shell: Shell::new("sh -c"), pool: Pool::new(2) }
+        Reading { delimiter: b'\n', ansi: false, paced: false, shell: Shell::new("sh -c"), pool: Pool::new(2) }
     }
 
     fn load(line: &str) -> Load {

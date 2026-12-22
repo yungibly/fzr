@@ -305,7 +305,7 @@ impl App {
             input
         } else if let Some(g) = &o.grep {
             // Reading files begins before anything is typed.
-            let session = GrepSession::new(source::walk_options(&o), pool, source::grep_budget());
+            let session = GrepSession::new(source::walk_options(&o), pool, source::budget());
             let session = Arc::new(session);
             let options = grep_options(&o, g);
             let other = if o.prompt == "> " {
