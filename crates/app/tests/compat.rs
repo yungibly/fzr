@@ -4,6 +4,19 @@ mod support;
 use std::process::Command;
 use support::{Dir, Session, run, run_in};
 
+/// Waits for the file `go`, but not for ever: nobody stops the command when a
+/// test fails.
+const WAIT: &str = "for i in $(seq 400); do [ -e go ] && break; sleep 0.05; done";
+
+#[test]
+fn waiting_for_the_input_from_the_start() {
+    let bind = "start:wait+last+transform-prompt(echo {}...)";
+    let mut s = Session::start(&format!("(seq 9; {WAIT}; echo last) | $FZR --bind '{bind}'"));
+    s.see("9/9 (..)");
+    s.dir.write("go", "");
+    s.see("last...");
+}
+
 /// As with a search tool that is run for every key and does not like what has
 /// been typed so far.
 #[test]

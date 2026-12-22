@@ -160,7 +160,8 @@ pub struct State {
     pub filter_selection: bool,
     pub jump: Jump,
     pub waiting: Waiting,
-    /// The results of something the user did are still to come.
+    /// The results of something the user did are still to come, or not all
+    /// input has been read.
     pub searching: bool,
 
     pub header_visible: bool,
@@ -230,7 +231,7 @@ impl State {
             filter_selection: false,
             jump: Jump::Off,
             waiting: Waiting::default(),
-            searching: false,
+            searching: true,
             header_visible: true,
             header_click: Clicked::default(),
             footer_click: Clicked::default(),
