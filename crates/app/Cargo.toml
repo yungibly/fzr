@@ -15,3 +15,8 @@ fzr-walk.workspace = true
 fzr-grep.workspace = true
 fzr-preview.workspace = true
 fzr-tui.workspace = true
+libc.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+unicode-width = "0.2"

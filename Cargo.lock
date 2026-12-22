@@ -37,6 +37,9 @@ dependencies = [
  "fzr-preview",
  "fzr-tui",
  "fzr-walk",
+ "libc",
+ "memchr",
+ "unicode-width",
 ]
 
 [[package]]
