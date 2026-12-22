@@ -87,6 +87,7 @@ impl Budget {
     pub fn new(total: usize) -> Budget {
         Budget { text: total - total / 8, total, used: AtomicUsize::new(0) }
     }
+    #[allow(deprecated)] // Its new name, `try_update`, is not in Rust 1.89.
     fn take(&self, n: usize, limit: usize) -> bool {
         let add = |used: usize| used.checked_add(n).filter(|&u| u <= limit);
         self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add).is_ok()

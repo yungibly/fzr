@@ -1,5 +1,5 @@
 //! Time from request to document, and what running a command costs instead:
-//! `bench [--bat PATH] [--runs N] FILE...`
+//! `preview_bench [--bat PATH] [--runs N] FILE...`
 //!
 //! "cold" drops the file, though not the command, from the page cache first.
 use fzr_preview::{Doc, PreviewOptions, Previewer, Request};
