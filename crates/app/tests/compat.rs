@@ -109,3 +109,12 @@ fn reloading_with_the_search_turned_off() {
     s.see("> 9");
     assert!(s.shows("200/200"));
 }
+
+/// The other end of the pipe that all have open sees its end only when none is
+/// left.
+#[test]
+fn commands_end_with_us_even_while_they_start() {
+    let line = "for i in $(seq 100); do $FZR --bind 'start:reload(sleep 60)+abort' < /dev/null; done \
+                9>&1 > /dev/null | cat; echo ended >&2";
+    Session::start(line).see("ended");
+}
