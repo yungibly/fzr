@@ -79,9 +79,8 @@ impl Plan {
     /// None if the vector code cannot handle the pattern.
     pub fn new(p: &FuzzyPattern) -> Option<Plan> {
         let m = p.bytes.len();
-        let supported = |&b: &u8| {
-            (2..128).contains(&b) && (p.case_sensitive || !b.is_ascii_uppercase())
-        };
+        let supported =
+            |&b: &u8| (2..128).contains(&b) && (p.case_sensitive || !b.is_ascii_uppercase());
         if m > MAX_PATTERN || !p.bytes.iter().all(supported) {
             return None;
         }

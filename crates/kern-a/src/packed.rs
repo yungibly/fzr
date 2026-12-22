@@ -207,7 +207,8 @@ unsafe fn run_as<const M: usize, const MERGED: bool>(
             for at in (w * 64..).step_by(8).take(8) {
                 let mut some = (bits >> (at % 64)) as u8;
                 while some != 0 {
-                    let spans = _mm512_maskz_loadu_epi64(some, items.as_ptr().wrapping_add(at).cast());
+                    let spans =
+                        _mm512_maskz_loadu_epi64(some, items.as_ptr().wrapping_add(at).cast());
                     // Positions only tell distances below 256.
                     let long = _mm512_cmpge_epu64_mask(spans, _mm512_set1_epi64(256 << 32));
                     let alone = if stream_by { long & some } else { some };
@@ -227,7 +228,8 @@ unsafe fn run_as<const M: usize, const MERGED: bool>(
                     let ItemSpan { off, len } = items[i];
                     let len = len as usize;
                     if len * M > V2_MAX_CELLS {
-                        if let Some(Long::Score(score)) = long_item(s.kernel, plan, s.chunk.text(i)) {
+                        if let Some(Long::Score(score)) = long_item(s.kernel, plan, s.chunk.text(i))
+                        {
                             scorer.score(g, out);
                             out.push(Hit { item: i as u32, score });
                         }
@@ -531,7 +533,8 @@ impl<const M: usize> Scorer<'_, M> {
                 let (codes, left) = self.columns(g, at);
                 for (c, &code) in codes[..BLOCK.min(longest - at)].iter().enumerate() {
                     let own = Avx512::lut(bonus, _mm512_and_si512(code, Avx512::splat(15)));
-                    let open = Avx512::gt(undecided, best) & Avx512::gt(left, Avx512::splat(c as u8));
+                    let open =
+                        Avx512::gt(undecided, best) & Avx512::gt(left, Avx512::splat(c as u8));
                     best = _mm512_mask_max_epu8(best, open, best, own);
                 }
             }

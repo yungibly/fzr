@@ -222,9 +222,9 @@ impl Input<'_> {
         for l in g.n..lanes {
             (g.off[l], g.len[l]) = (g.off[g.n - 1], g.len[g.n - 1]);
         }
-        debug_assert!(g.len[..g.n].iter().all(|&l| {
-            (g.shortest..=g.longest).contains(&(l as usize))
-        }));
+        debug_assert!(
+            g.len[..g.n].iter().all(|&l| { (g.shortest..=g.longest).contains(&(l as usize)) })
+        );
     }
 
     /// Transposes the 16 columns from `at`. Those past an item's end are 255.
@@ -799,7 +799,9 @@ unsafe fn recurrence<S: Simd, H: Score<S>>(
             macro_rules! pass {
                 ($r:literal) => {
                     match (lower, next == m) {
-                        (false, false) => pass::<S, H, $r, false, false, false>(i, &k, c, band, row),
+                        (false, false) => {
+                            pass::<S, H, $r, false, false, false>(i, &k, c, band, row)
+                        }
                         (false, true) => pass::<S, H, $r, false, true, false>(i, &k, c, band, row),
                         (true, false) => pass::<S, H, $r, false, false, true>(i, &k, c, band, row),
                         (true, true) => pass::<S, H, $r, false, true, true>(i, &k, c, band, row),

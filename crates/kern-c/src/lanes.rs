@@ -18,6 +18,10 @@
 //! largest gain a row can bring. What would be negative is stored as zero and
 //! may be wrong from there on, but an error can never reach a final score
 //! above a known limit; see [`Bias`].
+// The functions here need the instruction set of their type parameter, and
+// pointers and batches as described where these come from. Blocks around each
+// operation would say nothing beyond that.
+#![allow(unsafe_op_in_unsafe_fn)]
 use fzr_core::kernel::*;
 
 /// Vectors of bytes. All functions need the instruction set of the type.
@@ -33,6 +37,8 @@ pub trait Lanes: Copy {
     /// Loads 16 bytes from each of `base + SCALE * at[i]` for every 16th `i`
     /// below `N`.
     unsafe fn load_parts<const SCALE: usize>(base: *const u8, at: *const u32) -> Self::V;
+    /// Fetches a cache line, which need not exist.
+    unsafe fn prefetch(p: *const u8);
     unsafe fn add(a: Self::V, b: Self::V) -> Self::V;
     unsafe fn sub(a: Self::V, b: Self::V) -> Self::V;
     /// `a - b`, or zero if that is negative.
@@ -45,13 +51,19 @@ pub trait Lanes: Copy {
     /// Entry of a table of 64 for each lane, which must be below 64. `n` is
     /// the number of entries in use.
     unsafe fn lookup64(table: &[u8; 64], n: usize, i: Self::V) -> Self::V;
+    /// For each of 64 characters `c`, which of `sets` have a bit in common with
+    /// `pair[0][c & 15] & pair[1][c >> 4]`.
+    unsafe fn sets<const K: usize>(
+        pair: &[Self::V; 2],
+        sets: &[u8; K],
+        text: *const u8,
+    ) -> [u64; K];
     unsafe fn none() -> Self::M;
     unsafe fn eq(a: Self::V, b: Self::V) -> Self::M;
     unsafe fn ge(a: Self::V, b: Self::V) -> Self::M;
     unsafe fn gt(a: Self::V, b: Self::V) -> Self::M;
     unsafe fn and(a: Self::M, b: Self::M) -> Self::M;
     unsafe fn or(a: Self::M, b: Self::M) -> Self::M;
-    unsafe fn and_not(a: Self::M, b: Self::M) -> Self::M;
     /// `eq`, `ge` and `gt` where `m` is set.
     unsafe fn eq_and(m: Self::M, a: Self::V, b: Self::V) -> Self::M;
     unsafe fn ge_and(m: Self::M, a: Self::V, b: Self::V) -> Self::M;
@@ -138,21 +150,17 @@ impl<L: Lanes> Widths<L> {
             least = c.min(least);
             most = c.max(most);
         }
-        unsafe {
-            Widths {
-                cols: L::load(cols.as_ptr()),
-                off: L::load(off.as_ptr()),
-                least: least as usize,
-                most: most as usize,
-            }
+        Widths {
+            cols: L::load(cols.as_ptr()),
+            off: L::load(off.as_ptr()),
+            least: least as usize,
+            most: most as usize,
         }
     }
     /// `v`, or zero in lanes that do not have column `x`.
     #[inline(always)]
     unsafe fn within(&self, x: usize, v: L::V) -> L::V {
-        unsafe {
-            if x < self.least { v } else { L::keep(L::gt(self.cols, L::splat(x as u8)), v) }
-        }
+        if x < self.least { v } else { L::keep(L::gt(self.cols, L::splat(x as u8)), v) }
     }
 }
 
@@ -203,27 +211,25 @@ unsafe fn transpose<L: Lanes, const SCALE: usize, const ALL: bool>(
     base: *const u8,
     at: &[u32; 64],
 ) -> [L::V; 16] {
-    unsafe {
-        let mut v = [L::splat(0); 16];
-        for i in 0..16 {
-            v[i] = L::load_parts::<SCALE>(base, at.as_ptr().add(i));
-        }
-        // Four perfect shuffles of 256 bytes move the byte at (r, c) to (c, r).
-        for _ in 0..4 {
-            let mut t = v;
-            for i in 0..8 {
-                (t[2 * i], t[2 * i + 1]) = L::zip(v[i], v[i + 8]);
-            }
-            v = t;
-        }
-        if !ALL {
-            // Spares the compiler half of the work above.
-            for i in 8..16 {
-                v[i] = v[0];
-            }
-        }
-        v
+    let mut v = [L::splat(0); 16];
+    for i in 0..16 {
+        v[i] = L::load_parts::<SCALE>(base, at.as_ptr().add(i));
     }
+    // Four perfect shuffles of 256 bytes move the byte at (r, c) to (c, r).
+    for _ in 0..4 {
+        let mut t = v;
+        for i in 0..8 {
+            (t[2 * i], t[2 * i + 1]) = L::zip(v[i], v[i + 8]);
+        }
+        v = t;
+    }
+    if !ALL {
+        // Spares the compiler half of the work above.
+        for i in 8..16 {
+            v[i] = v[0];
+        }
+    }
+    v
 }
 
 /// 16 columns of a batch.
@@ -236,21 +242,13 @@ impl<L: Lanes> Columns16<L> {
     /// Those from `16 * part` on, of which `n` are of interest.
     #[inline(always)]
     unsafe fn new<D: Decode<L>>(t: Text, b: Batch, part: usize, n: usize) -> Self {
-        unsafe {
-            if n <= 8 {
-                Self::load::<D, false>(t, b, part)
-            } else {
-                Self::load::<D, true>(t, b, part)
-            }
-        }
+        if n <= 8 { Self::load::<D, false>(t, b, part) } else { Self::load::<D, true>(t, b, part) }
     }
     #[inline(always)]
     unsafe fn load<D: Decode<L>, const ALL: bool>(t: Text, b: Batch, part: usize) -> Self {
-        unsafe {
-            let pos = transpose::<L, 1, ALL>(t.pos.add(16 * part), b.starts);
-            let (prev, cur) = Self::chars::<D, ALL>(t, b, part);
-            Columns16 { cur, pos, prev }
-        }
+        let pos = transpose::<L, 1, ALL>(t.pos.add(16 * part), b.starts);
+        let (prev, cur) = Self::chars::<D, ALL>(t, b, part);
+        Columns16 { cur, pos, prev }
     }
     /// Only `prev` and `cur`.
     #[inline(always)]
@@ -259,31 +257,32 @@ impl<L: Lanes> Columns16<L> {
         b: Batch,
         part: usize,
     ) -> ([L::V; 16], [L::V; 16]) {
-        unsafe {
-            if !D::PAIRS {
-                let cur = transpose::<L, 1, ALL>(t.cur.add(16 * part), b.starts);
-                return (cur, cur);
-            }
-            let from = t.cur.add(32 * part);
-            let low = transpose::<L, 2, true>(from, b.starts);
-            let high = if ALL { transpose::<L, 2, true>(from.add(16), b.starts) } else { low };
-            let (mut prev, mut cur) = (low, low);
-            for x in 0..8 {
-                (prev[x], cur[x]) = (low[2 * x], low[2 * x + 1]);
-                (prev[8 + x], cur[8 + x]) = (high[2 * x], high[2 * x + 1]);
-            }
-            (prev, cur)
+        if !D::PAIRS {
+            let cur = transpose::<L, 1, ALL>(t.cur.add(16 * part), b.starts);
+            return (cur, cur);
         }
+        let from = t.cur.add(32 * part);
+        let low = transpose::<L, 2, true>(from, b.starts);
+        let high = if ALL { transpose::<L, 2, true>(from.add(16), b.starts) } else { low };
+        let (mut prev, mut cur) = (low, low);
+        for x in 0..8 {
+            (prev[x], cur[x]) = (low[2 * x], low[2 * x + 1]);
+            (prev[8 + x], cur[8 + x]) = (high[2 * x], high[2 * x + 1]);
+        }
+        (prev, cur)
     }
-    /// Only `cur`.
+    /// The same for `n` columns.
     #[inline(always)]
-    unsafe fn cur<D: Decode<L>>(t: Text, b: Batch, part: usize, n: usize) -> [L::V; 16] {
-        unsafe {
-            if n <= 8 {
-                Self::chars::<D, false>(t, b, part).1
-            } else {
-                Self::chars::<D, true>(t, b, part).1
-            }
+    unsafe fn first_chars<D: Decode<L>>(
+        t: Text,
+        b: Batch,
+        part: usize,
+        n: usize,
+    ) -> ([L::V; 16], [L::V; 16]) {
+        if n <= 8 {
+            Self::chars::<D, false>(t, b, part)
+        } else {
+            Self::chars::<D, true>(t, b, part)
         }
     }
 }
@@ -291,9 +290,8 @@ impl<L: Lanes> Columns16<L> {
 /// Maps bonuses of at least 8 to themselves plus `run`, others to zero.
 #[inline(always)]
 unsafe fn strong_table<L: Lanes>(run: u8) -> L::V {
-    let t: [u8; 64] =
-        std::array::from_fn(|b| if b % 16 >= 8 { (b % 16) as u8 + run } else { 0 });
-    unsafe { L::load(t.as_ptr()) }
+    let t: [u8; 64] = std::array::from_fn(|b| if b % 16 >= 8 { (b % 16) as u8 + run } else { 0 });
+    L::load(t.as_ptr())
 }
 
 /// What `score_short` knows of the rows before a column.
@@ -324,22 +322,20 @@ impl<L: Lanes, const M: usize> State<L, M> {
     /// Any row but the first.
     #[inline(always)]
     unsafe fn row(&mut self, i: usize, codes: &[L::V; M], t: &Now<L>) {
-        unsafe {
-            let next = L::eq_and(self.ran[i - 1], t.dist, L::splat(1));
-            let diag = L::subs(self.gap[i - 1], t.skipped);
-            let score = L::add(diag, L::max_or(next, t.in_run, self.first[i - 1], t.alone));
-            let hit = L::eq(t.code, self.want[i]);
-            if i == M - 1 {
-                self.best = L::max_or(hit, self.best, score, self.best);
-                return;
-            }
-            let own = L::subs(self.gap[i], t.dist);
-            let take = L::ge_and(hit, score, own);
-            self.gap[i] = L::sub_or(take, score, L::splat(2), own);
-            self.first[i] = L::max_or(next, self.first[i - 1], t.strong, t.start);
-            self.ran[i] = take;
-            self.want[i + 1] = L::select(take, codes[i + 1], self.want[i + 1]);
+        let next = L::eq_and(self.ran[i - 1], t.dist, L::splat(1));
+        let diag = L::subs(self.gap[i - 1], t.skipped);
+        let score = L::add(diag, L::max_or(next, t.in_run, self.first[i - 1], t.alone));
+        let hit = L::eq(t.code, self.want[i]);
+        if i == M - 1 {
+            self.best = L::max_or(hit, self.best, score, self.best);
+            return;
         }
+        let own = L::subs(self.gap[i], t.dist);
+        let take = L::ge_and(hit, score, own);
+        self.gap[i] = L::sub_or(take, score, L::splat(2), own);
+        self.first[i] = L::max_or(next, self.first[i - 1], t.strong, t.start);
+        self.ran[i] = take;
+        self.want[i + 1] = L::select(take, codes[i + 1], self.want[i + 1]);
     }
 }
 
@@ -354,74 +350,72 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
     out: &mut [u8; 64],
 ) {
     const { assert!(M >= 2 && M <= SHORT_ROWS) };
-    unsafe {
-        let w = Widths::<L>::new(b);
-        let mut codes = [L::splat(0); M];
-        for i in 0..M {
-            codes[i] = L::splat(d.row(i));
-        }
-        let strong_of = strong_table::<L>(RUN);
-        let mut s = State::<L, M> {
-            gap: [L::splat(0); M],
-            first: [L::splat(0); M],
-            ran: [L::none(); M],
-            want: [L::splat(d.row(M)); M],
-            best: L::splat(0),
-        };
-        let mut before = w.off;
-        for part in 0..w.most.div_ceil(16) {
-            let n = (w.most - 16 * part).min(16);
-            let c = Columns16::<L>::new::<D>(text, b, part, n);
-            for x in 0..n {
-                let mut bonus = d.bonus(c.cur[x], c.prev[x]);
-                if part + x == 0 {
-                    let start = L::eq(before, c.pos[0]);
-                    bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
-                }
-                let dist = L::sub(c.pos[x], before);
-                before = c.pos[x];
-                let in_run = L::add(bonus, L::splat(RUN));
-                let t = Now::<L> {
-                    code: w.within(16 * part + x, d.code(c.cur[x])),
-                    dist,
-                    skipped: L::sub(dist, L::splat(1)),
-                    alone: L::add(bonus, L::splat(RUN - 2)),
-                    in_run,
-                    start: L::max(in_run, L::splat(RUN + CONSECUTIVE)),
-                    strong: L::lookup(strong_of, bonus),
-                };
-                // From the last on, as each needs what the one before it was
-                // in the previous column. Not a loop: with constant indices
-                // the arrays live in registers.
-                if M > 7 {
-                    s.row(7, &codes, &t);
-                }
-                if M > 6 {
-                    s.row(6, &codes, &t);
-                }
-                if M > 5 {
-                    s.row(5, &codes, &t);
-                }
-                if M > 4 {
-                    s.row(4, &codes, &t);
-                }
-                if M > 3 {
-                    s.row(3, &codes, &t);
-                }
-                if M > 2 {
-                    s.row(2, &codes, &t);
-                }
-                s.row(1, &codes, &t);
-                let hit = L::eq(t.code, codes[0]);
-                let twice = L::add(L::add(bonus, bonus), L::splat(RUN - 4));
-                s.gap[0] = L::select(hit, twice, L::subs(s.gap[0], dist));
-                s.first[0] = t.start;
-                s.ran[0] = hit;
-                s.want[1] = L::select(hit, codes[1], s.want[1]);
-            }
-        }
-        L::store(out.as_mut_ptr(), s.best);
+    let w = Widths::<L>::new(b);
+    let mut codes = [L::splat(0); M];
+    for i in 0..M {
+        codes[i] = L::splat(d.row(i));
     }
+    let strong_of = strong_table::<L>(RUN);
+    let mut s = State::<L, M> {
+        gap: [L::splat(0); M],
+        first: [L::splat(0); M],
+        ran: [L::none(); M],
+        want: [L::splat(d.row(M)); M],
+        best: L::splat(0),
+    };
+    let mut before = w.off;
+    for part in 0..w.most.div_ceil(16) {
+        let n = (w.most - 16 * part).min(16);
+        let c = Columns16::<L>::new::<D>(text, b, part, n);
+        for x in 0..n {
+            let mut bonus = d.bonus(c.cur[x], c.prev[x]);
+            if part + x == 0 {
+                let start = L::eq(before, c.pos[0]);
+                bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
+            }
+            let dist = L::sub(c.pos[x], before);
+            before = c.pos[x];
+            let in_run = L::add(bonus, L::splat(RUN));
+            let t = Now::<L> {
+                code: w.within(16 * part + x, d.code(c.cur[x])),
+                dist,
+                skipped: L::sub(dist, L::splat(1)),
+                alone: L::add(bonus, L::splat(RUN - 2)),
+                in_run,
+                start: L::max(in_run, L::splat(RUN + CONSECUTIVE)),
+                strong: L::lookup(strong_of, bonus),
+            };
+            // From the last on, as each needs what the one before it was
+            // in the previous column. Not a loop: with constant indices
+            // the arrays live in registers.
+            if M > 7 {
+                s.row(7, &codes, &t);
+            }
+            if M > 6 {
+                s.row(6, &codes, &t);
+            }
+            if M > 5 {
+                s.row(5, &codes, &t);
+            }
+            if M > 4 {
+                s.row(4, &codes, &t);
+            }
+            if M > 3 {
+                s.row(3, &codes, &t);
+            }
+            if M > 2 {
+                s.row(2, &codes, &t);
+            }
+            s.row(1, &codes, &t);
+            let hit = L::eq(t.code, codes[0]);
+            let twice = L::add(L::add(bonus, bonus), L::splat(RUN - 4));
+            s.gap[0] = L::select(hit, twice, L::subs(s.gap[0], dist));
+            s.first[0] = t.start;
+            s.ran[0] = hit;
+            s.want[1] = L::select(hit, codes[1], s.want[1]);
+        }
+    }
+    L::store(out.as_mut_ptr(), s.best);
 }
 
 /// The pattern's rows as tables for `lookup64`, forwards and backwards.
@@ -462,20 +456,25 @@ impl Sieve {
 /// to 16 must be readable, if that is the most columns of any.
 #[inline(always)]
 pub unsafe fn sift<L: Lanes>(e: &Sieve, text: *const u8, b: Batch) -> u64 {
-    unsafe {
-        let w = Widths::<L>::new(b);
-        let fold = L::splat(e.fold);
-        let mut done = L::splat(0);
-        for part in 0..w.most.div_ceil(16) {
-            let n = (w.most - 16 * part).min(16);
-            let c = transpose::<L, 1, true>(text.add(16 * part), b.starts);
-            for x in 0..n {
-                let c = w.within(16 * part + x, L::or_v(c[x], fold));
-                done = L::count(done, c, L::lookup64(&e.want, e.rows + 1, done));
+    let w = Widths::<L>::new(b);
+    let fold = L::splat(e.fold);
+    let mut done = L::splat(0);
+    for part in 0..w.most.div_ceil(16) {
+        let c = transpose::<L, 1, true>(text.add(16 * part), b.starts);
+        if 16 * part + 16 <= w.least {
+            // The compiler unrolls this one and keeps `c` in registers.
+            for x in 0..16 {
+                let want = L::lookup64(&e.want, e.rows + 1, done);
+                done = L::count(done, L::or_v(c[x], fold), want);
             }
+            continue;
         }
-        L::bits(L::ge(done, L::splat(e.rows as u8)))
+        for x in 0..(w.most - 16 * part).min(16) {
+            let c = w.within(16 * part + x, L::or_v(c[x], fold));
+            done = L::count(done, c, L::lookup64(&e.want, e.rows + 1, done));
+        }
     }
+    L::bits(L::ge(done, L::splat(e.rows as u8)))
 }
 
 /// Buffers for `match_long` and `score_long`: one vector per column.
@@ -521,11 +520,11 @@ impl Default for Columns {
 }
 #[inline(always)]
 unsafe fn get<L: Lanes>(c: &Column, x: usize) -> L::V {
-    unsafe { L::load(c.get_unchecked(x).as_ptr()) }
+    L::load(c.get_unchecked(x).as_ptr())
 }
 #[inline(always)]
 unsafe fn put<L: Lanes>(c: &mut Column, x: usize, v: L::V) {
-    unsafe { L::store(c.get_unchecked_mut(x).as_mut_ptr(), v) }
+    L::store(c.get_unchecked_mut(x).as_mut_ptr(), v)
 }
 
 /// Finds the lanes that have the pattern's characters in order.
@@ -537,22 +536,20 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
     b: Batch,
     t: &mut Columns,
 ) -> u64 {
-    unsafe {
-        let w = Widths::<L>::new(b);
-        // Characters matched so far.
-        let mut done = L::splat(0);
-        for part in 0..w.most.div_ceil(16) {
-            let n = (w.most - 16 * part).min(16);
-            let cur = Columns16::<L>::cur::<D>(text, b, part, n);
-            for x in 0..n {
-                let at = 16 * part + x;
-                let c = w.within(at, d.code(cur[x]));
-                put::<L>(&mut t.code, at, c);
-                done = L::count(done, c, L::lookup64(&o.forth, o.rows + 1, done));
-            }
+    let w = Widths::<L>::new(b);
+    // Characters matched so far.
+    let mut done = L::splat(0);
+    for part in 0..w.most.div_ceil(16) {
+        let n = (w.most - 16 * part).min(16);
+        let (_, cur) = Columns16::<L>::first_chars::<D>(text, b, part, n);
+        for x in 0..n {
+            let at = 16 * part + x;
+            let c = w.within(at, d.code(cur[x]));
+            put::<L>(&mut t.code, at, c);
+            done = L::count(done, c, L::lookup64(&o.forth, o.rows + 1, done));
         }
-        L::bits(L::ge(done, L::splat(o.rows as u8)))
     }
+    L::bits(L::ge(done, L::splat(o.rows as u8)))
 }
 
 /// Added to `first` here: `RUN`, and 1 as scores are stored one higher so that
@@ -570,20 +567,15 @@ unsafe fn hand_on<L: Lanes, const BASED: bool>(
     open: L::M,
     first: L::V,
 ) -> L::V {
-    unsafe {
-        let diag = L::subs(gap, get::<L>(&t.skipped, x));
-        let run = L::and_v(first, get::<L>(&t.near, x));
-        let gain = L::max_or(take, get::<L>(&t.gain_near, x), run, get::<L>(&t.gain, x));
-        let score = if BASED {
-            L::subs(diag, L::sub(L::splat(GAIN + 3), gain))
-        } else {
-            L::add(diag, gain)
-        };
-        put::<L>(&mut t.score, x, L::keep(open, score));
-        let first = L::max_or(take, run, get::<L>(&t.strong, x), get::<L>(&t.start, x));
-        put::<L>(&mut t.first, x, first);
-        diag
-    }
+    let diag = L::subs(gap, get::<L>(&t.skipped, x));
+    let run = L::and_v(first, get::<L>(&t.near, x));
+    let gain = L::max_or(take, get::<L>(&t.gain_near, x), run, get::<L>(&t.gain, x));
+    let score =
+        if BASED { L::subs(diag, L::sub(L::splat(GAIN + 3), gain)) } else { L::add(diag, gain) };
+    put::<L>(&mut t.score, x, L::keep(open, score));
+    let first = L::max_or(take, run, get::<L>(&t.strong, x), get::<L>(&t.start, x));
+    put::<L>(&mut t.first, x, first);
+    diag
 }
 
 /// Columns in which a row is evaluated.
@@ -603,30 +595,28 @@ unsafe fn row<L: Lanes, const BASED: bool, const NEXT_BASED: bool>(
     code: u8,
     w: Window,
 ) {
-    unsafe {
-        let (code, one, three) = (L::splat(code), L::splat(1), L::splat(3));
-        let (mut diag, mut open) = (L::splat(0), L::none());
-        let (mut score, mut first) = (get::<L>(&t.score, w.from), get::<L>(&t.first, w.from));
-        for x in w.from..w.to {
-            let own = L::subs(diag, one);
-            let hit = L::eq(get::<L>(&t.code, x), code);
-            let (take, gap);
-            if BASED {
-                take = L::gt_and(hit, score, L::subs(own, three));
-                gap = L::select(take, score, own);
-            } else {
-                take = L::gt_and(hit, score, own);
-                gap = L::sub_or(take, score, three, own);
-            }
-            open = L::or(open, take);
-            let next = (get::<L>(&t.score, x + 1), get::<L>(&t.first, x + 1));
-            diag = hand_on::<L, NEXT_BASED>(t, x + 1, gap, take, open, first);
-            (score, first) = next;
+    let (code, one, three) = (L::splat(code), L::splat(1), L::splat(3));
+    let (mut diag, mut open) = (L::splat(0), L::none());
+    let (mut score, mut first) = (get::<L>(&t.score, w.from), get::<L>(&t.first, w.from));
+    for x in w.from..w.to {
+        let own = L::subs(diag, one);
+        let hit = L::eq(get::<L>(&t.code, x), code);
+        let (take, gap);
+        if BASED {
+            take = L::gt_and(hit, score, L::subs(own, three));
+            gap = L::select(take, score, own);
+        } else {
+            take = L::gt_and(hit, score, own);
+            gap = L::sub_or(take, score, three, own);
         }
-        for x in w.to..w.to_next.saturating_sub(1) {
-            let own = L::subs(diag, one);
-            diag = hand_on::<L, NEXT_BASED>(t, x + 1, own, L::none(), open, first);
-        }
+        open = L::or(open, take);
+        let next = (get::<L>(&t.score, x + 1), get::<L>(&t.first, x + 1));
+        diag = hand_on::<L, NEXT_BASED>(t, x + 1, gap, take, open, first);
+        (score, first) = next;
+    }
+    for x in w.to..w.to_next.saturating_sub(1) {
+        let own = L::subs(diag, one);
+        diag = hand_on::<L, NEXT_BASED>(t, x + 1, own, L::none(), open, first);
     }
 }
 
@@ -642,89 +632,87 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
     t: &mut Columns,
     out: &mut [u8; 64],
 ) {
-    unsafe {
-        let m = o.rows;
-        let w = Widths::<L>::new(b);
-        // The first and last column where a lane can use each row: where the
-        // row matches if all characters are matched as early, and as late, as
-        // possible.
-        let (mut from, mut to) = ([0u8; 64], [0u8; 64]);
-        let (mut n, mut done) = (L::splat(0), 0);
-        for x in 0..w.most {
-            n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.forth, m + 1, n));
-            from[done & 63] = x as u8;
-            done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
-        }
-        debug_assert!(done == m);
-        (n, done) = (L::splat(0), 0);
-        for x in (0..w.most).rev() {
-            n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.back, m + 1, n));
-            to[(m + 63 - done) & 63] = x as u8 + 1;
-            done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
-        }
-
-        let one = L::splat(1);
-        let strong_of = strong_table::<L>(RUN1);
-        let mut before = w.off;
-        for part in 0..w.most.div_ceil(16) {
-            let n = (w.most - 16 * part).min(16);
-            let c = Columns16::<L>::new::<D>(text, b, part, n);
-            for x in 0..n {
-                let at = 16 * part + x;
-                let mut bonus = d.bonus(c.cur[x], c.prev[x]);
-                if at == 0 {
-                    let start = L::eq(before, c.pos[0]);
-                    bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
-                }
-                let skipped = L::sub(L::sub(c.pos[x], before), one);
-                before = c.pos[x];
-                let near = L::eq(skipped, L::splat(0));
-                let gain = L::add(bonus, L::splat(RUN1 - 2));
-                let gain_near = L::add(bonus, L::splat(RUN1));
-                let start = L::max(gain_near, L::splat(RUN1 + CONSECUTIVE));
-                put::<L>(&mut t.skipped, at, skipped);
-                put::<L>(&mut t.near, at, L::keep(near, L::splat(255)));
-                put::<L>(&mut t.gain, at, gain);
-                put::<L>(&mut t.gain_near, at, L::select(near, gain_near, gain));
-                put::<L>(&mut t.start, at, start);
-                put::<L>(&mut t.strong, at, L::select(near, L::lookup(strong_of, bonus), start));
-            }
-        }
-
-        let code = L::splat(d.row(0));
-        let (mut diag, mut open) = (L::splat(0), L::none());
-        for x in from[0] as usize..to[1] as usize - 1 {
-            let hit = L::eq(get::<L>(&t.code, x), code);
-            let gain = get::<L>(&t.gain, x);
-            // 16 + 2 * bonus - 2
-            let twice = L::sub(L::add(gain, gain), L::splat(2 * (RUN1 - 2) - 14));
-            let gap = L::select(hit, twice, L::subs(diag, one));
-            open = L::or(open, hit);
-            let first = get::<L>(&t.start, x);
-            diag = hand_on::<L, false>(t, x + 1, gap, hit, open, first);
-        }
-        for i in 1..m - 1 {
-            let (from, to, to_next) = (from[i] as usize, to[i] as usize, to[i + 1] as usize);
-            let (c, w) = (d.row(i), Window { from, to, to_next });
-            if i + 1 < FULL_ROWS {
-                row::<L, false, false>(t, c, w);
-            } else if i < FULL_ROWS {
-                row::<L, false, true>(t, c, w);
-            } else {
-                row::<L, true, true>(t, c, w);
-            }
-        }
-        let code = L::splat(d.row(m - 1));
-        let mut best = L::splat(0);
-        for x in from[m - 1] as usize..to[m - 1] as usize {
-            let hit = L::eq(get::<L>(&t.code, x), code);
-            best = L::max_or(hit, best, get::<L>(&t.score, x), best);
-        }
-        if m <= FULL_ROWS {
-            best = L::subs(best, one);
-        }
-        L::store(out.as_mut_ptr(), best);
+    let m = o.rows;
+    let w = Widths::<L>::new(b);
+    // The first and last column where a lane can use each row: where the
+    // row matches if all characters are matched as early, and as late, as
+    // possible.
+    let (mut from, mut to) = ([0u8; 64], [0u8; 64]);
+    let (mut n, mut done) = (L::splat(0), 0);
+    for x in 0..w.most {
+        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.forth, m + 1, n));
+        from[done & 63] = x as u8;
+        done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
     }
+    debug_assert!(done == m);
+    (n, done) = (L::splat(0), 0);
+    for x in (0..w.most).rev() {
+        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.back, m + 1, n));
+        to[(m + 63 - done) & 63] = x as u8 + 1;
+        done += L::any(L::ge(n, L::splat(done as u8 + 1))) as usize;
+    }
+
+    let one = L::splat(1);
+    let strong_of = strong_table::<L>(RUN1);
+    let mut before = w.off;
+    for part in 0..w.most.div_ceil(16) {
+        let n = (w.most - 16 * part).min(16);
+        let c = Columns16::<L>::new::<D>(text, b, part, n);
+        for x in 0..n {
+            let at = 16 * part + x;
+            let mut bonus = d.bonus(c.cur[x], c.prev[x]);
+            if at == 0 {
+                let start = L::eq(before, c.pos[0]);
+                bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
+            }
+            let skipped = L::sub(L::sub(c.pos[x], before), one);
+            before = c.pos[x];
+            let near = L::eq(skipped, L::splat(0));
+            let gain = L::add(bonus, L::splat(RUN1 - 2));
+            let gain_near = L::add(bonus, L::splat(RUN1));
+            let start = L::max(gain_near, L::splat(RUN1 + CONSECUTIVE));
+            put::<L>(&mut t.skipped, at, skipped);
+            put::<L>(&mut t.near, at, L::keep(near, L::splat(255)));
+            put::<L>(&mut t.gain, at, gain);
+            put::<L>(&mut t.gain_near, at, L::select(near, gain_near, gain));
+            put::<L>(&mut t.start, at, start);
+            put::<L>(&mut t.strong, at, L::select(near, L::lookup(strong_of, bonus), start));
+        }
+    }
+
+    let code = L::splat(d.row(0));
+    let (mut diag, mut open) = (L::splat(0), L::none());
+    for x in from[0] as usize..to[1] as usize - 1 {
+        let hit = L::eq(get::<L>(&t.code, x), code);
+        let gain = get::<L>(&t.gain, x);
+        // 16 + 2 * bonus - 2
+        let twice = L::sub(L::add(gain, gain), L::splat(2 * (RUN1 - 2) - 14));
+        let gap = L::select(hit, twice, L::subs(diag, one));
+        open = L::or(open, hit);
+        let first = get::<L>(&t.start, x);
+        diag = hand_on::<L, false>(t, x + 1, gap, hit, open, first);
+    }
+    for i in 1..m - 1 {
+        let (from, to, to_next) = (from[i] as usize, to[i] as usize, to[i + 1] as usize);
+        let (c, w) = (d.row(i), Window { from, to, to_next });
+        if i + 1 < FULL_ROWS {
+            row::<L, false, false>(t, c, w);
+        } else if i < FULL_ROWS {
+            row::<L, false, true>(t, c, w);
+        } else {
+            row::<L, true, true>(t, c, w);
+        }
+    }
+    let code = L::splat(d.row(m - 1));
+    let mut best = L::splat(0);
+    for x in from[m - 1] as usize..to[m - 1] as usize {
+        let hit = L::eq(get::<L>(&t.code, x), code);
+        best = L::max_or(hit, best, get::<L>(&t.score, x), best);
+    }
+    if m <= FULL_ROWS {
+        best = L::subs(best, one);
+    }
+    L::store(out.as_mut_ptr(), best);
 }
 
 /// Scores patterns of one character: the first match with a bonus of 8 or
@@ -736,25 +724,23 @@ pub unsafe fn score_single<L: Lanes, D: Decode<L>>(
     b: Batch,
     out: &mut [u8; 64],
 ) {
-    unsafe {
-        let w = Widths::<L>::new(b);
-        let mut best = L::splat(0);
-        for part in 0..w.most.div_ceil(16) {
-            let n = (w.most - 16 * part).min(16);
-            let c = Columns16::<L>::new::<D>(text, b, part, n);
-            for x in 0..n {
-                let mut bonus = d.bonus(c.cur[x], c.prev[x]);
-                if part + x == 0 {
-                    let start = L::eq(w.off, c.pos[0]);
-                    bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
-                }
-                let score = L::add(L::add(bonus, bonus), L::splat(SCORE_MATCH as u8));
-                let score = w.within(16 * part + x, score);
-                // Once the best is at a boundary it stays.
-                let settled = L::gt(best, L::splat(31));
-                best = L::select(settled, best, L::max(best, score));
+    let w = Widths::<L>::new(b);
+    let mut best = L::splat(0);
+    for part in 0..w.most.div_ceil(16) {
+        let n = (w.most - 16 * part).min(16);
+        let (prev, cur) = Columns16::<L>::first_chars::<D>(text, b, part, n);
+        for x in 0..n {
+            let mut bonus = d.bonus(cur[x], prev[x]);
+            if part + x == 0 {
+                let pos = transpose::<L, 1, false>(text.pos, b.starts)[0];
+                bonus = L::select(L::eq(w.off, pos), d.bonus_at_start(cur[0]), bonus);
             }
+            let score = L::add(L::add(bonus, bonus), L::splat(SCORE_MATCH as u8));
+            let score = w.within(16 * part + x, score);
+            // Once the best is at a boundary it stays.
+            let settled = L::gt(best, L::splat(31));
+            best = L::select(settled, best, L::max(best, score));
         }
-        L::store(out.as_mut_ptr(), best);
     }
+    L::store(out.as_mut_ptr(), best);
 }

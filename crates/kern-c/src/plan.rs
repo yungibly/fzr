@@ -2,9 +2,6 @@
 use fzr_core::chunk::signature_bit;
 use fzr_core::kernel::*;
 
-/// Codes given to the pattern's distinct characters; code 0 is every other.
-pub const MAX_CODES: usize = 15;
-
 pub struct Plan {
     /// Lowercase unless `case_sensitive`.
     pub pattern: Vec<u8>,
@@ -45,12 +42,6 @@ impl Plan {
             distinct,
             code,
         }
-    }
-    /// Bonus of a character with this one before it.
-    #[inline(always)]
-    pub fn bonus(&self, prev: u8, cur: u8) -> i16 {
-        let class = |b: u8| self.tables.class[b as usize] as usize;
-        self.tables.bonus[class(prev)][class(cur)]
     }
     /// Bonus of the character at `i`.
     #[inline(always)]

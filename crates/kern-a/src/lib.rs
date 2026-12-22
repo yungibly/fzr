@@ -264,7 +264,11 @@ fn run_scalar(k: &Kernel, chunk: &Chunk, candidates: Option<&[u64]>, out: &mut V
 enum Long {
     Score(u16),
     /// The match lies in these bytes, which `before` precedes.
-    Window { from: u32, len: u32, before: u8 },
+    Window {
+        from: u32,
+        len: u32,
+        before: u8,
+    },
 }
 
 #[cold]

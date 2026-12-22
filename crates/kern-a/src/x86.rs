@@ -403,10 +403,7 @@ macro_rules! no_mask_registers {
                     let eq = [$lo(eq, eq), $hi(eq, eq)];
                     let s = [$and(s[0], eq[0]), $and(s[1], eq[1])];
                     let h = Self::max_wide(s, gap);
-                    let won = [
-                        $and($cmpeqw(h[0], s[0]), eq[0]),
-                        $and($cmpeqw(h[1], s[1]), eq[1]),
-                    ];
+                    let won = [$and($cmpeqw(h[0], s[0]), eq[0]), $and($cmpeqw(h[1], s[1]), eq[1])];
                     let next = [
                         $subsw($subsw(h[0], $set1w(1)), $and(won[0], $set1w(2))),
                         $subsw($subsw(h[1], $set1w(1)), $and(won[1], $set1w(2))),
@@ -416,9 +413,7 @@ macro_rules! no_mask_registers {
             }
             #[inline(always)]
             unsafe fn add_wide(h: [$v; 2], b: $v) -> [$v; 2] {
-                unsafe {
-                    [$addw(h[0], $lo(b, $zero())), $addw(h[1], $hi(b, $zero()))]
-                }
+                unsafe { [$addw(h[0], $lo(b, $zero())), $addw(h[1], $hi(b, $zero()))] }
             }
             #[inline(always)]
             unsafe fn max_wide(a: [$v; 2], b: [$v; 2]) -> [$v; 2] {
@@ -513,20 +508,70 @@ fn same(v: __m128i) -> __m128i {
 }
 
 no_mask_registers!(
-    Avx2, "avx2,bmi1,bmi2,lzcnt,popcnt", 32, __m256i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_load_si256, _mm256_store_si256,
-    _mm256_broadcastsi128_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_and_si256,
-    _mm256_or_si256, _mm256_setzero_si256, _mm256_add_epi8, _mm256_sub_epi8, _mm256_subs_epu8,
-    _mm256_max_epu8, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_blendv_epi8,
-    _mm256_movemask_epi8, _mm256_unpacklo_epi8, _mm256_unpackhi_epi8, _mm256_add_epi16,
-    _mm256_subs_epu16, _mm256_max_epu16, _mm256_cmpeq_epi16, _mm256_packs_epi16,
-    _mm256_packus_epi16, fold_256, row_256
+    Avx2,
+    "avx2,bmi1,bmi2,lzcnt,popcnt",
+    32,
+    __m256i,
+    _mm256_set1_epi8,
+    _mm256_set1_epi16,
+    _mm256_load_si256,
+    _mm256_store_si256,
+    _mm256_broadcastsi128_si256,
+    _mm256_shuffle_epi8,
+    _mm256_srli_epi16,
+    _mm256_and_si256,
+    _mm256_or_si256,
+    _mm256_setzero_si256,
+    _mm256_add_epi8,
+    _mm256_sub_epi8,
+    _mm256_subs_epu8,
+    _mm256_max_epu8,
+    _mm256_cmpeq_epi8,
+    _mm256_cmpgt_epi8,
+    _mm256_blendv_epi8,
+    _mm256_movemask_epi8,
+    _mm256_unpacklo_epi8,
+    _mm256_unpackhi_epi8,
+    _mm256_add_epi16,
+    _mm256_subs_epu16,
+    _mm256_max_epu16,
+    _mm256_cmpeq_epi16,
+    _mm256_packs_epi16,
+    _mm256_packus_epi16,
+    fold_256,
+    row_256
 );
 no_mask_registers!(
-    Sse41, "sse4.1", 16, __m128i, _mm_set1_epi8, _mm_set1_epi16, _mm_load_si128, _mm_store_si128,
-    same, _mm_shuffle_epi8, _mm_srli_epi16, _mm_and_si128,
-    _mm_or_si128, _mm_setzero_si128, _mm_add_epi8, _mm_sub_epi8, _mm_subs_epu8,
-    _mm_max_epu8, _mm_cmpeq_epi8, _mm_cmpgt_epi8, _mm_blendv_epi8,
-    _mm_movemask_epi8, _mm_unpacklo_epi8, _mm_unpackhi_epi8, _mm_add_epi16,
-    _mm_subs_epu16, _mm_max_epu16, _mm_cmpeq_epi16, _mm_packs_epi16,
-    _mm_packus_epi16, same, row_128
+    Sse41,
+    "sse4.1",
+    16,
+    __m128i,
+    _mm_set1_epi8,
+    _mm_set1_epi16,
+    _mm_load_si128,
+    _mm_store_si128,
+    same,
+    _mm_shuffle_epi8,
+    _mm_srli_epi16,
+    _mm_and_si128,
+    _mm_or_si128,
+    _mm_setzero_si128,
+    _mm_add_epi8,
+    _mm_sub_epi8,
+    _mm_subs_epu8,
+    _mm_max_epu8,
+    _mm_cmpeq_epi8,
+    _mm_cmpgt_epi8,
+    _mm_blendv_epi8,
+    _mm_movemask_epi8,
+    _mm_unpacklo_epi8,
+    _mm_unpackhi_epi8,
+    _mm_add_epi16,
+    _mm_subs_epu16,
+    _mm_max_epu16,
+    _mm_cmpeq_epi16,
+    _mm_packs_epi16,
+    _mm_packus_epi16,
+    same,
+    row_128
 );

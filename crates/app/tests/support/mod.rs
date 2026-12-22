@@ -11,14 +11,20 @@ use emulator::Emulator;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Runs a line, writes its exit code after its output, and stays. macOS takes
+/// a terminal away from everybody when the leader of its session ends, and
+/// there would be nothing left to check. The traps are for signals to the
+/// whole group, and the line does not inherit them.
+const LEADER: &str = r#"trap : HUP INT TERM; /bin/sh -c "$1"; printf '\0%d' $?; exec sleep 1000 >&-"#;
 
 /// A new directory that goes away with the value.
 pub struct Dir(PathBuf);
@@ -142,7 +148,8 @@ impl Session {
             // SAFETY: no pointers involved.
             check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) });
         }
-        let mut c = command(line, &dir);
+        let mut c = command(LEADER, &dir);
+        c.args(["sh", line]);
         c.stdin(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap()).stdout(Stdio::piped());
         // SAFETY: only makes system calls between fork and exec.
         unsafe {
@@ -240,16 +247,19 @@ impl Session {
     }
 
     /// Exit code and output of the line, once it has ended and has left the
-    /// terminal as it was. The code is negative after a signal.
+    /// terminal as it was. The code is above 128 after a signal.
     pub fn finish(mut self) -> (i32, String) {
         let end = Instant::now() + PATIENCE;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
+        let mut out = Vec::new();
+        // It ends when nobody has it open any more.
+        loop {
+            match self.output.try_recv() {
+                Ok(bytes) => out.extend(bytes),
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => _ = self.pump(Duration::from_millis(5)),
             }
-            self.pump(Duration::from_millis(5));
             assert!(Instant::now() < end, "it goes on\nscreen: {:#?}", self.term.text());
-        };
+        }
         while self.pump(Duration::from_millis(20)) {}
         let now = mode(&self.slave);
         let before = &self.before;
@@ -258,12 +268,9 @@ impl Session {
         assert_eq!((local(&now), now.c_iflag, now.c_oflag), (local(before), before.c_iflag, before.c_oflag), "terminal mode");
         assert_eq!(self.term.modes, [7, 25].into(), "modes left behind");
         assert!(!self.term.alternate(), "alternate screen left on");
-        let mut out = Vec::new();
-        // The sender ends with the output.
-        while let Ok(bytes) = self.output.recv_timeout(PATIENCE) {
-            out.extend(bytes);
-        }
-        (status.code().unwrap_or_else(|| -status.signal().unwrap()), String::from_utf8_lossy(&out).into_owned())
+        let mut out = String::from_utf8_lossy(&out).into_owned();
+        let code = out.split_off(out.rfind('\0').expect("an exit code"));
+        (code[1..].parse().unwrap(), out)
     }
 }
 

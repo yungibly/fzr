@@ -10,6 +10,7 @@ mod lanes;
 mod neon;
 mod nibble;
 mod plan;
+mod single;
 mod sparse;
 
 use fzr_core::Chunk;

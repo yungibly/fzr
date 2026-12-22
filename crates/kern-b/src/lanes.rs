@@ -28,6 +28,8 @@ const NO_CHAR: u8 = 255;
 
 /// Lookup tables for one pattern. An event's code is a character number (or
 /// the next free one for none) times 16, plus the rank of its bonus.
+// Some fields are for AVX-512 alone.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct Tables {
     m: usize,
     /// The code for none.
@@ -147,6 +149,8 @@ pub struct Buffers {
 }
 
 /// Where [`Simd::gather`] puts events.
+// Some fields are for AVX-512 alone.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct Out {
     pub code: *mut u8,
@@ -194,8 +198,8 @@ pub unsafe fn whole<S: Simd>(
     // items' positions are within the text.
     unsafe {
         let sets = buf.blocks.as_mut_ptr();
-        let starts = layout.starts.as_ptr().cast::<u64>();
-        let ends = layout.ends.as_ptr().cast::<u64>();
+        let starts = layout.starts.as_ptr();
+        let ends = layout.ends.as_ptr();
         let (mut n, mut borrow) = (0, false);
         for b in 0..blocks {
             let p = items.text.as_ptr().add(b * 64);

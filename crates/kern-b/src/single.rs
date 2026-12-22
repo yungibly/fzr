@@ -9,6 +9,7 @@ use crate::simd::{Sets, Simd};
 use fzr_core::kernel::*;
 use std::hint::select_unpredictable as pick;
 
+#[derive(Clone, Copy)]
 pub struct Tables {
     /// The character, and whether it also matches its upper case form.
     char: u8,
@@ -18,7 +19,7 @@ pub struct Tables {
     /// Characters after which its bonus is at least 8, and after which it is 7
     /// for the upper case form, or itself if there is none. A lower case
     /// letter never has a bonus of 7.
-    after: Sets<2>,
+    before: Sets<2>,
     /// The upper case form, or the character itself.
     upper: u8,
     /// Its score after each byte, and at the start of an item.
@@ -45,7 +46,7 @@ impl Tables {
             folds,
             upper,
             weak: char.is_ascii_alphanumeric(),
-            after: Sets::new(|k, b| match k {
+            before: Sets::new(|k, b| match k {
                 0 => score(plan.class8[b as usize], char) >= STRONG,
                 _ => score(plan.class8[b as usize], upper) == CAMEL,
             }),
@@ -55,113 +56,114 @@ impl Tables {
     }
 }
 
+#[derive(Default)]
+pub struct Buffers {
+    /// Items that need another look.
+    more: Vec<u32>,
+}
+
 /// Scores the items in `wanted` into `scores`, 0 for no match. Those longer
 /// than `V2_MAX_CELLS` get 0 and go to `long`.
 ///
 /// # Safety
 /// The CPU must support `S`, `items` must be as described there, `wanted` yield
-/// valid indices, and `scores` have an element for each item.
+/// valid indices, no more than there are items, and `scores` have an element
+/// for each item.
 #[inline(always)]
 pub unsafe fn run<S: Simd>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, scores: &mut [u16], long: &mut Vec<u32>,
+    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, scores: &mut [u16],
+    long: &mut Vec<u32>,
 ) {
     // SAFETY: passed on.
     unsafe {
         if t.weak {
-            each::<S, true>(t, items, wanted, scores, long);
+            each::<S, true>(t, items, wanted, buf, scores, long);
         } else {
-            each::<S, false>(t, items, wanted, scores, long);
+            each::<S, false>(t, items, wanted, buf, scores, long);
         }
     }
 }
 
 /// `WEAK` is `t.weak`.
+///
+/// Whether an item's first 64 bytes settle its score is hard to predict, so
+/// this takes no branch on it, but lists those that need the next 64 bytes.
 #[inline(always)]
 unsafe fn each<S: Simd, const WEAK: bool>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, scores: &mut [u16], long: &mut Vec<u32>,
+    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, scores: &mut [u16],
+    long: &mut Vec<u32>,
 ) {
+    // A copy that nothing else can point to stays in registers.
+    let t = *t;
     let text = items.text.as_ptr();
-    // Two blocks are readable up to here, and one byte before from 1 on.
-    let last = items.text.len().saturating_sub(128);
-    if last == 0 {
-        for i in wanted {
-            scores[i as usize] = 0;
-            long.push(i);
+    let scores = scores.as_mut_ptr();
+    buf.more.clear();
+    buf.more.reserve(items.spans.len());
+    let more = buf.more.as_mut_ptr();
+    let mut n = 0;
+    // SAFETY (of all below): the indices are valid, and `more` has room for
+    // all items. Blocks start in the item or, if it is empty, where the pad
+    // does at most.
+    for i in wanted {
+        unsafe {
+            let span = *items.spans.get_unchecked(i as usize);
+            let len = span.len as usize;
+            let p = text.add(span.off as usize);
+            S::prefetch(p.wrapping_add(1024));
+            if len > V2_MAX_CELLS {
+                *scores.add(i as usize) = 0;
+                long.push(i);
+                continue;
+            }
+            let all = S::find(p, t.char, t.folds) & S::below(len.min(64));
+            let (mut strong, mut weak) = (all, 0);
+            if WEAK {
+                let [before, before_camel] = S::within(p, &t.before);
+                strong = all & (before << 1 | (t.initial >= STRONG) as u64);
+                weak = t.weak::<S>(p, all, before_camel << 1);
+            }
+            let at = strong.trailing_zeros() as usize;
+            let score = t.score[*p.add(at - (at > 0) as usize) as usize];
+            let score = pick(at > 0, score, t.initial);
+            *scores.add(i as usize) = pick(strong != 0, score, weak);
+            more.add(n).write(i);
+            n += (strong == 0 && len > 64) as usize;
         }
-    } else {
-        long.reserve(items.spans.len());
-        let mut n = 0;
-        for i in wanted {
-            // SAFETY: the index is valid, `last` is as said above, and `long`
-            // has room for all items.
+    }
+    let mut from = 64;
+    while n > 0 {
+        let count = std::mem::take(&mut n);
+        for k in 0..count {
             unsafe {
+                let i = *more.add(k);
                 let span = *items.spans.get_unchecked(i as usize);
-                let (off, len) = (span.off as usize, span.len as usize);
-                let easy = (off.wrapping_sub(1) < last) & (len <= 128);
-                long.as_mut_ptr().add(n).write(i);
-                n += !easy as usize;
-                let p = text.add(pick(easy, off, 1));
-                S::prefetch(p.wrapping_add(1024));
-                let in0 = S::below(len);
-                let in1 = S::below(len.saturating_sub(64));
-                let all0 = S::find(p, t.char, t.folds) & in0;
-                let all1 = S::find(p.add(64), t.char, t.folds) & in1;
-                let (mut strong0, mut strong1, mut weak) = (all0, all1, 0);
+                let left = span.len as usize - from;
+                let p = text.add(span.off as usize + from);
+                let all = S::find(p, t.char, t.folds) & S::below(left.min(64));
+                let (mut strong, mut weak) = (all, 0);
                 if WEAK {
-                    let [after0, camel0] = S::within(p.sub(1), &t.after);
-                    let [after1, camel1] = S::within(p.add(63), &t.after);
-                    strong0 &= after0 & !1 | (t.initial >= STRONG) as u64;
-                    strong1 &= after1;
-                    let camel = camel0 & !1 & S::find(p, t.upper, false) & in0
-                        | camel1 & S::find(p.add(64), t.upper, false) & in1;
-                    weak = pick(all0 | all1 != 0, PLAIN, 0);
-                    weak = pick(camel != 0, CAMEL, weak);
+                    let [before, before_camel] = S::within(p.sub(1), &t.before);
+                    strong = all & before;
+                    weak = t.weak::<S>(p, all, before_camel).max(*scores.add(i as usize));
                 }
-                let at = pick(strong0 != 0, strong0.trailing_zeros(), strong1.trailing_zeros() + 64);
-                // One byte more is still in the pad.
-                let score = t.score[*p.add(at as usize).sub(1) as usize];
-                let score = pick(at == 0, t.initial, score);
-                *scores.get_unchecked_mut(i as usize) = pick(strong0 | strong1 != 0, score, weak);
+                let score = t.score[*p.add(strong.trailing_zeros() as usize).sub(1) as usize];
+                *scores.add(i as usize) = pick(strong != 0, score, weak);
+                more.add(n).write(i);
+                n += (strong == 0 && left > 64) as usize;
             }
         }
-        // SAFETY: that many have been written.
-        unsafe { long.set_len(n) };
+        from += 64;
     }
-    long.retain(|&i| {
-        let span = items.spans[i as usize];
-        let len = span.len as usize;
-        scores[i as usize] = if len <= V2_MAX_CELLS {
-            // SAFETY: passed on; the item's last byte is before the pad.
-            unsafe { any::<S>(t, &items.text[span.off as usize..], len) }
-        } else {
-            0
-        };
-        len > V2_MAX_CELLS
-    });
 }
 
-/// The score of an item of any length. `text` starts with it.
-#[inline(always)]
-unsafe fn any<S: Simd>(t: &Tables, text: &[u8], len: usize) -> u16 {
-    let mut head = [0; 65];
-    head[1..].copy_from_slice(&text[..64]);
-    let mut score = 0;
-    for b in 0..len.div_ceil(64) {
-        // SAFETY: every block starts within the item.
-        unsafe {
-            let p = text.as_ptr().add(b * 64);
-            let all = S::find(p, t.char, t.folds) & S::below((len - b * 64).min(64));
-            let start = (b == 0) as u64;
-            let [after, camel] = S::within(if b == 0 { head.as_ptr() } else { p.sub(1) }, &t.after);
-            let initial = if t.initial >= STRONG { start } else { 0 };
-            let strong = all & (after & !start | initial);
-            if strong != 0 {
-                let at = b * 64 + strong.trailing_zeros() as usize;
-                return if at == 0 { t.initial } else { t.score[text[at - 1] as usize] };
-            }
-            let camel = all & camel & !start & S::find(p, t.upper, false);
-            score = score.max(if camel != 0 { CAMEL } else if all != 0 { PLAIN } else { 0 });
-        }
+impl Tables {
+    /// The best score in a block if there is no strong one, given where the
+    /// character is and where the ones before are such that it can be camel
+    /// case.
+    #[inline(always)]
+    unsafe fn weak<S: Simd>(&self, p: *const u8, all: u64, before: u64) -> u16 {
+        // SAFETY: passed on.
+        let camel = all & before & unsafe { S::find(p, self.upper, false) };
+        pick(camel != 0, CAMEL, pick(all != 0, PLAIN, 0))
     }
-    score
 }

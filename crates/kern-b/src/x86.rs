@@ -46,13 +46,18 @@ impl Simd for Avx512 {
     #[inline(always)]
     unsafe fn having(sigs: &[u64], want: u64) -> u64 {
         let mut set = 0;
-        for (i, sigs) in sigs.chunks(8).enumerate() {
-            // SAFETY: the mask covers no more than the elements there are.
-            unsafe {
-                let there = 0xff >> (8 - sigs.len());
-                let v = _mm512_maskz_loadu_epi64(there, sigs.as_ptr().cast());
-                let want = _mm512_set1_epi64(want as i64);
-                set |= (_mm512_mask_testn_epi64_mask(there, _mm512_andnot_si512(v, want), want) as u64) << (i * 8);
+        let (eights, rest) = sigs.as_chunks::<8>();
+        // SAFETY: the masked load reads no more than the elements there are.
+        unsafe {
+            let want = _mm512_set1_epi64(want as i64);
+            let has = |sigs| _mm512_cmpeq_epi64_mask(_mm512_and_si512(sigs, want), want) as u64;
+            for (i, sigs) in eights.iter().enumerate() {
+                set |= has(_mm512_loadu_si512(sigs.as_ptr().cast())) << (i * 8);
+            }
+            if !rest.is_empty() {
+                let there = 0xff >> (8 - rest.len());
+                let sigs = _mm512_maskz_loadu_epi64(there, rest.as_ptr().cast());
+                set |= (has(sigs) & there as u64) << (eights.len() * 8);
             }
         }
         set

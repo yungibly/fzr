@@ -103,6 +103,7 @@ pub struct Scratch {
     /// Items that `long` has to look at.
     long: Vec<u32>,
     layout: Layout,
+    single: single::Buffers,
     filter: filter::Buffers,
     lanes: lanes::Buffers,
     longs: long::Buffers,
@@ -186,7 +187,7 @@ impl Kernel {
             s.long.clear();
             match &self.engine {
                 Engine::Single(t) => {
-                    single::run::<S>(t, items, each(&s.wanted), scores, &mut s.long);
+                    single::run::<S>(t, items, each(&s.wanted), &mut s.single, scores, &mut s.long);
                     for (found, scores) in found.iter_mut().zip(scores.chunks_exact(64)) {
                         *found = S::positive(scores.as_ptr());
                     }

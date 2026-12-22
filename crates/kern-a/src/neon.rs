@@ -161,10 +161,8 @@ impl Simd for Neon {
     unsafe fn settle_wide(eq: V, s: [V; 2], gap: [V; 2]) -> ([V; 2], V, [V; 2]) {
         unsafe {
             let (s, gap) = (wide(s), wide(gap));
-            let ge = vcombine_u8(
-                vmovn_u16(vcgeq_u16(s[0], gap[0])),
-                vmovn_u16(vcgeq_u16(s[1], gap[1])),
-            );
+            let ge =
+                vcombine_u8(vmovn_u16(vcgeq_u16(s[0], gap[0])), vmovn_u16(vcgeq_u16(s[1], gap[1])));
             let won = vandq_u8(eq, ge);
             let pick = wide([vzip1q_u8(won, won), vzip2q_u8(won, won)]);
             let one = |pick, s, gap| {

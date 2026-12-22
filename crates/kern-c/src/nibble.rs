@@ -2,6 +2,9 @@
 //! tables nor an instruction that moves selected bytes together, so classes
 //! come from pairs of 16-entry tables, one per half of a byte, and bytes are
 //! compacted 8 at a time by a shuffle that a table of 256 supplies.
+// See `lanes`: a caller vouches for the CPU and the pointers, and there is
+// nothing to add in each function.
+#![allow(unsafe_op_in_unsafe_fn)]
 use crate::front::{AHEAD, Front, Stream, mask};
 use crate::lanes::{Decode, Lanes, MAX_ROWS};
 use crate::plan::Plan;
@@ -16,7 +19,6 @@ pub trait Bytes: Lanes {
     /// Which of 64 characters have a bit in common in `low[c & 15]` and
     /// `high[c >> 4]`, in the first or, if `both` is set, either pair.
     unsafe fn find(pairs: &[[Self::V; 2]; 2], both: bool, text: *const u8) -> u64;
-    unsafe fn prefetch(p: *const u8);
     /// Stores 16 bytes at `to`: those at `from` in the order given.
     unsafe fn shuffle(from: *const u8, order: &[u8; 16], to: *mut u8);
 }
@@ -50,7 +52,7 @@ const PAST_END: u8 = 0xFF;
 
 /// Pairs of tables: `low[c & 15] & high[c >> 4]` has bit `i` if `c` is in the
 /// `i`-th set. Each set is some upper halves combined with some lower halves.
-fn pair(sets: &[(u8, u16)]) -> [[u8; 16]; 2] {
+pub fn pair(sets: &[(u8, u16)]) -> [[u8; 16]; 2] {
     let mut t = [[0; 16]; 2];
     for (i, &(high, low)) in sets.iter().enumerate() {
         for h in 0..8 {
@@ -65,10 +67,10 @@ fn pair(sets: &[(u8, u16)]) -> [[u8; 16]; 2] {
 
 /// Loads a table of 16 so that `Lanes::lookup` can use it.
 #[inline(always)]
-unsafe fn table<L: Lanes>(t: &[u8; 16]) -> L::V {
+pub unsafe fn table<L: Lanes>(t: &[u8; 16]) -> L::V {
     let wide: [u8; 64] = std::array::from_fn(|i| t[i % 16]);
     // SAFETY: vectors have at most 64 bytes.
-    unsafe { L::load(wide.as_ptr()) }
+    L::load(wide.as_ptr())
 }
 
 impl<L: Bytes> Codes<L> {
@@ -134,8 +136,7 @@ impl<L: Bytes> Codes<L> {
                 halves[1][1 << (i - 4)] = other.wrapping_sub(v);
             }
         }
-        // SAFETY: passed on.
-        let load = |p: [[u8; 16]; 2]| unsafe { [table::<L>(&p[0]), table::<L>(&p[1])] };
+        let load = |p: [[u8; 16]; 2]| [table::<L>(&p[0]), table::<L>(&p[1])];
         Some(Codes {
             find: [load(pair(first)), load(pair(second))],
             many: !second.is_empty(),
@@ -153,22 +154,20 @@ impl<L: Bytes> Codes<L> {
 /// Whether each `v` is one of the `count` characters from `from` on.
 #[inline(always)]
 unsafe fn within<L: Lanes>(v: L::V, from: u8, count: u8) -> L::M {
-    unsafe { L::gt(L::splat(count), L::sub(v, L::splat(from))) }
+    L::gt(L::splat(count), L::sub(v, L::splat(from)))
 }
 
 impl<L: Bytes> Codes<L> {
     /// Bonus of a character that is no letter, given that of a letter.
     #[inline(always)]
     unsafe fn bonus_of_other(&self, cur: L::V, prev: L::V, after: L::V) -> L::V {
-        unsafe {
-            let prev_letter = within::<L>(L::or_v(prev, L::splat(CASE_BIT)), b'a', 26);
-            let camel = L::splat(BONUS_CAMEL123 as u8);
-            let digit = L::max(after, L::keep(prev_letter, camel));
-            let symbol = L::max(after, L::splat(BONUS_NON_WORD as u8));
-            let white = L::or(L::eq(cur, L::splat(b' ')), within::<L>(cur, b'\t', 5));
-            let other = L::select(white, L::splat(self.white), symbol);
-            L::select(within::<L>(cur, b'0', 10), digit, other)
-        }
+        let prev_letter = within::<L>(L::or_v(prev, L::splat(CASE_BIT)), b'a', 26);
+        let camel = L::splat(BONUS_CAMEL123 as u8);
+        let digit = L::max(after, L::keep(prev_letter, camel));
+        let symbol = L::max(after, L::splat(BONUS_NON_WORD as u8));
+        let white = L::or(L::eq(cur, L::splat(b' ')), within::<L>(cur, b'\t', 5));
+        let other = L::select(white, L::splat(self.white), symbol);
+        L::select(within::<L>(cur, b'0', 10), digit, other)
     }
 }
 
@@ -180,29 +179,27 @@ impl<L: Bytes> Decode<L> for Codes<L> {
     }
     #[inline(always)]
     unsafe fn code(&self, cur: L::V) -> L::V {
-        unsafe { L::or_v(cur, L::splat(self.fold)) }
+        L::or_v(cur, L::splat(self.fold))
     }
     #[inline(always)]
     unsafe fn bonus(&self, cur: L::V, prev: L::V) -> L::V {
-        unsafe {
-            // What a lowercase letter would get.
-            let low = L::lookup(self.sets[0], L::low(prev));
-            let set = L::and_v(low, L::lookup(self.sets[1], L::high(prev)));
-            let low = L::lookup(self.bonus[0], L::low(set));
-            let after = L::sub(low, L::lookup(self.bonus[1], L::high(set)));
-            let upper = L::eq(L::and_v(cur, L::splat(CASE_BIT)), L::splat(0));
-            let hump = L::and(upper, within::<L>(prev, b'a', 26));
-            let letter = L::max(after, L::keep(hump, L::splat(BONUS_CAMEL123 as u8)));
-            if self.letters {
-                return letter;
-            }
-            let is_letter = within::<L>(L::or_v(cur, L::splat(CASE_BIT)), b'a', 26);
-            L::select(is_letter, letter, self.bonus_of_other(cur, prev, after))
+        // What a lowercase letter would get.
+        let low = L::lookup(self.sets[0], L::low(prev));
+        let set = L::and_v(low, L::lookup(self.sets[1], L::high(prev)));
+        let low = L::lookup(self.bonus[0], L::low(set));
+        let after = L::sub(low, L::lookup(self.bonus[1], L::high(set)));
+        let upper = L::eq(L::and_v(cur, L::splat(CASE_BIT)), L::splat(0));
+        let hump = L::and(upper, within::<L>(prev, b'a', 26));
+        let letter = L::max(after, L::keep(hump, L::splat(BONUS_CAMEL123 as u8)));
+        if self.letters {
+            return letter;
         }
+        let is_letter = within::<L>(L::or_v(cur, L::splat(CASE_BIT)), b'a', 26);
+        L::select(is_letter, letter, self.bonus_of_other(cur, prev, after))
     }
     #[inline(always)]
     unsafe fn bonus_at_start(&self, cur: L::V) -> L::V {
-        unsafe { self.bonus(cur, L::splat(self.initial)) }
+        self.bonus(cur, L::splat(self.initial))
     }
 }
 
@@ -269,77 +266,64 @@ impl<L: Bytes> Codes<L> {
         s: &mut Stream,
         n: usize,
     ) -> u64 {
-        unsafe {
-            let hits = L::find(&self.find, self.many, text) & mask;
-            // How many come before each group of 8.
-            let before = running_count(hits) << 8;
-            let (to_cur, to_pos) = (s.cur.as_mut_ptr().add(2 * n), s.pos.as_mut_ptr().add(n));
-            let mut head = [0u8; 16];
-            for k in 0..8 {
-                let n = (before >> (8 * k) & 255) as usize;
-                let set = (hits >> (8 * k) & 255) as usize;
-                let mut from = text.wrapping_add(8 * k).wrapping_sub(8);
-                if FIRST && k == 0 {
-                    head[8..].copy_from_slice(&text.cast::<[u8; 8]>().read());
-                    from = head.as_ptr();
-                }
-                L::shuffle(from, &PAIRS.0[set], to_cur.add(2 * n));
-                // Nothing carries over: `pos` is a multiple of 64.
-                let pos = ORDER[set] + all(pos + 8 * k as u8);
-                to_pos.add(n).cast::<u64>().write_unaligned(pos.to_le());
+        let hits = L::find(&self.find, self.many, text) & mask;
+        // How many come before each group of 8.
+        let before = running_count(hits) << 8;
+        let (to_cur, to_pos) = (s.cur.as_mut_ptr().add(2 * n), s.pos.as_mut_ptr().add(n));
+        let mut head = [0u8; 16];
+        for k in 0..8 {
+            let n = (before >> (8 * k) & 255) as usize;
+            let set = (hits >> (8 * k) & 255) as usize;
+            let mut from = text.wrapping_add(8 * k).wrapping_sub(8);
+            if FIRST && k == 0 {
+                head[8..].copy_from_slice(&text.cast::<[u8; 8]>().read());
+                from = head.as_ptr();
             }
-            hits
+            L::shuffle(from, &PAIRS.0[set], to_cur.add(2 * n));
+            // Nothing carries over: `pos` is a multiple of 64.
+            let pos = ORDER[set] + all(pos + 8 * k as u8);
+            to_pos.add(n).cast::<u64>().write_unaligned(pos.to_le());
         }
+        hits
     }
 }
 
 impl<L: Bytes> Front for Codes<L> {
     #[inline(always)]
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
-        unsafe {
-            let mut n = s.len;
-            for b in 0..count {
-                let p = text.add(from + 64 * b);
-                L::prefetch(p.wrapping_add(AHEAD));
-                let pos = (b % 4 * 64) as u8;
-                let hits = if b == 0 && from < 8 {
-                    self.append::<true>(p, pos, !0, s, n)
-                } else {
-                    self.append::<false>(p, pos, !0, s, n)
-                };
-                s.hits.as_mut_ptr().add(b).write(hits);
-                s.ranks.as_mut_ptr().add(b).write(n as u32);
-                n += hits.count_ones() as usize;
-            }
-            s.hits.as_mut_ptr().add(count).write(0);
-            s.ranks.as_mut_ptr().add(count).write(n as u32);
-            s.len = n;
+        let mut n = s.len;
+        for b in 0..count {
+            let p = text.add(from + 64 * b);
+            L::prefetch(p.wrapping_add(AHEAD));
+            let pos = (b % 4 * 64) as u8;
+            let hits = if b == 0 && from < 8 {
+                self.append::<true>(p, pos, !0, s, n)
+            } else {
+                self.append::<false>(p, pos, !0, s, n)
+            };
+            s.hits.as_mut_ptr().add(b).write(hits);
+            s.ranks.as_mut_ptr().add(b).write(n as u32);
+            n += hits.count_ones() as usize;
         }
+        s.hits.as_mut_ptr().add(count).write(0);
+        s.ranks.as_mut_ptr().add(count).write(n as u32);
+        s.len = n;
     }
     #[inline(always)]
-    unsafe fn item(
-        &self,
-        text: *const u8,
-        from: usize,
-        len: usize,
-        blocks: usize,
-        s: &mut Stream,
-    ) {
-        unsafe {
-            let (p, first) = (text.add(from), mask(len));
-            let hits = if from < 8 {
-                self.append::<true>(p, 0, first, s, s.len)
-            } else {
-                self.append::<false>(p, 0, first, s, s.len)
-            };
+    unsafe fn item(&self, text: *const u8, from: usize, len: usize, blocks: usize, s: &mut Stream) {
+        let (p, first) = (text.add(from), mask(len));
+        let hits = if from < 8 {
+            self.append::<true>(p, 0, first, s, s.len)
+        } else {
+            self.append::<false>(p, 0, first, s, s.len)
+        };
+        s.len += hits.count_ones() as usize;
+        let mut done = 64;
+        while done < len || done < 64 * blocks {
+            let mask = mask(len.saturating_sub(done));
+            let hits = self.append::<false>(p.add(done), done as u8, mask, s, s.len);
             s.len += hits.count_ones() as usize;
-            let mut done = 64;
-            while done < len || done < 64 * blocks {
-                let mask = mask(len.saturating_sub(done));
-                let hits = self.append::<false>(p.add(done), done as u8, mask, s, s.len);
-                s.len += hits.count_ones() as usize;
-                done += 64;
-            }
+            done += 64;
         }
     }
 }

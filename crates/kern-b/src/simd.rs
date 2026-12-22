@@ -15,6 +15,9 @@ pub fn repeat(f: impl Fn(usize) -> u8) -> Aligned<64> {
 
 /// A few sets of ASCII characters, to look bytes up in all of them at once.
 /// Bytes from 128 on may count as any other.
+// Some fields are for AVX-512 alone.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[derive(Clone, Copy)]
 pub struct Sets<const K: usize> {
     /// `low[k][b & 15] & HIGH[b >> 4]` is not 0 if `b` is in set `k`.
     pub low: [Aligned<64>; K],
@@ -40,15 +43,6 @@ impl<const K: usize> Sets<K> {
             flags: Aligned(std::array::from_fn(|b| bits(K, &|i| has(i, b as u8)).reverse_bits())),
         }
     }
-}
-
-/// Bit sets of 64 blocks of text.
-#[derive(Clone, Copy)]
-#[repr(C, align(64))]
-pub struct Tile(pub [u64; 64]);
-
-impl Tile {
-    pub const ZERO: Tile = Tile([0; 64]);
 }
 
 /// An instruction set. Its operations must only be used on a CPU that has

@@ -27,6 +27,18 @@ macro_rules! isa_tests {
             }
         }
         #[test]
+        fn every_distance() {
+            if $isa.available() {
+                check_distances($isa);
+            }
+        }
+        #[test]
+        fn every_pattern_length() {
+            if $isa.available() {
+                check_pattern_lengths($isa);
+            }
+        }
+        #[test]
         fn mixed_lengths() {
             if $isa.available() {
                 (1..=300).for_each(|seed| mixed($isa, seed));
@@ -56,19 +68,91 @@ fn chunk(items: &[&[u8]]) -> Arc<Chunk> {
     store.snapshot().chunks[0].clone()
 }
 
+/// Compares a kernel's hits among `items` with the reference.
+fn check(isa: Isa, p: &FuzzyPattern, items: &[Vec<u8>]) {
+    let texts: Vec<&[u8]> = items.iter().map(|i| &i[..]).collect();
+    let mut out = Vec::new();
+    Kernel::with_isa(p, isa).run(&chunk(&texts), None, &mut Scratch::default(), &mut out);
+    let mut got = vec![None; items.len()];
+    out.iter().for_each(|h| got[h.item as usize] = Some(h.score));
+    for (text, got) in items.iter().zip(got) {
+        let show = String::from_utf8_lossy;
+        assert_eq!(got, reference_score(p, text), "{isa:?} {:?} {:?}", show(&p.bytes), show(text));
+    }
+}
+
+fn pattern(bytes: &[u8]) -> FuzzyPattern {
+    FuzzyPattern {
+        bytes: bytes.into(),
+        case_sensitive: false,
+        tables: Tables::new(Scheme::Default),
+    }
+}
+
+/// The pattern's characters lie any number of others apart. Short items in
+/// between keep the average length low, which decides how items are read.
+fn check_distances(isa: Isa) {
+    for p in [&b"ab"[..], b"abc", b"a/bc", b"abcde"] {
+        for short in [0, 15] {
+            let mut items = Vec::new();
+            for gap in 0..1100 {
+                let (first, rest) = p.split_at(p.len() / 2);
+                items.push([first, &vec![b'-'; gap], rest].concat());
+                items.extend(vec![p.to_vec(); short]);
+            }
+            check(isa, &pattern(p), &items);
+        }
+    }
+}
+
+/// Patterns up to and beyond the longest that the vector code takes.
+fn check_pattern_lengths(isa: Isa) {
+    for m in 1..=140 {
+        let p: Vec<u8> = (0..m).map(|i| b'a' + (i * i % 23) as u8).collect();
+        let spread = |by: &[u8]| p.iter().flat_map(|&c| [&[c], by].concat()).collect::<Vec<u8>>();
+        let mut items = vec![
+            p.clone(),
+            p.repeat(2),
+            p[1..].to_vec(),
+            p[..m - 1].to_vec(),
+            [&p[..m - 1], &p[..]].concat(),
+            p.to_ascii_uppercase(),
+            spread(b"-"),
+            spread(b"/x"),
+            spread(b"________"),
+        ];
+        // Each character once more, after a match and in its middle.
+        items.extend(p.iter().map(|&c| [&p[..], &[c]].concat()));
+        items.extend(p.iter().map(|&c| [&p[..m / 2], &[c], &p[m / 2..]].concat()));
+        check(isa, &pattern(&p), &items);
+    }
+}
+
 /// Chunks of items whose lengths range from 0 to beyond every limit that code
 /// treats differently, with text between them that belongs to none, and
 /// candidates from all to hardly any.
 fn mixed(isa: Isa, seed: u64) {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut random = |below: usize| {
-        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        state =
+            state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (state >> 33) as usize % below
     };
     const TEXT: &[u8] = b"abABc/_ .xyzZ019-";
     let pattern: &[&[u8]] = &[
-        b"a", b"/", b"ab", b"aa", b"a/b", b"abc", b"abca", b"abc/", b"xyz1", b"abcab", b"a-b_c/x",
-        b"abcabcabcabcabcabc", b"xyz/abc/xyz/abc/xyz/abc/xyz/abc/xyz/abc",
+        b"a",
+        b"/",
+        b"ab",
+        b"aa",
+        b"a/b",
+        b"abc",
+        b"abca",
+        b"abc/",
+        b"xyz1",
+        b"abcab",
+        b"a-b_c/x",
+        b"abcabcabcabcabcabc",
+        b"xyz/abc/xyz/abc/xyz/abc/xyz/abc/xyz/abc",
     ];
     let p = FuzzyPattern {
         bytes: pattern[random(pattern.len())].into(),
@@ -93,8 +177,9 @@ fn mixed(isa: Isa, seed: u64) {
     store.push(ChunkBuilder::from_block(text, items));
     let Some(c) = store.snapshot().chunks.first().cloned() else { return };
     let few = [1, 2, 64, 200][random(4)];
-    let candidates: Vec<u64> =
-        (0..n.div_ceil(64)).map(|_| (0..64).fold(0, |b, i| b | u64::from(random(few) == 0) << i)).collect();
+    let candidates: Vec<u64> = (0..n.div_ceil(64))
+        .map(|_| (0..64).fold(0, |b, i| b | u64::from(random(few) == 0) << i))
+        .collect();
     let want: Vec<Hit> = (0..n)
         .filter(|i| candidates[i / 64] >> (i % 64) & 1 == 1)
         .filter_map(|i| Some(Hit { item: i as u32, score: reference_score(&p, c.text(i))? }))

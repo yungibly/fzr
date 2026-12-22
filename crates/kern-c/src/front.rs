@@ -3,6 +3,7 @@
 //! similar width.
 use crate::lanes::{Batch, Bias, Columns, FULL_ROWS, MAX_COLS, SHORT_ROWS, Text, shape};
 use crate::plan::Plan;
+use crate::single::Blocks;
 use crate::sparse::Rows;
 use fzr_core::chunk::ItemSpan;
 use fzr_core::kernel::Hit;
@@ -75,22 +76,15 @@ pub trait Front {
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream);
     /// Appends what `text[from..from + len]` has to `s`. Reads `blocks` blocks,
     /// or more if there are more. The rest is as above.
-    unsafe fn item(
-        &self,
-        text: *const u8,
-        from: usize,
-        len: usize,
-        blocks: usize,
-        s: &mut Stream,
-    );
+    unsafe fn item(&self, text: *const u8, from: usize, len: usize, blocks: usize, s: &mut Stream);
     /// Appends the wanted items that have enough characters to `list`, which
-    /// must have room for 64 and 16 more. Those that have too many for a batch
-    /// are left out and returned as bits.
+    /// must have room for 64 and 16 more. Returns whether some may have more
+    /// than `MAX_COLS`.
     ///
     /// # Safety
     /// The items must lie in the blocks `s` was made from last.
     #[inline(always)]
-    unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> u64 {
+    unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> bool {
         // SAFETY: passed on.
         unsafe { list_one_by_one(g, s, list) }
     }
@@ -101,7 +95,7 @@ pub struct Group<'a> {
     pub items: &'a [ItemSpan],
     /// Index of the first in the chunk.
     pub base: usize,
-    /// Those that are wanted. The others may be of any length.
+    /// Those that are wanted. The others may be longer than `MAX_LEN`.
     pub bits: u64,
     /// Where the first block is in the text.
     pub from: usize,
@@ -124,26 +118,24 @@ pub struct List {
 /// One batch not yet full, a group, and room for junk.
 const LIST: usize = 63 + 64 + 17;
 impl List {
-    /// Adds an item with `cols` characters from `start` on in the stream. The
-    /// first of its own characters would have the position `off`. If `keep` is
-    /// 0 and not 1, the next item will replace it.
+    /// Writes an item to place `n`: its index, its `shape`, and with which
+    /// character of the stream it starts.
     ///
     /// # Safety
-    /// There must be room.
+    /// There must be such a place.
     #[inline(always)]
-    unsafe fn put(&mut self, id: usize, cols: usize, off: usize, start: usize, keep: usize) {
+    unsafe fn put(&mut self, n: usize, id: usize, shape: u32, start: usize) {
         // SAFETY: passed on.
         unsafe {
-            *self.ids.get_unchecked_mut(self.len) = id as u32;
-            *self.shapes.get_unchecked_mut(self.len) = shape(cols, off & 255);
-            *self.starts.get_unchecked_mut(self.len) = start as u32;
+            *self.ids.get_unchecked_mut(n) = id as u32;
+            *self.shapes.get_unchecked_mut(n) = shape;
+            *self.starts.get_unchecked_mut(n) = start as u32;
         }
-        self.len += keep;
     }
     /// The first 64 from `at` on, and their indices. `fill` are in use.
     fn batch(&self, at: usize, fill: usize) -> (Batch<'_>, &[u32; 64]) {
-        let [ids, shapes, starts] = [&self.ids, &self.shapes, &self.starts]
-            .map(|a| a[at..].first_chunk::<64>().unwrap());
+        let [ids, shapes, starts] =
+            [&self.ids, &self.shapes, &self.starts].map(|a| a[at..].first_chunk::<64>().unwrap());
         (Batch { fill, shapes, starts }, ids)
     }
     fn drop_first(&mut self, n: usize) {
@@ -159,7 +151,7 @@ impl List {
 /// # Safety
 /// As there.
 #[inline(always)]
-pub unsafe fn list_one_by_one(g: &Group, s: &Stream, list: &mut List) -> u64 {
+pub unsafe fn list_one_by_one(g: &Group, s: &Stream, list: &mut List) -> bool {
     // SAFETY: passed on.
     unsafe {
         match g.gap {
@@ -170,8 +162,8 @@ pub unsafe fn list_one_by_one(g: &Group, s: &Stream, list: &mut List) -> u64 {
     }
 }
 #[inline(always)]
-unsafe fn list_with_gap<const GAP: u64>(g: &Group, s: &Stream, list: &mut List) -> u64 {
-    let (mut wide, mut bits) = (0, g.bits);
+unsafe fn list_with_gap<const GAP: u64>(g: &Group, s: &Stream, list: &mut List) -> bool {
+    let (mut most, mut bits, mut len) = (0, g.bits, list.len);
     // SAFETY: the items are in the stream's blocks, and `list` has room.
     unsafe {
         let mut start = s.rank(g.items[0].off as usize - g.from).0;
@@ -186,14 +178,15 @@ unsafe fn list_with_gap<const GAP: u64>(g: &Group, s: &Stream, list: &mut List) 
             // replaces them. That takes less time than a wrong guess.
             let keep = bits as usize & (n >= g.rows) as usize & 1;
             bits >>= 1;
-            let fits = (n <= MAX_COLS) as usize;
-            wide |= ((keep & !fits) as u64) << i;
-            list.put(g.base + i, n, at, start, keep & fits);
+            most = n.max(most);
+            list.put(len, g.base + i, shape(n, at & 255), start);
+            len += keep;
             // If the byte in between is in the stream, it is skipped.
             start = end + (next & GAP & 1) as usize;
         }
     }
-    wide
+    list.len = len;
+    most > MAX_COLS
 }
 
 /// See `Engine::hits`.
@@ -213,7 +206,15 @@ pub fn mask(n: usize) -> u64 {
 pub trait Engine: Front {
     /// Lanes of a batch.
     const N: usize;
+    /// Longest pattern whose items are not worth sorting by width. No more than
+    /// `FULL_ROWS`.
+    const ORDERED_ROWS: usize;
+    /// Shortest pattern to look for in the items as they are before reducing
+    /// the ones that match. Up to `SHORT_ROWS` only as long as few do.
+    const SIFT_ROWS: usize;
     unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64;
+    /// Fetches the text of an item that will be needed soon.
+    unsafe fn prefetch(&self, text: *const u8);
     /// See `lanes::sift`.
     unsafe fn sift(&self, text: *const u8, b: Batch) -> u64;
     /// Finds the lanes that match.
@@ -301,11 +302,6 @@ static LENGTH_OF: [u8; 16] = {
     }
     t
 };
-/// Shortest pattern to look for in the items as they are first.
-const SIFT_ROWS: usize = 9;
-/// Longest pattern whose items need not be sorted by width.
-const ORDERED_ROWS: usize = 1;
-const _: () = assert!(ORDERED_ROWS <= FULL_ROWS);
 
 /// Items on their way to a batch, sorted by width. Those of batch `w` start at
 /// `w * n`, where `n` is the number of lanes.
@@ -342,6 +338,24 @@ impl Batches {
     fn clear(&mut self, n: usize, w: usize) {
         self.next[w] = (w * n) as u32;
     }
+    /// Adds the items of a batch to the next wider one if they fit in, as long
+    /// as they start no later than `last`. Returns whether they did.
+    fn widen(&mut self, n: usize, w: usize, last: usize) -> bool {
+        if w + 1 == WIDTHS.len() {
+            return false;
+        }
+        let (from, to) = (w * n..self.next[w] as usize, self.next[w + 1] as usize);
+        let fits = from.len() + to <= (w + 2) * n;
+        if !fits || self.starts[from.clone()].iter().any(|&at| at as usize > last) {
+            return false;
+        }
+        for a in [&mut self.ids, &mut self.shapes, &mut self.starts] {
+            a.copy_within(from.clone(), to);
+        }
+        self.next[w + 1] += from.len() as u32;
+        self.clear(n, w);
+        true
+    }
     /// The items of a batch and their indices in the chunk.
     fn get(&self, n: usize, w: usize) -> (Batch<'_>, &[u32; 64]) {
         let [ids, shapes, starts] = [&self.ids, &self.shapes, &self.starts]
@@ -358,10 +372,14 @@ pub struct Scratch {
     batches: Batches,
     /// Items that are known to match.
     matching: Batches,
+    /// Whether to look for matches in the items as they are.
+    sifting: bool,
     /// Batches still to be scored without looking for matches first.
     unfiltered: u32,
     columns: Box<Columns>,
     out: Scores,
+    /// For patterns of one character.
+    pub blocks: Blocks,
     pub rows: Rows,
 }
 #[derive(Default)]
@@ -384,9 +402,11 @@ impl Default for Scratch {
             unsifted: Batches::new(),
             batches: Batches::new(),
             matching: Batches::new(),
+            sifting: false,
             unfiltered: 0,
             columns: Box::default(),
             out: Scores::default(),
+            blocks: Blocks::default(),
             rows: Rows::default(),
         }
     }
@@ -406,7 +426,7 @@ pub struct Job<'a, E> {
 
 /// Positions of the bits set.
 #[inline(always)]
-fn ones(mut bits: u64) -> impl Iterator<Item = usize> {
+pub fn ones(mut bits: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         let i = bits.trailing_zeros() as usize;
         bits &= bits.wrapping_sub(1);
@@ -416,7 +436,7 @@ fn ones(mut bits: u64) -> impl Iterator<Item = usize> {
 
 /// Among the items of group `g` set in `bits`, those the caller wants.
 #[inline(always)]
-fn wanted(chunk: &Chunk, candidates: Option<&[u64]>, g: usize, mut bits: u64) -> u64 {
+pub fn wanted(chunk: &Chunk, candidates: Option<&[u64]>, g: usize, mut bits: u64) -> u64 {
     bits &= !chunk.meta().non_ascii[g];
     if let Some(c) = candidates {
         bits &= c[g];
@@ -431,6 +451,12 @@ fn wanted(chunk: &Chunk, candidates: Option<&[u64]>, g: usize, mut bits: u64) ->
 
 /// After a batch in which most items match, how many to score as they are.
 const UNFILTERED: u32 = 15;
+
+/// Whether so few of `n` items match that finding these first pays.
+#[inline(always)]
+fn few(found: u64, n: usize) -> bool {
+    found.count_ones() as usize * 8 <= n * 5
+}
 
 /// Position of the last bit set.
 #[inline(always)]
@@ -457,6 +483,7 @@ pub unsafe fn run<E: Engine>(
     s: &mut Scratch,
     out: &mut Vec<Hit>,
 ) {
+    const { assert!(E::ORDERED_ROWS <= FULL_ROWS) };
     let rows = p.pattern.len();
     let job = &Job {
         e,
@@ -464,7 +491,7 @@ pub unsafe fn run<E: Engine>(
         text: chunk.raw(),
         items: chunk.items(),
         max_len: MAX_LEN.min(p.max_v2_len),
-        ordered: rows <= ORDERED_ROWS,
+        ordered: rows <= E::ORDERED_ROWS,
     };
     let n = job.items.len();
     let sigs = &chunk.meta().sig[..];
@@ -477,6 +504,7 @@ pub unsafe fn run<E: Engine>(
         s.out.scores.clear();
         s.out.scores.resize(n, 0);
     }
+    s.sifting = rows >= E::SIFT_ROWS;
     s.unfiltered = 0;
     s.stream.len = 0;
     s.list.len = 0;
@@ -491,7 +519,7 @@ pub unsafe fn run<E: Engine>(
         if bits != 0 {
             // SAFETY: only bits of items are set.
             unsafe {
-                if rows >= SIFT_ROWS {
+                if s.sifting {
                     s.collect(job, 64 * g, bits);
                 } else {
                     s.group(job, 64 * g, bits);
@@ -505,13 +533,21 @@ pub unsafe fn run<E: Engine>(
             e.finish_list(job, s, 0, s.list.len);
         } else {
             for w in 0..WIDTHS.len() {
-                s.sift(job, w);
+                // The items will be read up to the length of the longest.
+                let next = LENGTHS.get(w + 1).unwrap_or(&0);
+                if !s.unsifted.widen(E::N, w, job.text.len().saturating_sub(*next)) {
+                    s.sift(job, w);
+                }
             }
             for w in 0..WIDTHS.len() {
-                e.finish(job, s, w);
+                if !s.batches.widen(E::N, w, usize::MAX) {
+                    e.finish(job, s, w);
+                }
             }
             for w in 0..WIDTHS.len() {
-                s.finish_matching(job, w);
+                if !s.matching.widen(E::N, w, usize::MAX) {
+                    s.finish_matching(job, w);
+                }
             }
             s.out.emit(e);
         }
@@ -594,6 +630,7 @@ impl Scratch {
                 // SAFETY: `len` is at most `MAX_LEN`.
                 unsafe {
                     let w = *LENGTH_OF.get_unchecked((len - 1) / 16) as usize;
+                    job.e.prefetch(job.text.as_ptr().add(s.off as usize));
                     if self.unsifted.put(E::N, w, (base + i) as u32, len as u32, s.off) {
                         self.sift(job, w);
                     }
@@ -616,8 +653,10 @@ impl Scratch {
             return;
         }
         // SAFETY: each item can be read up to the length of the longest that
-        // may be in the batch, as that is less than `PAD` after its end.
+        // may be in the batch: either that is less than `PAD` after its end, or
+        // `run` has made sure.
         let found = unsafe { job.e.sift(job.text.as_ptr(), b) };
+        self.sifting &= job.p.pattern.len() > SHORT_ROWS || few(found, b.fill);
         let blocks = LENGTHS[w].div_ceil(64);
         self.stream.reserve(found.count_ones() as usize * blocks);
         for lane in ones(found) {
@@ -670,16 +709,35 @@ impl Scratch {
                 job.e.blocks(text, from, blocks, &mut self.stream);
                 let (rows, gap) = (job.p.pattern.len(), layout.gap);
                 let g = &Group { items, base, bits, from, gap, rows };
-                let wide = job.e.list(g, &self.stream, &mut self.list);
-                self.distribute(job);
-                for i in ones(wide) {
-                    self.slow(job, base + i);
+                let first = self.list.len;
+                if job.e.list(g, &self.stream, &mut self.list) {
+                    self.drop_wide(job, first);
                 }
+                self.distribute(job);
             }
         } else {
             // SAFETY: passed on.
             unsafe { self.sparse(job, base, bits, (to - from) / items.len()) };
         }
+    }
+
+    /// Takes the items out of `list` that have too many characters for a batch,
+    /// from place `first` on.
+    #[cold]
+    fn drop_wide<E>(&mut self, job: &Job<E>, first: usize) {
+        let l = &mut self.list;
+        let mut n = first;
+        for i in first..l.len {
+            let (id, shape, start) = (l.ids[i], l.shapes[i], l.starts[i]);
+            // Of an item that is wanted, the number fits into the byte.
+            if shape as usize & 255 > MAX_COLS {
+                self.out.slow(job, &mut self.rows, id as usize);
+            } else {
+                (l.ids[n], l.shapes[n], l.starts[n]) = (id, shape, start);
+                n += 1;
+            }
+        }
+        l.len = n;
     }
 
     /// Moves the items of `list` to batches by width, or if order matters,
@@ -772,9 +830,10 @@ impl Scratch {
         unsafe { job.e.item(job.text.as_ptr(), from, len, blocks, &mut self.stream) };
         let n = self.stream.len - start;
         if n <= MAX_COLS {
-            let keep = (n >= job.p.pattern.len()) as usize;
             // SAFETY: passed on.
-            unsafe { self.list.put(id, n, 0, start, keep) };
+            unsafe { self.list.put(self.list.len, id, shape(n, 0), start) };
+            // If it has too few, the next item will replace it.
+            self.list.len += (n >= job.p.pattern.len()) as usize;
         } else {
             self.slow(job, id);
         }
@@ -802,7 +861,7 @@ impl Scratch {
             found = unsafe { job.e.matching(text, b, &mut self.columns) };
             let count = found.count_ones() as usize;
             all = count == b.fill;
-            if rows <= SHORT_ROWS && count * 8 > b.fill * 5 {
+            if rows <= SHORT_ROWS && !few(found, b.fill) {
                 all = true;
                 self.unfiltered = UNFILTERED;
             }
