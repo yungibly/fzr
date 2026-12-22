@@ -2,7 +2,7 @@
 mod support;
 
 use std::process::Command;
-use support::{Dir, Session, run_in};
+use support::{Dir, Session, run, run_in};
 
 const ENTER: &str = "\r";
 
@@ -43,4 +43,13 @@ fn completion_in_zsh_keeps_the_default_options() {
         run_in(&dir, &format!("export {set}; {line}"), b"");
         assert!(dir.read("seen").contains(expected), "{set}: {}", dir.read("seen"));
     }
+}
+
+/// Editor plug-ins ask for the version before they use anything, and take
+/// whatever is called `fzf` for it.
+#[test]
+fn in_the_place_of_fzf_the_version_is_that_of_fzf() {
+    let (code, out, _) = run("ln -s \"$FZR\" fzf && ./fzf --version && $FZR --version", b"");
+    let versions: Vec<&str> = out.lines().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!((code, &versions[..]), (0, &["0.76.0", env!("CARGO_PKG_VERSION")][..]));
 }
