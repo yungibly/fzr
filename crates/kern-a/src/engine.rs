@@ -410,43 +410,9 @@ macro_rules! by_tables {
     };
 }
 
-/// Finds the lanes that match among those of `Simd::WAYS` vectors.
+/// Finds the lanes that match. With `KEEP`, fills `raw`, `text` and `state`.
 #[inline(always)]
-unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
-    const { assert!(S::WAYS == 1 || S::WAYS == 4) };
-    // SAFETY: the caller vouches for S.
-    unsafe { if S::WAYS == 1 { sift_ways::<S, T, 1>(i) } else { sift_ways::<S, T, 4>(i) } }
-}
-
-#[inline(always)]
-unsafe fn sift_ways<S: Simd, const T: usize, const WAYS: usize>(i: &Input) -> u64 {
-    // SAFETY: the caller vouches for S.
-    unsafe {
-        let p = i.plan;
-        let (walk, start) = Walk::<S, T>::new(p, &p.forward);
-        let mut state = [start; WAYS];
-        for at in (0..i.group.longest).step_by(BLOCK) {
-            let mut raw = [[start; BLOCK]; WAYS];
-            for (w, raw) in raw.iter_mut().enumerate() {
-                *raw = i.block::<S>(at, w);
-            }
-            for c in 0..BLOCK {
-                for (state, raw) in state.iter_mut().zip(&raw) {
-                    *state = walk.next(*state, folded::<S>(p, raw[c]));
-                }
-            }
-        }
-        let mut found = 0;
-        for (w, &state) in state.iter().enumerate() {
-            found |= S::bits(S::eq(state, walk.end)) << (w * S::LANES);
-        }
-        found & i.lanes()
-    }
-}
-
-/// Finds the lanes that match and fills `raw`, `text` and `state`.
-#[inline(always)]
-unsafe fn scan<S: Simd, const T: usize>(i: &Input, c: &Columns) -> u64 {
+unsafe fn scan<S: Simd, const T: usize, const KEEP: bool>(i: &Input, c: Option<&Columns>) -> u64 {
     // SAFETY: the caller vouches for S and made `c` for this group.
     unsafe {
         let p = i.plan;
@@ -456,13 +422,54 @@ unsafe fn scan<S: Simd, const T: usize>(i: &Input, c: &Columns) -> u64 {
             for (k, &raw) in raw.iter().enumerate() {
                 let t = folded::<S>(p, raw);
                 state = walk.next(state, t);
-                let j = (at + k) * S::LANES;
-                S::store(c.raw.add(j), raw);
-                S::store(c.text.add(j), t);
-                S::store(c.state.add(j), Walk::<S, T>::taken(state));
+                if let (true, Some(c)) = (KEEP, c) {
+                    let j = (at + k) * S::LANES;
+                    S::store(c.raw.add(j), raw);
+                    S::store(c.text.add(j), t);
+                    S::store(c.state.add(j), Walk::<S, T>::taken(state));
+                }
             }
         }
         S::bits(S::eq(state, walk.end)) & i.lanes()
+    }
+}
+
+#[inline(always)]
+unsafe fn fill<S: Simd, const T: usize>(i: &Input, c: &Columns) -> u64 {
+    // SAFETY: as in `scan`.
+    unsafe { scan::<S, T, true>(i, Some(c)) }
+}
+
+/// Finds the lanes that match among those of `Simd::WAYS` vectors.
+#[inline(always)]
+unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
+    const { assert!(S::WAYS == 1 || S::WAYS == 4) };
+    // SAFETY: the caller vouches for S.
+    unsafe {
+        if S::WAYS == 1 {
+            return scan::<S, T, false>(i, None);
+        }
+        let p = i.plan;
+        let (walk, start) = Walk::<S, T>::new(p, &p.forward);
+        let mut state = [start; 4];
+        for at in (0..i.group.longest).step_by(BLOCK) {
+            let raw = [
+                i.block::<S>(at, 0),
+                i.block::<S>(at, 1),
+                i.block::<S>(at, 2),
+                i.block::<S>(at, 3),
+            ];
+            for c in 0..BLOCK {
+                for (state, raw) in state.iter_mut().zip(&raw) {
+                    *state = walk.next(*state, folded::<S>(p, raw[c]));
+                }
+            }
+        }
+        let mut found = 0;
+        for (way, &state) in state.iter().enumerate() {
+            found |= S::bits(S::eq(state, walk.end)) << (way * S::LANES);
+        }
+        found & i.lanes()
     }
 }
 
@@ -978,7 +985,7 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
                 return 0;
             }
             let columns = work.columns(i.group.longest, S::LANES);
-            let found = by_tables!(i.plan, scan(i, &columns));
+            let found = by_tables!(i.plan, fill(i, &columns));
             if FRESH {
                 work.saw(S::LANES, found);
                 if found.count_ones() as usize * 256 < S::LANES * enough(m) {
