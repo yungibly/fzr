@@ -16,6 +16,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Ignore files are read up to this size, as git does.
 pub const MAX_RULES: u64 = 100 << 20;
 const MAX_CONFIG: u64 = 16 << 20;
+/// Git gives up on files that include each other in a circle. Every include
+/// takes the file's size and `INCLUDE_COST` from this, so that a few small
+/// files that name each other many times come to an end too.
+const MAX_INCLUDED: usize = 16 << 20;
+const INCLUDE_COST: usize = 1 << 10;
+/// As in git.
+const MAX_DEPTH: usize = 10;
 
 type Contents = Option<Arc<Vec<u8>>>;
 
@@ -151,11 +158,14 @@ struct Config<'a> {
     fold: bool,
     sha256: bool,
     worktree: bool,
+    /// What is left of [`MAX_INCLUDED`].
+    left: usize,
 }
 
 impl<'a> Config<'a> {
     fn new(env: &'a Env, git_dir: &'a Path) -> Config<'a> {
-        Config { env, git_dir, excludes: None, fold: false, sha256: false, worktree: false }
+        let (fold, sha256, worktree) = Default::default();
+        Config { env, git_dir, excludes: None, fold, sha256, worktree, left: MAX_INCLUDED }
     }
 
     /// Later files override earlier ones.
@@ -192,6 +202,15 @@ impl<'a> Config<'a> {
         }
     }
 
+    fn include(&mut self, path: &Path, depth: usize) {
+        if depth > MAX_DEPTH {
+            self.left = 0;
+        } else if let Some(text) = self.env.shared(path) {
+            self.left = self.left.saturating_sub(text.len() + INCLUDE_COST);
+            self.apply(&text, path, depth);
+        }
+    }
+
     fn apply(&mut self, text: &[u8], file: &Path, depth: usize) {
         parse_config(text, &mut |section, sub, key, value| {
             let on = !matches!(
@@ -205,11 +224,11 @@ impl<'a> Config<'a> {
                 (b"core", b"ignorecase") => self.fold = on,
                 (b"extensions", b"worktreeconfig") => self.worktree = on,
                 (b"extensions", b"objectformat") => self.sha256 = value == Some(b"sha256"),
-                (b"include" | b"includeif", b"path") if depth < 10 => {
+                (b"include" | b"includeif", b"path") if self.left > 0 => {
                     let wanted = section == b"include" || self.condition(sub, file);
                     if wanted && let Some(p) = value.and_then(|v| self.env.expand(v)) {
                         let p = file.parent().unwrap_or(Path::new("/")).join(p);
-                        self.load(&p, depth + 1);
+                        self.include(&p, depth + 1);
                     }
                 }
                 _ => {}

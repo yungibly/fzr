@@ -59,3 +59,25 @@ fn an_index_that_git_would_not_write() {
         assert_eq!(saved, fresh, "{sub:?} {names:?}");
     }
 }
+
+/// Following all of these would take 100^10 steps.
+#[test]
+fn configuration_that_includes_itself() {
+    let t = repository("include");
+    t.dir.file("t/a.o", "");
+    t.dir.file("t/ignored", "a.o\n");
+    let hundred = |file: &str| format!("[include]\npath = {file}\n").repeat(100);
+    let excludes = "[core]\nexcludesFile = ignored\n";
+    let list = || {
+        let opts = WalkOptions { ignore_files: true, ..options(&t.root) };
+        listed(&opts, &setup(&t.dir.path().join("home")))
+    };
+    t.dir.file("t/.git/config", &(hundred("config") + excludes));
+    assert_eq!(list(), ["ignored"]);
+    // Many ways to the same file, but no circle.
+    for i in 1..10 {
+        t.dir.file(&format!("t/.git/level{i}"), &hundred(&format!("level{}", i + 1)));
+    }
+    t.dir.file("t/.git/config", &(hundred("level1") + excludes));
+    assert_eq!(list(), ["ignored"]);
+}
