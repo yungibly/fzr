@@ -180,6 +180,8 @@ pub struct App {
     submitted: u64,
     /// The query of that request.
     query: String,
+    /// What the items of the previous load were searched for, if that differs.
+    query_before: Option<String>,
     /// The first request with that query.
     query_since: u64,
     pub options: Arc<fzr_matcher::Options>,
@@ -364,6 +366,7 @@ impl App {
             load,
             submitted: 0,
             query: String::new(),
+            query_before: None,
             query_since: 0,
             options,
             view,
@@ -399,11 +402,14 @@ impl App {
         let changed = *query != self.query;
         if changed {
             self.query = query.to_owned();
+            self.query_before = None;
         }
         let live = self.grep.as_ref().is_some_and(|g| g.live);
+        let query = if live { String::new() } else { self.query.clone() };
         self.submitted = self.search.submit(Request {
             load: self.load.clone(),
-            query: if live { String::new() } else { self.query.clone() },
+            query_before: self.query_before.clone().filter(|_| !live).unwrap_or_else(|| query.clone()),
+            query,
             options: self.options.clone(),
             view: self.view.clone(),
             header_lines: s.o.header_lines.min(u32::MAX as usize) as u32,
@@ -448,7 +454,8 @@ impl App {
         self.load = Load::start(input, sync, &self.reading, self.notify.clone());
         self.s.begin_reading();
         if self.s.paused {
-            self.query.clear();
+            let query = std::mem::take(&mut self.query);
+            self.query_before.get_or_insert(query);
         }
     }
 
@@ -474,6 +481,9 @@ impl App {
 
     /// Takes over new results.
     fn apply(&mut self, found: Found) {
+        if found.load == self.load.id {
+            self.query_before = None;
+        }
         let (old, applied) = self.s.apply(found, self.submitted, &self.load);
         // The actions below find the cursor on an item if there is one.
         self.arrange();

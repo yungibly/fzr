@@ -4,6 +4,8 @@ mod support;
 use std::process::Command;
 use support::{Dir, Session, run, run_in};
 
+const BACKSPACE: &str = "\x7f";
+
 /// Waits for the file `go`, but not for ever: nobody stops the command when a
 /// test fails.
 const WAIT: &str = "for i in $(seq 400); do [ -e go ] && break; sleep 0.05; done";
@@ -89,4 +91,21 @@ fn put_in_the_background_types_the_key_that_asked_for_it() {
     s.see("> b");
     s.dir.write("go", "");
     s.see("> ba");
+}
+
+/// Until its replacement arrives, a list stays as it was filtered.
+#[test]
+fn reloading_with_the_search_turned_off() {
+    let line = format!("seq 100 | $FZR -q 99 --bind 'b:exclude' --bind 'a:disable-search+reload:{WAIT}; seq 200'");
+    let mut s = Session::start(&line);
+    s.see("1/100");
+    s.keys("a");
+    // What is left of the old list has been searched after the reload began.
+    s.keys("b");
+    s.see("0/100");
+    s.dir.write("go", "");
+    s.see("200/200");
+    s.keys(BACKSPACE);
+    s.see("> 9");
+    assert!(s.shows("200/200"));
 }

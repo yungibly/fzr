@@ -19,6 +19,8 @@ pub struct Request {
     /// The load to show, as soon as it is ready.
     pub load: Load,
     pub query: String,
+    /// The query for the items of the load before it, until then.
+    pub query_before: String,
     pub options: Arc<Options>,
     /// `None` unless `--with-nth` is given.
     pub view: Option<Arc<View>>,
@@ -341,7 +343,8 @@ impl Worker {
         self.follow();
         self.kill(r, load.id);
 
-        let matches = self.searcher.search(&self.shown, &r.query, cancel)?;
+        let query = if load.id == r.load.id { &r.query } else { &r.query_before };
+        let matches = self.searcher.search(&self.shown, query, cancel)?;
         let others = self.lister.search(&self.shown, "", cancel)?;
         let all = Everything::new(others, &self.missing, r.options.tac);
         // Ranks the best results here rather than while drawing.
@@ -527,6 +530,7 @@ pub mod tests {
             Request {
                 load: self.load(command, false),
                 query: String::new(),
+                query_before: String::new(),
                 options: Arc::new(Options::default()),
                 view: None,
                 header_lines: 0,
