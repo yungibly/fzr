@@ -8,6 +8,9 @@
 # - $FZF_CTRL_R_OPTS
 # - $FZF_ALT_C_COMMAND
 # - $FZF_ALT_C_OPTS
+# - $FZF_TMUX
+# - $FZF_TMUX_HEIGHT
+# - $FZF_TMUX_OPTS
 
 function fzf_key_bindings
 
@@ -36,6 +39,17 @@ function fzf_key_bindings
       "--height $FZF_TMUX_HEIGHT --min-height=20+ --bind=ctrl-z:ignore" $argv[1] \
       (test -r "$file"; and string join -- ' ' <$file) \
       $opts $argv[2..]
+  end
+
+  function __fzfcmd
+    test -n "$FZF_TMUX_HEIGHT"; or set -l FZF_TMUX_HEIGHT 40%
+    if test -n "$FZF_TMUX_OPTS"
+      echo "fzr --fzf-tmux $FZF_TMUX_OPTS -- "
+    else if test "$FZF_TMUX" = "1"
+      echo "fzr --fzf-tmux -d$FZF_TMUX_HEIGHT -- "
+    else
+      echo "fzr"
+    end
   end
 
   function __fzf_parse_commandline -d 'Parse the current command line token and return split of existing filepath, fzf query, and optional -option= prefix'
@@ -109,9 +123,9 @@ function fzf_key_bindings
     set -lx FZR_DEFAULT_COMMAND ''
 
     if test -n "$FZF_CTRL_T_COMMAND"
-      set -f result (eval $FZF_CTRL_T_COMMAND \| fzr --query=$fzf_query | string split0)
+      set -f result (eval $FZF_CTRL_T_COMMAND \| (__fzfcmd) --query=$fzf_query | string split0)
     else
-      set -f result (eval fzr --walker-root=$dir --query=$fzf_query | string split0)
+      set -f result (eval (__fzfcmd) --walker-root=$dir --query=$fzf_query | string split0)
     end
 
     test -n "$result"
@@ -250,7 +264,7 @@ function fzf_key_bindings
 
     # Run fzf
     set -l -- fzf_query (string escape -n -- $command_line[$cursor_line])
-    set -l -- result (eval $FZF_CTRL_R_COMMAND \| fzr --query=$fzf_query | string split0 | string collect)
+    set -l -- result (eval $FZF_CTRL_R_COMMAND \| (__fzfcmd) --query=$fzf_query | string split0 | string collect)
 
     # Process commands marked for deletion
     if test -s "$delete_file"
@@ -290,9 +304,9 @@ function fzf_key_bindings
     set -lx FZR_DEFAULT_COMMAND ''
 
     if test -n "$FZF_ALT_C_COMMAND"
-      set -f result (eval $FZF_ALT_C_COMMAND \| fzr --query=$fzf_query | string split0)
+      set -f result (eval $FZF_ALT_C_COMMAND \| (__fzfcmd) --query=$fzf_query | string split0)
     else
-      set -f result (eval fzr --walker-root=$dir --query=$fzf_query | string split0)
+      set -f result (eval (__fzfcmd) --walker-root=$dir --query=$fzf_query | string split0)
     end
 
     if test -n "$result"

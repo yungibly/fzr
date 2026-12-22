@@ -8,6 +8,9 @@
 # - $FZF_CTRL_R_OPTS
 # - $FZF_ALT_C_COMMAND
 # - $FZF_ALT_C_OPTS
+# - $FZF_TMUX
+# - $FZF_TMUX_HEIGHT
+# - $FZF_TMUX_OPTS
 
 # The code at the top and the bottom of this file is the same as in completion.zsh.
 # Refer to that file for explanation.
@@ -60,13 +63,18 @@ __fzf_exec_awk() {
   LC_ALL=C exec "$__fzf_awk" "$@"
 }
 
+__fzfcmd() {
+  [ -n "${TMUX_PANE-}" ] && { [ "${FZF_TMUX:-0}" != 0 ] || [ -n "${FZF_TMUX_OPTS-}" ]; } &&
+    echo "fzr --fzf-tmux ${FZF_TMUX_OPTS:--d${FZF_TMUX_HEIGHT:-40%}} -- " || echo "fzr"
+}
+
 # CTRL-T - Paste the selected file path(s) into the command line
 __fzf_select() {
   setopt localoptions pipefail no_aliases 2> /dev/null
   local item
   FZR_DEFAULT_COMMAND=${FZF_CTRL_T_COMMAND:-} \
   FZR_DEFAULT_OPTS=$(__fzf_defaults "--reverse --walker=file,dir,follow,hidden --scheme=path" "${FZF_CTRL_T_OPTS-} -m") \
-  FZR_DEFAULT_OPTS_FILE='' fzr "$@" < /dev/tty | while read -r item; do
+  FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd) "$@" < /dev/tty | while read -r item; do
     echo -n -E "${(q)item} "
   done
   local ret=$?
@@ -93,7 +101,7 @@ fzf-cd-widget() {
   local dir="$(
     FZR_DEFAULT_COMMAND=${FZF_ALT_C_COMMAND:-} \
     FZR_DEFAULT_OPTS=$(__fzf_defaults "--reverse --walker=dir,follow,hidden --scheme=path" "${FZF_ALT_C_OPTS-} +m") \
-    FZR_DEFAULT_OPTS_FILE='' fzr < /dev/tty)"
+    FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd) < /dev/tty)"
   if [[ -z "$dir" ]]; then
     zle redisplay
     return 0
@@ -131,11 +139,11 @@ fzf-history-widget() {
     selected="$(printf '%s\t%s\000' "${(kv)history[@]}" |
       perl -0 -ne 'if (!$seen{(/^\s*[0-9]+\**\t(.*)/s, $1)}++) { s/\n/\n\t/g; print; }' |
       FZR_DEFAULT_OPTS=$(__fzf_defaults "" "-n2..,.. --scheme=history --bind=ctrl-r:toggle-sort,alt-r:toggle-raw --wrap-sign '\t↳ ' --highlight-line --multi ${FZF_CTRL_R_OPTS-} --query=${(qqq)LBUFFER} --read0") \
-      FZR_DEFAULT_OPTS_FILE='' fzr)"
+      FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd))"
   else
     selected="$(fc -rl 1 | __fzf_exec_awk '{ cmd=$0; sub(/^[ \t]*[0-9]+\**[ \t]+/, "", cmd); if (!seen[cmd]++) print $0 }' |
       FZR_DEFAULT_OPTS=$(__fzf_defaults "" "-n2..,.. --scheme=history --bind=ctrl-r:toggle-sort,alt-r:toggle-raw --wrap-sign '\t↳ ' --highlight-line --multi ${FZF_CTRL_R_OPTS-} --query=${(qqq)LBUFFER}") \
-      FZR_DEFAULT_OPTS_FILE='' fzr)"
+      FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd))"
   fi
   local ret=$?
   local -a cmds

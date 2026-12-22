@@ -1020,7 +1020,7 @@ impl App {
     /// Stops everything that would go on after us.
     fn clean_up(&mut self) {
         self.load.stop();
-        self.s.preview.cancel();
+        self.s.preview.stop();
         self.jobs.cancel();
         if let Some(info) = &self.info {
             info.stop();
@@ -1116,6 +1116,7 @@ impl App {
 
     fn draw(&mut self) -> io::Result<()> {
         let sign = self.s.preview_sign().to_owned();
+        self.s.preview.start_next();
         if let Some(p) = &self.s.areas.preview {
             let (window, area) = (self.s.window().clone(), p.inner);
             self.s.preview.poll(&window, area, &sign);

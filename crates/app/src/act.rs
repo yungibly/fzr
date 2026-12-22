@@ -682,13 +682,11 @@ impl App {
         self.scroll_preview_to(|_, _| offset + rows);
     }
     fn scroll_preview_to(&mut self, to: impl Fn(i64, i64) -> i64) {
-        if self.s.areas.preview.is_none() {
-            return;
-        }
-        let height = self.preview_height();
+        let Some(area) = self.s.areas.preview.map(|p| p.inner) else { return };
         let window = self.s.window().clone();
-        let to = to(self.s.preview.total() as i64, height);
-        self.s.preview.scroll_to(to, &window, height as i32);
+        let to = to(self.s.preview.total() as i64, area.h as i64);
+        let sign = self.s.preview_sign().to_owned();
+        self.s.preview.scroll_to(to, &window, area, &sign);
     }
 
     fn change_preview_window(&mut self, a: &Action) {

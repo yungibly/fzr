@@ -14,6 +14,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+/// Tells git to leave out what it can do without if it needs a lock for that.
+const GIT_LOCKS: &str = "GIT_OPTIONAL_LOCKS";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Quoting {
     Posix,
@@ -68,10 +71,20 @@ impl Shell {
     }
 
     /// As [`Shell::command`], in a process group that [`kill_group`] can end.
-    /// What it complains about would end up in the middle of our screen.
-    pub fn background(&self, line: &[u8]) -> Command {
+    /// What it complains about would end up in the middle of our screen. It
+    /// gets our environment if `env` is empty.
+    pub fn background(&self, line: &[u8], env: Vec<(OsString, OsString)>) -> Command {
         let mut c = self.command(line);
         c.process_group(0).stderr(Stdio::null());
+        if !env.is_empty() {
+            c.env_clear().envs(env);
+        }
+        // `git status` locks the index to save what it has found out. Ended in
+        // the middle of that, it would leave the lock behind, and nothing could
+        // be added or committed until somebody removes it.
+        if std::env::var_os(GIT_LOCKS).is_none() {
+            c.env(GIT_LOCKS, "0");
+        }
         c
     }
 }
@@ -191,7 +204,7 @@ pub mod tests {
 
     #[test]
     fn killing_a_group_reaches_grandchildren() {
-        let mut child = Shell::new("sh -c").background(b"sleep 60 & wait").spawn().unwrap();
+        let mut child = Shell::new("sh -c").background(b"sleep 60 & wait", Vec::new()).spawn().unwrap();
         kill_group(&child);
         assert!(!child.wait().unwrap().success());
     }

@@ -105,6 +105,8 @@ pub struct Spec<'a> {
     pub preview: &'a PreviewWindow,
     /// There is something to preview with.
     pub preview_active: bool,
+    /// Or an action could bring that.
+    pub previewer: bool,
     /// Show the preview even if it is hidden, for `preview(…)`.
     pub preview_forced: bool,
 }
@@ -193,8 +195,9 @@ impl Spec<'_> {
         }
         let next = |w: &PreviewWindow| w.position == Position::Next;
         let windows = || std::iter::once(self.preview).chain(self.preview.alternative.as_deref());
-        if windows().any(next) && self.preview_active {
-            return windows().all(|w| {
+        if windows().any(next) && self.previewer {
+            // Without a command, `preview(…)` opens the window at any time.
+            return self.preview_active && windows().all(|w| {
                 next(w) && !w.hidden && w.size.value > 0.0 && self.faces_input(w.border(self.layout))
             });
         }
@@ -280,7 +283,14 @@ impl Spec<'_> {
         (margin, padding)
     }
 
-    /// Rows taken by everything but the list, for `--height=~…`.
+    /// Rows taken by the border, margin and padding.
+    pub fn frame(&self) -> i32 {
+        let (margin, padding) = self.spacing();
+        margin[0] + margin[2] + padding[0] + padding[2]
+    }
+
+    /// Rows within the frame taken by everything but the list and the preview,
+    /// for `--height=~…`.
     pub fn overhead(&self) -> i32 {
         let section = |b: Border| if b == Border::Inline { 1 } else { b.lines() };
         let mut n = self.list_border.lines();
@@ -295,8 +305,7 @@ impl Spec<'_> {
         if self.footer > 0 {
             n += section(self.footer_border) + self.footer;
         }
-        let (margin, padding) = self.spacing();
-        n + margin[0] + margin[2] + padding[0] + padding[2]
+        n
     }
 
     /// The preview's size along its axis, before the list's needs are known.
@@ -632,6 +641,7 @@ mod tests {
             scrollbar: true,
             preview: &o.preview_window,
             preview_active: o.preview != PreviewCommand::None,
+            previewer: o.may_preview(),
             preview_forced: false,
         };
         let a = spec.areas();
