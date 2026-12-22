@@ -6,3 +6,10 @@ license.workspace = true
 
 [dependencies]
 fzr-core.workspace = true
+libc.workspace = true
+unicode-width = "0.2"
+
+# Runs itself on a pseudo-terminal, so it needs its own main.
+[[test]]
+name = "terminal"
+harness = false

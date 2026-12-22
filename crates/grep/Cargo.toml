@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 fzr-core.workspace = true
+fzr-walk.workspace = true
+libc.workspace = true
+memchr.workspace = true
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "hybrid", "dfa-onepass", "perf", "unicode"] }
+regex-syntax = "0.8"

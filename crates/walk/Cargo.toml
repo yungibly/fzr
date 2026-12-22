@@ -6,3 +6,5 @@ license.workspace = true
 
 [dependencies]
 fzr-core.workspace = true
+libc.workspace = true
+rustix.workspace = true

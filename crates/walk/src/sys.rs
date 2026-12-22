@@ -1,0 +1,391 @@
+//! System calls: opening, reading and identifying directories.
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat};
+use rustix::io::Errno;
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+use getdents as reader;
+#[cfg(not(target_os = "linux"))]
+use readdir as reader;
+
+/// What decides whether a directory (or file) is the one seen earlier and
+/// unchanged since. Times are nanoseconds since the epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub size: u64,
+}
+
+impl Stamp {
+    #[allow(clippy::unnecessary_cast)] // field types differ between systems
+    pub fn new(st: &Stat) -> Stamp {
+        let ns = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
+        Stamp {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mtime: ns(st.st_mtime as i64, st.st_mtime_nsec as i64),
+            ctime: ns(st.st_ctime as i64, st.st_ctime_nsec as i64),
+            size: st.st_size as u64,
+        }
+    }
+    pub fn id(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+    /// True if a change made after `before` could have left these times as
+    /// they are.
+    pub fn is_racy(&self, before: i64) -> bool {
+        self.mtime.max(self.ctime) >= before
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Dir,
+    Link,
+    /// Anything else: files, sockets, devices.
+    File,
+    Unknown,
+}
+
+impl Kind {
+    pub fn of(st: &Stat) -> Kind {
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::Directory => Kind::Dir,
+            FileType::Symlink => Kind::Link,
+            _ => Kind::File,
+        }
+    }
+}
+
+fn retry<T>(mut f: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    loop {
+        match f() {
+            Err(Errno::INTR) => {}
+            r => return r,
+        }
+    }
+}
+
+/// Stats `path`, following a final symlink or not.
+pub fn stat_at(dir: BorrowedFd, path: &CStr, follow: bool) -> Result<Stat, Errno> {
+    let flags = if follow { AtFlags::empty() } else { AtFlags::SYMLINK_NOFOLLOW };
+    retry(|| rustix::fs::statat(dir, path, flags))
+}
+
+pub fn stat_path(path: &Path) -> Result<Stat, Errno> {
+    retry(|| rustix::fs::statat(CWD, path, AtFlags::empty()))
+}
+
+pub fn fd_stamp(fd: BorrowedFd) -> Result<Stamp, Errno> {
+    retry(|| rustix::fs::fstat(fd)).map(|st| Stamp::new(&st))
+}
+
+/// Opens and reads a whole regular file. Never blocks on a FIFO or device
+/// that happens to have the name.
+pub fn read_file(dir: BorrowedFd, path: &Path, follow: bool, max: u64) -> Option<(Vec<u8>, Stamp)> {
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let fd = retry(|| rustix::fs::openat(dir, path, flags, Mode::empty())).ok()?;
+    let st = retry(|| rustix::fs::fstat(&fd)).ok()?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile || st.st_size as u64 > max {
+        return None;
+    }
+    let mut v = Vec::with_capacity(st.st_size as usize + 1);
+    File::from(fd).take(max).read_to_end(&mut v).ok()?;
+    Some((v, Stamp::new(&st)))
+}
+
+/// An open directory, being read or serving as the base of relative opens.
+pub struct Dir(reader::Handle);
+
+impl AsFd for Dir {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Dir {
+    pub fn open(base: BorrowedFd, path: &CStr, follow: bool) -> Result<Dir, Errno> {
+        let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if !follow {
+            flags |= OFlags::NOFOLLOW;
+        }
+        reader::Handle::new(retry(|| rustix::fs::openat(base, path, flags, Mode::empty()))?).map(Dir)
+    }
+    pub fn open_path(path: &Path) -> Result<Dir, Errno> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        reader::Handle::new(retry(|| rustix::fs::openat(CWD, path, flags, Mode::empty()))?).map(Dir)
+    }
+}
+
+/// Directory entries as Linux lays them out: inode (8 bytes), offset (8),
+/// record length (2), type (1), then the name and a zero byte, padded to a
+/// multiple of 8.
+pub struct Entries {
+    buf: Vec<u64>,
+    len: usize,
+}
+
+const NAME: usize = 19;
+/// More than any single entry needs.
+const MAX_ENTRY: usize = 1100;
+
+impl Entries {
+    pub fn new() -> Entries {
+        Entries { buf: vec![0; 8 << 10], len: 0 }
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// Appends the next entries of `dir`. False means that none are left.
+    pub fn read(&mut self, dir: &mut Dir) -> Result<bool, Errno> {
+        let len = self.len;
+        let n = retry(|| dir.0.read(&mut self.bytes_mut()[len..]))?;
+        self.len += n;
+        Ok(n > 0)
+    }
+    /// True if `read` needs `clear` first.
+    pub fn is_full(&self) -> bool {
+        self.buf.len() * 8 - self.len < 2 * MAX_ENTRY
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the u64 buffer is initialised and any bit pattern is valid
+        // for both types; the length is the same number of bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast(), self.buf.len() * 8) }
+    }
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: as in `bytes_mut`; `len` never exceeds the buffer.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast(), self.len) }
+    }
+    /// Names and types, without `.` and `..`.
+    pub fn iter(&self) -> impl Iterator<Item = (&CStr, Kind)> {
+        let mut rest = self.bytes();
+        std::iter::from_fn(move || {
+            loop {
+                if rest.len() < NAME {
+                    return None;
+                }
+                let size = u16::from_ne_bytes([rest[16], rest[17]]) as usize;
+                let (rec, tail) = rest.split_at(size);
+                rest = tail;
+                let name = record_name(rec);
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                let kind = match rec[18] {
+                    4 => Kind::Dir,
+                    10 => Kind::Link,
+                    0 => Kind::Unknown,
+                    _ => Kind::File,
+                };
+                return Some((name, kind));
+            }
+        })
+    }
+}
+
+/// The name's terminator lies within the record's last 8 bytes; whatever
+/// follows it is not initialised by the kernel.
+#[inline]
+fn record_name(rec: &[u8]) -> &CStr {
+    let at = rec.len() - 8;
+    let mut w = u64::from_le_bytes(rec[at..].try_into().unwrap());
+    if at < NAME {
+        // Bytes before the name may be zero too.
+        w |= (1u64 << ((NAME - at) * 8)) - 1;
+    }
+    let zero = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    let end = at + zero.trailing_zeros() as usize / 8;
+    CStr::from_bytes_with_nul(&rec[NAME..=end]).unwrap_or(c"")
+}
+
+#[cfg(target_os = "linux")]
+mod getdents {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    pub struct Handle(OwnedFd);
+
+    impl Handle {
+        pub fn new(fd: OwnedFd) -> Result<Handle, Errno> {
+            Ok(Handle(fd))
+        }
+        pub fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+        pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+            // SAFETY: the kernel writes at most `buf.len()` bytes to `buf`,
+            // which is exclusively borrowed.
+            let n = unsafe {
+                libc::syscall(libc::SYS_getdents64, self.0.as_raw_fd(), buf.as_mut_ptr(), buf.len())
+            };
+            if n >= 0 {
+                Ok(n as usize)
+            } else {
+                Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO))
+            }
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod readdir {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+    use std::ptr::NonNull;
+
+    pub struct Handle(NonNull<libc::DIR>);
+
+    // SAFETY: a DIR may move between threads; it is only read through
+    // `&mut self`, and `dirfd` does not touch the stream position.
+    unsafe impl Send for Handle {}
+    // SAFETY: as above.
+    unsafe impl Sync for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the stream is open and owned by `self`.
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    fn errno() -> *mut i32 {
+        // SAFETY: always callable; returns a pointer to this thread's errno.
+        unsafe {
+            #[cfg(target_vendor = "apple")]
+            return libc::__error();
+            #[cfg(target_os = "linux")]
+            return libc::__errno_location();
+        }
+    }
+
+    fn last_error() -> Errno {
+        // SAFETY: the pointer refers to this thread's errno.
+        Errno::from_raw_os_error(unsafe { *errno() })
+    }
+
+    impl Handle {
+        pub fn new(fd: OwnedFd) -> Result<Handle, Errno> {
+            let raw = fd.into_raw_fd();
+            // SAFETY: `raw` is an open directory whose ownership passes to
+            // the stream; on failure it is closed here.
+            unsafe {
+                match NonNull::new(libc::fdopendir(raw)) {
+                    Some(d) => Ok(Handle(d)),
+                    None => {
+                        let e = last_error();
+                        libc::close(raw);
+                        Err(e)
+                    }
+                }
+            }
+        }
+        pub fn as_fd(&self) -> BorrowedFd<'_> {
+            // SAFETY: the descriptor stays open as long as `self` lives.
+            unsafe { BorrowedFd::borrow_raw(libc::dirfd(self.0.as_ptr())) }
+        }
+        pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Errno> {
+            let mut n = 0;
+            while buf.len() - n >= MAX_ENTRY {
+                // SAFETY: the pointer refers to this thread's errno.
+                unsafe { *errno() = 0 };
+                // SAFETY: the stream is open, and `&mut self` keeps others
+                // from reading it while the returned entry is in use.
+                let Some(e) = NonNull::new(unsafe { libc::readdir(self.0.as_ptr()) }) else {
+                    // SAFETY: the pointer refers to this thread's errno.
+                    let failed = unsafe { *errno() } != 0;
+                    return if failed && n == 0 { Err(last_error()) } else { Ok(n) };
+                };
+                // SAFETY: `readdir` returns a valid entry with a terminated
+                // name. The fields are read through raw pointers because the
+                // entry may be shorter than the struct.
+                let (name, kind) = unsafe {
+                    let p = e.as_ptr();
+                    (CStr::from_ptr((&raw const (*p).d_name).cast()), (&raw const (*p).d_type).read())
+                };
+                let name = name.to_bytes_with_nul();
+                let size = (NAME + name.len()).next_multiple_of(8);
+                let rec = &mut buf[n..n + size];
+                rec[16..18].copy_from_slice(&(size as u16).to_ne_bytes());
+                rec[18] = kind;
+                rec[NAME..NAME + name.len()].copy_from_slice(name);
+                n += size;
+            }
+            Ok(n)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+    use std::collections::BTreeMap;
+
+    fn read_all(dir: &mut Dir) -> BTreeMap<Vec<u8>, Kind> {
+        let mut out = BTreeMap::new();
+        let mut e = Entries::new();
+        while e.read(dir).unwrap() {
+            for (name, kind) in e.iter() {
+                assert_eq!(out.insert(name.to_bytes().to_vec(), kind), None);
+            }
+            e.clear();
+        }
+        out
+    }
+
+    #[test]
+    fn names_of_every_length_survive() {
+        let t = TempDir::new("sys-names");
+        let mut want = BTreeMap::new();
+        for n in 1..=255 {
+            let name = vec![b'a' + (n % 26) as u8; n];
+            t.file(std::str::from_utf8(&name).unwrap(), "");
+            want.insert(name, Kind::File);
+        }
+        t.dir("d");
+        t.symlink("nowhere", "l");
+        want.insert(b"d".into(), Kind::Dir);
+        want.insert(b"l".into(), Kind::Link);
+        assert_eq!(read_all(&mut Dir::open_path(t.path()).unwrap()), want);
+    }
+
+    /// The reader used on macOS must agree with the Linux one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readdir_agrees_with_getdents() {
+        let t = TempDir::new("sys-readdir");
+        for i in 0..5000 {
+            t.file(&format!("file-{i:0w$}", w = i % 90 + 1), "");
+        }
+        t.dir("d");
+        t.symlink("d", "l");
+        let want = read_all(&mut Dir::open_path(t.path()).unwrap());
+        let fd = rustix::fs::openat(CWD, t.path(), OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty());
+        let mut h = readdir::Handle::new(fd.unwrap()).unwrap();
+        let mut got = BTreeMap::new();
+        let mut e = Entries::new();
+        loop {
+            e.len = h.read(e.bytes_mut()).unwrap();
+            if e.len == 0 {
+                break;
+            }
+            got.extend(e.iter().map(|(n, k)| (n.to_bytes().to_vec(), k)));
+        }
+        assert_eq!(got, want);
+        assert_eq!(want.len(), 5002);
+    }
+}
