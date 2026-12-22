@@ -160,6 +160,8 @@ impl FastSet {
 pub struct Required {
     pub text: Vec<u8>,
     pub case_sensitive: bool,
+    /// Other characters may come between those of the needle.
+    pub fuzzy: bool,
 }
 
 pub struct Query {
@@ -182,7 +184,8 @@ impl Query {
         let ascii = |t: &Term| {
             let byte = |&c: &u32| u8::try_from(c).ok().filter(u8::is_ascii);
             let text = t.text.iter().map(byte).collect::<Option<_>>()?;
-            Some(Required { text, case_sensitive: t.case_sensitive })
+            let fuzzy = t.kind == Kind::Fuzzy;
+            Some(Required { text, case_sensitive: t.case_sensitive, fuzzy })
         };
         let required: Vec<_> = sets.iter().filter_map(|s| ascii(s.required()?)).collect();
         let placed = sets.iter().filter(|s| s.terms.iter().any(|t| !t.term.inverse)).count();

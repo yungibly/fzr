@@ -60,14 +60,7 @@ impl Query {
     /// The values of all criteria after the score, 16 bits each, most
     /// significant first. Lower is better. `outside` tells that the match is
     /// known not to lie within the file name.
-    fn tiebreak(
-        &self,
-        chunk: &Chunk,
-        i: usize,
-        score: u16,
-        outside: bool,
-        s: &mut ItemScratch,
-    ) -> u64 {
+    fn tiebreak(&self, chunk: &Chunk, i: usize, outside: bool, s: &mut ItemScratch) -> u64 {
         let ascii = is_ascii(chunk, i);
         let trim_len = chunk.meta().trim_len[i];
         let text = chunk.text(i);
@@ -77,13 +70,7 @@ impl Query {
                 Criterion::Length => trim_len,
                 Criterion::Pathname if outside => u16::MAX,
                 // Settles the matter for most items.
-                Criterion::Pathname
-                    if ascii
-                        && (self.floor(criterion, text, 0) == u16::MAX
-                            || self.is_better_outside(text, score, s)) =>
-                {
-                    u16::MAX
-                }
+                Criterion::Pathname if ascii && self.floor(criterion, text, 0) == u16::MAX => u16::MAX,
                 _ => {
                     let spans = spans.get_or_insert_with(|| self.extent(text, s));
                     if ascii {
@@ -99,10 +86,10 @@ impl Query {
     }
 
     /// Whether the match has a higher score than one within the file name can
-    /// have. Only knows about single fuzzy terms.
-    fn is_better_outside(&self, text: &[u8], score: u16, s: &mut ItemScratch) -> bool {
-        let algo = &self.config.algo;
-        if !self.is_direct() || algo.v1 {
+    /// have, so does not lie there. Only knows about single fuzzy terms.
+    fn is_better_outside(&self, chunk: &Chunk, i: usize, score: u16, s: &mut ItemScratch) -> bool {
+        let (algo, text) = (&self.config.algo, chunk.text(i));
+        if !self.is_direct() || algo.v1 || !is_ascii(chunk, i) {
             return false;
         }
         let Some(needle) = self.pattern.sets[0][0].needles().next() else { return false };
@@ -194,8 +181,14 @@ impl Required {
         if self.case_sensitive { b } else { b.to_ascii_lowercase() }
     }
     /// Where the needle's first character occurs first, and where the shortest
-    /// beginning of `text` that contains all characters in order ends.
+    /// beginning of `text` that contains all characters in order ends. The
+    /// same for the whole needle if it is not fuzzy.
     fn within(&self, text: &[u8]) -> Option<(usize, usize)> {
+        if !self.fuzzy {
+            let is = |w: &[u8]| w.iter().zip(&self.text).all(|(&b, &c)| self.fold(b) == c);
+            let at = text.windows(self.text.len()).position(is)?;
+            return Some((at, at + self.text.len()));
+        }
         let mut bytes = text.iter().enumerate();
         let mut find = |c: u8| bytes.find(|(_, b)| self.fold(**b) == c).map(|(i, _)| i);
         let first = find(self.text[0])?;
@@ -316,10 +309,9 @@ impl Best {
                 break;
             }
             let (chunk, item) = (&m.chunks[o.chunk as usize], o.item as usize);
-            let criteria = {
-                let score = u16::MAX - (o.floor >> SCORE_SHIFT) as u16;
-                m.query.tiebreak(chunk, item, score, o.outside, &mut self.scratch)
-            };
+            let score = u16::MAX - (o.floor >> SCORE_SHIFT) as u16;
+            let outside = o.outside || m.query.is_better_outside(chunk, item, score, &mut self.scratch);
+            let criteria = m.query.tiebreak(chunk, item, outside, &mut self.scratch);
             self.push(o.floor & !CRITERIA | (criteria as Key) << 32);
         }
         self.open = open;
@@ -567,7 +559,7 @@ fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
             let chunk = &m.chunks[c];
             m.parts[c].for_each(|i, score| {
                 let place = &mut next.0[score as usize];
-                let criteria = if has_criteria { m.query.tiebreak(chunk, i, score, false, &mut scratch) } else { 0 };
+                let criteria = if has_criteria { m.query.tiebreak(chunk, i, false, &mut scratch) } else { 0 };
                 *place -= tac as u32;
                 // SAFETY: the counts give every match a place of its own.
                 unsafe { shared.write(*place as usize, R::new(criteria, chunk.base() + i as u32)) };

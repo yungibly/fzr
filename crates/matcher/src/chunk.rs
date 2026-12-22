@@ -182,14 +182,14 @@ impl Names {
         let known = &self.0[i];
         let mut name = known.load(Ordering::Relaxed);
         if name == 0 {
-            let (text, bits) = (chunk.text(i), &*SIGNATURE_BITS);
-            let is_slash = |b: &u8| matches!(b, b'/' | b'\\');
-            name = match text.iter().rposition(is_slash) {
-                Some(slash) if is_ascii(chunk, i) => {
-                    text[slash..].iter().fold(0, |sig, &b| sig | bits[b as usize])
-                }
-                _ => !0,
-            };
+            let bits = &*SIGNATURE_BITS;
+            let slash = chunk.text(i).iter().rposition(|&b| {
+                name |= bits[b as usize];
+                matches!(b, b'/' | b'\\')
+            });
+            if slash.is_none() || !is_ascii(chunk, i) {
+                name = !0;
+            }
             known.store(name, Ordering::Relaxed);
         }
         sig & !name != 0
