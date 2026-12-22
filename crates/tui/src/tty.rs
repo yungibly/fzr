@@ -69,6 +69,12 @@ pub(crate) fn raw(mode: &termios) -> termios {
     raw
 }
 
+/// Whether the terminal is as we have set it up. A shell that got it back would
+/// not leave it that way.
+pub(crate) fn is_raw(tty: &File) -> bool {
+    mode(tty).is_ok_and(|mode| mode.c_lflag & libc::ICANON == 0)
+}
+
 /// Columns and rows, or None if the terminal does not know.
 pub(crate) fn size(tty: &File) -> Option<(u16, u16)> {
     let mut size = MaybeUninit::<libc::winsize>::zeroed();

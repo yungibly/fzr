@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -68,9 +68,10 @@ impl Shell {
     }
 
     /// As [`Shell::command`], in a process group that [`kill_group`] can end.
+    /// What it complains about would end up in the middle of our screen.
     pub fn background(&self, line: &[u8]) -> Command {
         let mut c = self.command(line);
-        c.process_group(0);
+        c.process_group(0).stderr(Stdio::null());
         c
     }
 }

@@ -39,6 +39,12 @@ macro_rules! isa_tests {
             }
         }
         #[test]
+        fn nothing_but_matches() {
+            if $isa.available() {
+                check_matches($isa);
+            }
+        }
+        #[test]
         fn mixed_lengths() {
             if $isa.available() {
                 (1..=300).for_each(|seed| mixed($isa, seed));
@@ -132,6 +138,25 @@ fn check_pattern_lengths(isa: Isa) {
         // Each character once more, after a match and in its middle.
         items.extend(p.iter().map(|&c| [&p[..], &[c]].concat()));
         items.extend(p.iter().map(|&c| [&p[..m / 2], &[c], &p[m / 2..]].concat()));
+        check(isa, &pattern(&p), &items);
+    }
+}
+
+/// So many matches in a row that items are no longer tested before they are
+/// scored. They are of one length, with scores from the lowest to the highest,
+/// so that every group has some that do not fit in 8 bits.
+fn check_matches(isa: Isa) {
+    for m in [1, 2, 3, 4, 5, 9, 10, 11, 16, 17, 31, 32, 33, 60, 100] {
+        let p: Vec<u8> = (0..m).map(|i| b'a' + (i * i % 23) as u8).collect();
+        let items: Vec<Vec<u8>> = (0..1200)
+            .map(|i| {
+                let apart = i * 7 % (m + 1);
+                let mut text: Vec<u8> = p[..apart].iter().flat_map(|&c| [c, b'x']).collect();
+                text.extend(&p[apart..]);
+                text.resize(2 * m, b'-');
+                text
+            })
+            .collect();
         check(isa, &pattern(&p), &items);
     }
 }

@@ -662,8 +662,9 @@ impl Terminal {
                 // SAFETY: no pointers involved.
                 unsafe { libc::raise(libc::SIGTSTP) };
             })?;
-        } else if pending & guard::CONTINUED != 0 {
+        } else if pending & guard::CONTINUED != 0 && !tty::is_raw(&self.input) {
             // Something else stopped us, and a shell had the terminal since.
+            // zsh also continues us when another part of the pipeline ends.
             let zoomed = std::mem::take(&mut self.zoomed);
             if zoomed {
                 self.output.write_all(b"\x1b[?1049l")?;
@@ -674,7 +675,7 @@ impl Terminal {
                 self.zoom(true)?;
             }
             self.queue.push(Event::Resize);
-        } else if pending & guard::RESIZED != 0 {
+        } else if pending & (guard::RESIZED | guard::CONTINUED) != 0 {
             self.redraw();
             self.queue.push(Event::Resize);
         }

@@ -226,8 +226,10 @@ impl Drop for Session {
 }
 
 /// Prints `before`, runs the application as a job, and continues it whenever
-/// it is stopped.
+/// it is stopped. With `late` before its name, it does not get the terminal
+/// until then.
 pub fn shell(args: &[String]) {
+    let (late, app) = args[0].strip_prefix("late ").map_or((false, &args[0][..]), |app| (true, app));
     let mut tty = File::options().read(true).write(true).open("/dev/tty").unwrap();
     let fd = tty.as_raw_fd();
     let original = mode(fd);
@@ -247,11 +249,13 @@ pub fn shell(args: &[String]) {
     unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
     let mut command = Command::new(std::env::current_exe().unwrap());
     // As in real life, what it says when it fails goes to the terminal.
-    command.args(["--app", &args[0]]).stderr(tty.try_clone().unwrap()).process_group(0);
+    command.args(["--app", app]).stderr(tty.try_clone().unwrap()).process_group(0);
     // SAFETY: only makes system calls between fork and exec.
     unsafe {
         command.pre_exec(move || {
-            libc::tcsetpgrp(fd, libc::getpid());
+            if !late {
+                libc::tcsetpgrp(fd, libc::getpid());
+            }
             libc::signal(libc::SIGTTOU, libc::SIG_DFL);
             Ok(())
         });

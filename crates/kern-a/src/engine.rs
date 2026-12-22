@@ -242,6 +242,11 @@ impl Input<'_> {
             let g = &*self.group;
             let first = if S::WAYS == 1 { 0 } else { self.first + way * S::LANES };
             let (off, len) = (&g.off[first..][..S::LANES], &g.len[first..][..S::LANES]);
+            debug_assert!(
+                off.iter()
+                    .zip(len)
+                    .all(|(o, l)| (o + l) as usize + fzr_core::PAD <= self.text.len())
+            );
             if at + BLOCK <= g.shortest {
                 return S::transpose(self.text.as_ptr().add(at), off);
             }
