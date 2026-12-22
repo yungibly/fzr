@@ -421,7 +421,7 @@ unsafe fn band<S: Simd>(i: &Input, c: &Columns, lanes: S::V) -> Band {
 }
 
 /// How the recurrence holds its scores.
-trait Score<S: Simd> {
+pub trait Score<S: Simd> {
     type H: Copy;
     const WIDE: bool;
     unsafe fn zero() -> Self::H;
@@ -436,7 +436,7 @@ trait Score<S: Simd> {
     unsafe fn read(h: Self::H, out: &mut [u16; MAX_LANES]);
 }
 
-struct Narrow;
+pub struct Narrow;
 // SAFETY (all blocks): the caller vouches for S and the columns.
 impl<S: Simd> Score<S> for Narrow {
     type H = S::V;
@@ -560,15 +560,15 @@ fn base(row: usize) -> usize {
 const UNSURE: u16 = 26;
 
 /// R rows of the recurrence, with the cells of the latest column.
-struct Rows<S: Simd, H: Score<S>, const R: usize> {
-    gap: [H::H; R],
-    score: [H::H; R],
-    run: [S::Run; R],
+pub struct Rows<S: Simd, H: Score<S>, const R: usize> {
+    pub gap: [H::H; R],
+    pub score: [H::H; R],
+    pub run: [S::Run; R],
 }
 
 impl<S: Simd, H: Score<S>, const R: usize> Rows<S, H, R> {
     #[inline(always)]
-    unsafe fn new(b: Bonus<S::V>) -> Self {
+    pub unsafe fn new(b: Bonus<S::V>) -> Self {
         // SAFETY: the caller vouches for S.
         unsafe {
             let nowhere = S::eq(S::splat(0), S::splat(1));
@@ -579,7 +579,7 @@ impl<S: Simd, H: Score<S>, const R: usize> Rows<S, H, R> {
     /// lanes of `eq`. `above` is the cell diagonally before it. Rows must be
     /// updated from the last to the first.
     #[inline(always)]
-    unsafe fn step(
+    pub unsafe fn step(
         &mut self,
         r: usize,
         eq: S::M,
@@ -599,7 +599,7 @@ impl<S: Simd, H: Score<S>, const R: usize> Rows<S, H, R> {
     }
     /// The next column of row 0 if that is the pattern's first character.
     #[inline(always)]
-    unsafe fn step_first(&mut self, eq: S::M, b: Bonus<S::V>) {
+    pub unsafe fn step_first(&mut self, eq: S::M, b: Bonus<S::V>) {
         // SAFETY: the caller vouches for S.
         unsafe {
             let s = S::add(b.own, S::sub(b.own, S::splat(16)));

@@ -268,3 +268,32 @@ fn cancelling_is_quick() {
         assert!(late < Duration::from_millis(100), "{late:?}");
     }
 }
+
+/// Items over fzf's limit of 102,400 cells get the score of the first match in
+/// the direction of the search, not of the best. The orders are fzf's.
+#[test]
+fn long_items_score_by_other_rules() {
+    let long = |n: usize| format!("x{}x", "a".repeat(n - 2));
+    let store = Store::new();
+    let mut b = ChunkBuilder::new();
+    [long(102_401), long(102_400), "a_x".into()].iter().for_each(|l| b.push(l.as_bytes()));
+    store.push(b);
+    let items = store.snapshot();
+    for (tiebreak, exact, want) in [
+        ("end", false, [1, 2, 0]),
+        ("pathname", false, [1, 2, 0]),
+        ("length", false, [0, 1, 2]),
+        ("end", true, [0, 1, 2]),
+    ] {
+        for scheme in [Scheme::Default, Scheme::Path] {
+            let tiebreak = Criterion::parse_list(tiebreak).unwrap();
+            let opts = Options { tiebreak, exact, scheme, ..Options::default() };
+            for query in ["x", "x | y", "x x", "!y x"] {
+                let results = Searcher::new(opts.clone(), Pool::new(1))
+                    .search(&items, query, &Cancel::new())
+                    .unwrap();
+                assert_eq!(read(&results, &items, &mut Rng(1)), want, "{query:?} {opts:?}");
+            }
+        }
+    }
+}

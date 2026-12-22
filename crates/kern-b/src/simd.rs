@@ -125,9 +125,6 @@ pub trait Simd: Copy + 'static {
         n
     }
 
-    /// Copies 64 bytes, all ASCII, and makes them lower case if `fold`.
-    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8);
-
     // What follows is for `filter` and `lanes`: a vector of `N` bytes, one for
     // each lane, and sets of lanes.
 
@@ -164,14 +161,27 @@ pub trait Simd: Copy + 'static {
     /// The same for a table that does not repeat, and `i` up to `NTH`.
     unsafe fn nth(table: &Aligned<64>, i: Self::V) -> Self::V;
     const NTH: usize;
-    /// `out[c * N + l] = p[from[l] + c]` for `c` and `l` below `N`.
-    unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>);
-
-    /// Writes a set of lanes, in `KEPT` bytes.
-    unsafe fn keep(m: Self::M, out: *mut u8);
-    const KEPT: usize;
-    /// Whether lane `l` is in a set written by `keep`.
-    unsafe fn kept(p: *const u8, l: usize) -> bool;
+    /// Makes ASCII letters lower case.
+    unsafe fn lower(v: Self::V) -> Self::V;
+    /// Element `l` of vector `c` is `p[from[l] + c]`. Reads `N` of `from`.
+    unsafe fn columns(p: *const u8, from: *const u32) -> [Self::V; 16];
+    /// The same for `N` columns, one after the other in `out`.
+    #[inline(always)]
+    unsafe fn transpose(p: *const u8, from: &[u32; 64], out: &mut Aligned<4096>) {
+        for part in 0..Self::N / 16 {
+            // SAFETY: passed on; `out` has room for `N` vectors.
+            unsafe {
+                let v = Self::columns(p.add(part * 16), from.as_ptr());
+                for c in 0..16 {
+                    Self::store(out.0.as_mut_ptr().add((part * 16 + c) * Self::N), v[c]);
+                }
+            }
+        }
+    }
+    /// How many vectors `filter` should work on in turns, to not wait for one.
+    const WAYS: usize;
+    /// The set of lanes as bits.
+    unsafe fn lanes(m: Self::M) -> u64;
 
     /// Writes the bytes in `set` of the block `p` to `out` as events number
     /// `n` and up, with `p` being position `at`. Where `starts` has a bit, an

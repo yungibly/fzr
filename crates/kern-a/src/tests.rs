@@ -35,6 +35,7 @@ macro_rules! isa_tests {
     })*};
 }
 isa_tests! {
+    avx512vbmi2 Isa::Avx512Vbmi2;
     avx512 Isa::Avx512;
     avx2 Isa::Avx2;
     sse41 Isa::Sse41;

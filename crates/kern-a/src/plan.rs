@@ -115,6 +115,17 @@ impl Plan {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+impl Plan {
+    /// The two parts of the index of a bonus that depend on an ASCII
+    /// character: the one for the next character and its own.
+    pub fn around(&self, c: u8) -> (u8, u8) {
+        let code = self.classes.0[usize::from(c % 16)] & self.classes.1[usize::from(c / 8)];
+        let i = usize::from(code);
+        if i < 16 { (self.before[i], self.after[i]) } else { (0, 0) }
+    }
+}
+
 impl ClassCode {
     fn describes(&self, t: &Tables) -> bool {
         (0..128).all(|c| {

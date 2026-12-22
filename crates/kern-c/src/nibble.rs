@@ -2,7 +2,7 @@
 //! tables nor an instruction that moves selected bytes together, so classes
 //! come from pairs of 16-entry tables, one per half of a byte, and bytes are
 //! compacted 8 at a time by a shuffle that a table of 256 supplies.
-use crate::front::{AHEAD, Block, Front, Stream, mask};
+use crate::front::{AHEAD, Front, Stream, mask};
 use crate::lanes::{Decode, Lanes, MAX_ROWS};
 use crate::plan::Plan;
 use fzr_core::kernel::*;
@@ -223,7 +223,8 @@ static ORDER: [u64; 256] = {
     }
     t
 };
-/// The same with each position followed by the one after it.
+/// The same, but counted from 8 characters earlier, and before each position
+/// the one before it.
 static PAIRS: Aligned = {
     let mut t = [[0; 16]; 256];
     let mut set = 0;
@@ -231,8 +232,8 @@ static PAIRS: Aligned = {
         let mut i = 0;
         while i < 8 {
             let at = (ORDER[set] >> (8 * i)) as u8;
-            t[set][2 * i] = at;
-            t[set][2 * i + 1] = at + 1;
+            t[set][2 * i] = at + 7;
+            t[set][2 * i + 1] = at + 8;
             i += 1;
         }
         set += 1;
@@ -258,7 +259,7 @@ const fn all(b: u8) -> u64 {
 impl<L: Bytes> Codes<L> {
     /// Puts the characters of the 64 at `text` that occur in the pattern and
     /// are selected by `mask` into `s` at `n`; returns which they are. `FIRST`
-    /// tells that nothing may be read before `text`.
+    /// tells that the 8 characters before may not be read.
     #[inline(always)]
     unsafe fn append<const FIRST: bool>(
         &self,
@@ -277,9 +278,9 @@ impl<L: Bytes> Codes<L> {
             for k in 0..8 {
                 let n = (before >> (8 * k) & 255) as usize;
                 let set = (hits >> (8 * k) & 255) as usize;
-                let mut from = text.wrapping_add(8 * k).wrapping_sub(1);
+                let mut from = text.wrapping_add(8 * k).wrapping_sub(8);
                 if FIRST && k == 0 {
-                    head[1..].copy_from_slice(&text.cast::<[u8; 15]>().read());
+                    head[8..].copy_from_slice(&text.cast::<[u8; 8]>().read());
                     from = head.as_ptr();
                 }
                 L::shuffle(from, &PAIRS.0[set], to_cur.add(2 * n));
@@ -301,15 +302,17 @@ impl<L: Bytes> Front for Codes<L> {
                 let p = text.add(from + 64 * b);
                 L::prefetch(p.wrapping_add(AHEAD));
                 let pos = (b % 4 * 64) as u8;
-                let hits = if from + b == 0 {
+                let hits = if b == 0 && from < 8 {
                     self.append::<true>(p, pos, !0, s, n)
                 } else {
                     self.append::<false>(p, pos, !0, s, n)
                 };
-                s.blocks.as_mut_ptr().add(b).write(Block { hits, rank: n as u64 });
+                s.hits.as_mut_ptr().add(b).write(hits);
+                s.ranks.as_mut_ptr().add(b).write(n as u32);
                 n += hits.count_ones() as usize;
             }
-            s.blocks.as_mut_ptr().add(count).write(Block { hits: 0, rank: n as u64 });
+            s.hits.as_mut_ptr().add(count).write(0);
+            s.ranks.as_mut_ptr().add(count).write(n as u32);
             s.len = n;
         }
     }
@@ -324,9 +327,7 @@ impl<L: Bytes> Front for Codes<L> {
     ) {
         unsafe {
             let (p, first) = (text.add(from), mask(len));
-            // What comes before the item does not matter; it is only read if
-            // that is allowed.
-            let hits = if from == 0 {
+            let hits = if from < 8 {
                 self.append::<true>(p, 0, first, s, s.len)
             } else {
                 self.append::<false>(p, 0, first, s, s.len)

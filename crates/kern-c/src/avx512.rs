@@ -1,6 +1,6 @@
 //! AVX-512 with the byte permutations of VBMI and VBMI2 (Ice Lake, Zen 4).
-use crate::front::{AHEAD, Block, Front, Stream, mask};
-use crate::lanes::{Decode, Lanes, MAX_ROWS};
+use crate::front::{AHEAD, BATCH_OF, Front, Group, List, Stream, mask};
+use crate::lanes::{Decode, Lanes, MAX_COLS, MAX_ROWS};
 use crate::plan::Plan;
 use fzr_core::kernel::{LOWER, UPPER};
 use std::arch::x86_64::*;
@@ -360,11 +360,13 @@ impl Front for Codes {
                 let p = text.add(from + 64 * b);
                 _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(AHEAD).cast());
                 let hits = self.append(p, &mut last, pos, !0, s, n);
-                s.blocks.as_mut_ptr().add(b).write(Block { hits, rank: n as u64 });
+                s.hits.as_mut_ptr().add(b).write(hits);
+                s.ranks.as_mut_ptr().add(b).write(n as u32);
                 n += hits.count_ones() as usize;
                 pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
             }
-            s.blocks.as_mut_ptr().add(count).write(Block { hits: 0, rank: n as u64 });
+            s.hits.as_mut_ptr().add(count).write(0);
+            s.ranks.as_mut_ptr().add(count).write(n as u32);
             s.len = n;
         }
     }
@@ -390,7 +392,107 @@ impl Front for Codes {
             }
         }
     }
+    /// Does in vectors what `Scratch::dense` does item by item, except for the
+    /// steps that would need loads from many addresses.
+    #[inline(always)]
+    unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> Option<usize> {
+        if g.layout.gap > 1 {
+            return None;
+        }
+        let count = g.items.len();
+        assert!(count <= 64);
+        unsafe {
+            let set = |x: usize| _mm512_set1_epi32(x as i32);
+            // Where each item starts, and the block and bit it ends at.
+            let (mut offs, mut words, mut bits) = ([0u32; 64], [0u32; 64], [0u32; 64]);
+            for i in (0..count).step_by(16) {
+                let some = mask(count - i) as u32;
+                let p = g.items.as_ptr().add(i).cast::<i64>();
+                let a = _mm512_maskz_loadu_epi64(some as u8, p);
+                let b = _mm512_maskz_loadu_epi64((some >> 8) as u8, p.wrapping_add(8));
+                let even = _mm512_loadu_si512(EVEN.as_ptr().cast());
+                let off = _mm512_permutex2var_epi32(a, even, b);
+                let odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
+                let len = _mm512_permutex2var_epi32(a, odd, b);
+                let off = _mm512_sub_epi32(off, set(g.from));
+                let end = _mm512_add_epi32(off, len);
+                _mm512_storeu_si512(offs.as_mut_ptr().add(i).cast(), off);
+                let word = _mm512_srli_epi32::<6>(end);
+                _mm512_storeu_si512(words.as_mut_ptr().add(i).cast(), word);
+                let bit = _mm512_and_si512(end, _mm512_set1_epi32(63));
+                _mm512_storeu_si512(bits.as_mut_ptr().add(i).cast(), bit);
+            }
+
+            // How much of the stream comes before each of these ends.
+            let mut ends = [0u32; 65];
+            let rank = |word: usize, bit: u32| {
+                // Volatile, or the compiler would vectorize this too.
+                let hits = s.hits.as_ptr().add(word).read_volatile();
+                (*s.ranks.as_ptr().add(word) + _bzhi_u64(hits, bit).count_ones(), hits)
+            };
+            ends[0] = rank(offs[0] as usize / 64, offs[0] % 64).0;
+            if g.layout.gap == 0 {
+                for i in 0..count {
+                    ends[i + 1] = rank(words[i] as usize, bits[i]).0;
+                }
+            } else {
+                let mut between = 0;
+                for i in 0..count {
+                    let hits;
+                    (ends[i + 1], hits) = rank(words[i] as usize, bits[i]);
+                    between |= hits >> bits[i];
+                }
+                if between & 1 == 1 {
+                    return None;
+                }
+            }
+
+            let mut n = 0;
+            list.wide = 0;
+            for i in (0..count).step_by(16) {
+                let start = _mm512_loadu_si512(ends.as_ptr().add(i).cast());
+                let end = _mm512_loadu_si512(ends.as_ptr().add(i + 1).cast());
+                let cols = _mm512_sub_epi32(end, start);
+                let wanted = (g.bits >> i) as u16;
+                let wanted = _mm512_mask_cmpge_epu32_mask(wanted, cols, set(g.rows));
+                let fits = _mm512_mask_cmple_epu32_mask(wanted, cols, set(MAX_COLS));
+                list.wide |= ((wanted & !fits) as u64) << i;
+                // Widths are multiples of 4.
+                let fours = _mm512_srli_epi32::<2>(_mm512_sub_epi32(cols, set(1)));
+                let batch = _mm512_loadu_si512(BATCH_OF_FOURS.as_ptr().cast());
+                let batch = _mm512_slli_epi32::<16>(_mm512_permutexvar_epi16(fours, batch));
+                let off = _mm512_loadu_si512(offs.as_ptr().add(i).cast());
+                let off = _mm512_and_si512(_mm512_slli_epi32::<8>(off), set(0xFF00));
+                let shape = _mm512_or_si512(_mm512_or_si512(cols, off), batch);
+                let id = _mm512_add_epi32(
+                    set(g.base + i),
+                    _mm512_cvtepu8_epi32(_mm_loadu_si128(COUNT.as_ptr().cast())),
+                );
+                let put = |to: *mut u32, v| {
+                    _mm512_storeu_si512(to.cast(), _mm512_maskz_compress_epi32(fits, v))
+                };
+                put(list.ids.as_mut_ptr().add(n), id);
+                put(list.shapes.as_mut_ptr().add(n), shape);
+                put(list.starts.as_mut_ptr().add(n), start);
+                n += fits.count_ones() as usize;
+            }
+            Some(n)
+        }
+    }
 }
+
+static EVEN: [i32; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
+/// `BATCH_OF` for `4 * i + 1` to `4 * i + 4` columns.
+static BATCH_OF_FOURS: [u16; 32] = {
+    let mut t = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = BATCH_OF[4 * i + 4] as u16;
+        assert!(BATCH_OF[4 * i + 1] == BATCH_OF[4 * i + 4]);
+        i += 1;
+    }
+    t
+};
 
 /// The items of a group of 64 whose signature has all of `sig`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]

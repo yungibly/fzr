@@ -421,20 +421,20 @@ fn search_term(
     let mask = &mut w.mask;
     mask.clear();
     mask.extend(left.iter().zip(non_ascii).map(|(l, n)| l & !n));
+    // fzf scores fuzzy matches in long items by other rules.
+    let limited = needle.kind == Kind::Fuzzy || matches!(t.fast, Fast::Kernel(_));
+    if limited && !fits_v2(view.longest, needle.text.len()) {
+        ascii_left = true;
+        (0..text.len()).filter(|&i| !fits(i)).for_each(|i| mask[i / 64] &= !(1 << (i % 64)));
+    }
     match &t.fast {
-        Fast::Never => {}
+        Fast::Never => ascii_left = false,
         Fast::Kernel(kernel) => {
-            if !fits_v2(view.longest, needle.text.len()) {
-                ascii_left = true;
-                (0..text.len())
-                    .filter(|&i| !fits(i))
-                    .for_each(|i| mask[i / 64] &= !(1 << (i % 64)));
-            }
             w.hits.clear();
             kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
             w.hits.iter().for_each(|h| hit(h.item as usize, h.score as i64, left));
         }
-        Fast::Twice(kernel, scan) if scored && fits_v2(view.longest, 1) => {
+        Fast::Twice(kernel, scan) if scored => {
             w.hits.clear();
             kernel.run(text, Some(mask), &mut w.kernel, &mut w.hits);
             mask.fill(0);
@@ -460,7 +460,7 @@ fn search_term(
         let wide = left[i] & non_ascii[i];
         for_each_bit(&[ascii], |bit| {
             let item = i * 64 + bit;
-            let skip = matches!(t.fast, Fast::Kernel(_)) && fits(item) || cancel.is_cancelled();
+            let skip = !matches!(t.fast, Fast::Single) && fits(item) || cancel.is_cancelled();
             if !skip && let Some(m) = algo.find(text.text(item), &needle, None, &mut w.item.algo) {
                 hit(item, m.score, left);
             }

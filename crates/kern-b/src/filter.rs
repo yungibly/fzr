@@ -1,24 +1,36 @@
 //! Finds the items that match, many side by side.
 //!
-//! The items in question are copied next to each other. Then the lanes of a
-//! vector walk as many stretches of that text side by side, each counting how
-//! much of the pattern its item has so far.
+//! Items of similar length get a lane each, and their text is transposed: a
+//! vector then holds the same column of all of them. Each lane counts how much
+//! of the pattern its item has up to there.
 use crate::layout::Items;
 use crate::plan::Plan;
 use crate::simd::{Aligned, Simd};
 
-/// Longest item handled here, so that no lane has much more to do than others.
+/// Longest item handled here.
 pub const MAX_LEN: usize = 254;
-
-/// Marks the first byte of an item in the copy.
-const START: u8 = 0x80;
+/// Columns transposed at a time. Items are sorted by how many times that they
+/// are long.
+const STEP: usize = 16;
+const BINS: usize = MAX_LEN.div_ceil(STEP);
+/// The most items that are ever done at once.
+const MOST: usize = 128;
 
 pub struct Tables {
     /// The character to look for after so many have been found, and then one
     /// that does not occur.
     need: Aligned<64>,
     rows: usize,
-    folds: bool,
+    fold: Fold,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fold {
+    No,
+    /// All characters are letters. Making any others lower case then does no
+    /// harm, unless it makes letters of them.
+    Letters,
+    Yes,
 }
 
 impl Tables {
@@ -27,22 +39,23 @@ impl Tables {
         let p = &plan.pattern;
         let rows = p.bytes.len().min(max).min(63);
         let need = |i: usize| if i < rows { p.bytes[i] } else { 255 };
-        Tables { need: Aligned(std::array::from_fn(need)), rows, folds: !p.case_sensitive }
+        let fold = match p.case_sensitive {
+            true => Fold::No,
+            false if p.bytes.iter().all(|b| b.is_ascii_lowercase()) => Fold::Letters,
+            false => Fold::Yes,
+        };
+        Tables { need: Aligned(std::array::from_fn(need)), rows, fold }
     }
 }
 
 #[derive(Default)]
 pub struct Buffers {
-    /// The copied items, and where in `text` each starts, and the last ends.
-    ids: Vec<u32>,
-    starts: Vec<u32>,
-    text: Vec<u8>,
-    /// Before each step, which lanes have found everything.
-    done: Vec<u8>,
+    /// The items by length, with room for all of them in each bin.
+    bins: Vec<u32>,
 }
 
-/// Appends those of `wanted` that match to `hits`, in order. Those that are
-/// too long go to `long` unseen.
+/// Appends those of `wanted` that match to `hits`, in any order. Those that
+/// are too long go to `long` unseen.
 ///
 /// # Safety
 /// The CPU must support `S`, `items` must be as described there, and `wanted`
@@ -52,122 +65,116 @@ pub unsafe fn run<S: Simd>(
     t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, count: usize, buf: &mut Buffers,
     hits: &mut Vec<u32>, long: &mut Vec<u32>,
 ) {
-    let room = items.text.len() + MAX_LEN + 128;
-    if buf.text.len() < room {
-        buf.text.resize(room, 0);
+    if buf.bins.len() < BINS * count {
+        buf.bins.resize(BINS * count, 0);
     }
-    buf.ids.clear();
-    buf.starts.clear();
-    buf.ids.reserve(count + 1);
-    buf.starts.reserve(count + 1);
-    let (ids, starts) = (buf.ids.as_mut_ptr(), buf.starts.as_mut_ptr());
-    let to = buf.text.as_mut_ptr();
-    let (mut k, mut n) = (0, 0);
-    // SAFETY: items take no more room in the copy than in the text, plus 128
-    // bytes for what is written too much. What is read lies in the text or its
-    // pad, as the comments say.
-    unsafe {
-        for i in wanted {
+    let bins = buf.bins.as_mut_ptr();
+    let mut used = [0; BINS];
+    for i in wanted {
+        // SAFETY: the index is valid, and no bin gets more than `count`.
+        unsafe {
             let span = *items.spans.get_unchecked(i as usize);
-            let len = span.len as usize;
-            let p = items.text.as_ptr().add(span.off as usize);
-            S::prefetch(p.wrapping_add(512));
-            if len > MAX_LEN {
-                long.push(i);
+            let last = (span.len as usize).wrapping_sub(1);
+            if last >= MAX_LEN {
+                if span.len > 0 {
+                    long.push(i);
+                }
                 continue;
             }
-            // Most items take one or two blocks, and that is hard to predict.
-            let sure = if span.off as usize + 128 <= items.text.len() { 2 } else { 0 };
-            for w in 0..sure {
-                S::copy(p.add(w * 64), t.folds, to.add(n + w * 64));
-            }
-            // These start within the item.
-            for w in sure..len.div_ceil(64) {
-                S::copy(p.add(w * 64), t.folds, to.add(n + w * 64));
-            }
-            *to.add(n) |= START;
-            ids.add(k).write(i);
-            starts.add(k).write(n as u32);
-            k += (len != 0) as usize;
-            n += len;
+            let p = items.text.as_ptr().add(span.off as usize);
+            S::prefetch(p);
+            S::prefetch(p.add(last));
+            let n = used.get_unchecked_mut(last / STEP);
+            bins.add(last / STEP * count + *n).write(i);
+            *n += 1;
         }
-        starts.add(k).write(n as u32);
-        buf.ids.set_len(k);
-        buf.starts.set_len(k + 1);
-        hits.reserve(k + 1);
-
-        // Each lane takes the items that start in its share of the text.
-        let lots = Lots::new::<S>(&buf.starts);
-        // Lanes that are done read on.
-        let room = n + lots.columns + 64;
-        if buf.text.len() < room {
-            buf.text.resize(room, 0);
+    }
+    // SAFETY: this moves each bin down to where the ones before it end, and
+    // the items there are valid.
+    unsafe {
+        let mut n = 0;
+        for (b, &used) in used.iter().enumerate() {
+            std::ptr::copy(bins.add(b * count), bins.add(n), used);
+            n += used;
         }
-        let text = buf.text.as_ptr();
-        let size = (lots.columns + 1) * S::KEPT;
-        if buf.done.len() < size + 64 {
-            buf.done.resize(size + 64, 0);
-        }
-        let done = buf.done.as_mut_ptr();
-        let rows = S::splat(t.rows as u8);
-        let mut found = S::splat(0);
-        let mut tile = Aligned([0; 4096]);
-        for column in 0..=lots.columns {
-            let c = column % S::N;
-            if c == 0 {
-                S::transpose(text.add(column), &lots.from, &mut tile);
-            }
-            let byte = S::load(tile.0.as_ptr().add(c * S::N));
-            S::keep(S::eq(found, rows), done.add(column * S::KEPT));
-            found = S::unless(S::has(byte, S::splat(START)), found);
-            let need = S::nth(&t.need, found);
-            found = S::count(S::eq(S::and(byte, S::splat(!START)), need), found);
-        }
-        let out = hits.as_mut_ptr();
-        let mut h = hits.len();
-        for l in 0..S::N {
-            for k in lots.items(l) {
-                let end = *buf.starts.get_unchecked(k + 1) as usize - lots.from[l];
-                out.add(h).write(*buf.ids.get_unchecked(k));
-                h += S::kept(done.add(end * S::KEPT), l) as usize;
+        hits.reserve(n);
+        for ids in std::slice::from_raw_parts(bins, n).chunks(S::N * S::WAYS) {
+            match t.fold {
+                Fold::No => group::<S, 0>(t, items, ids, hits),
+                Fold::Letters => group::<S, 1>(t, items, ids, hits),
+                Fold::Yes => group::<S, 2>(t, items, ids, hits),
             }
         }
-        hits.set_len(h);
     }
 }
 
-/// How items are dealt out to lanes.
-pub struct Lots {
-    /// Where each lane begins to read.
-    pub from: [usize; 64],
-    /// The first item of each lane, and of the next one.
-    first: [usize; 65],
-    /// How much the busiest lane has to read.
-    pub columns: usize,
-}
-
-impl Lots {
-    /// For items that start at the given places, in ascending order, with the
-    /// end of the last one behind.
-    #[inline(always)]
-    pub fn new<S: Simd>(starts: &[u32]) -> Lots {
-        let count = starts.len() - 1;
-        let n = starts[count] as usize;
-        let mut lots = Lots { from: [0; 64], first: [0; 65], columns: 0 };
-        let mut start = 0;
-        for l in 0..S::N {
-            let limit = ((l + 1) * n / S::N) as u32;
-            let more = starts[start..count].partition_point(|&s| s < limit);
-            let end = if l + 1 == S::N { count } else { start + more };
-            lots.from[l] = starts[start] as usize;
-            lots.columns = lots.columns.max(starts[end] as usize - starts[start] as usize);
-            start = end;
-            lots.first[l + 1] = end;
-        }
-        lots
+/// Does the same for up to `S::N * S::WAYS` items of 1 to `MAX_LEN` bytes.
+#[inline(always)]
+unsafe fn group<S: Simd, const FOLD: u8>(t: &Tables, items: Items, ids: &[u32], hits: &mut Vec<u32>) {
+    const { assert!(S::N * S::WAYS <= MOST && MOST / 16 <= 8) };
+    let mut from = [0; MOST];
+    let mut len = Aligned([0; MOST]);
+    let (mut shortest, mut longest) = (MAX_LEN, 0);
+    for (l, &i) in ids.iter().enumerate() {
+        // SAFETY: the caller promises valid indices.
+        let span = unsafe { *items.spans.get_unchecked(i as usize) };
+        from[l] = span.off;
+        len.0[l] = span.len as u8;
+        shortest = shortest.min(span.len as usize);
+        longest = longest.max(span.len as usize);
     }
-    #[inline(always)]
-    pub fn items(&self, l: usize) -> std::ops::Range<usize> {
-        self.first[l]..self.first[l + 1]
+    let text = items.text.as_ptr();
+    // SAFETY: reading `STEP` bytes behind an item's end hits the text or its
+    // pad. Where columns are further behind, the text's last ones are read
+    // instead; they do not count anyway.
+    unsafe {
+        let mut found = [S::splat(0); 8];
+        let mut columns = [[S::splat(0); STEP]; 8];
+        for at in (0..longest).step_by(STEP) {
+            let inside = at + STEP <= shortest;
+            if inside {
+                for w in 0..S::WAYS {
+                    columns[w] = S::columns(text.add(at), from.as_ptr().add(w * S::N));
+                }
+            } else {
+                let most = items.text.len() - STEP;
+                let mut now = [0; MOST];
+                for l in 0..S::N * S::WAYS {
+                    now[l] = (from[l] as usize + at).min(most) as u32;
+                }
+                for w in 0..S::WAYS {
+                    columns[w] = S::columns(text, now.as_ptr().add(w * S::N));
+                }
+            }
+            for c in 0..STEP {
+                for w in 0..S::WAYS {
+                    let v = columns[w][c];
+                    let v = match FOLD {
+                        0 => v,
+                        1 => S::or(v, S::splat(0x20)),
+                        _ => S::lower(v),
+                    };
+                    let mut is = S::eq(v, S::nth(&t.need, found[w]));
+                    if !inside {
+                        is = S::ge(is, S::load(len.0.as_ptr().add(w * S::N)), S::splat((at + c + 1).min(255) as u8));
+                    }
+                    found[w] = S::count(is, found[w]);
+                }
+            }
+        }
+        let mut n = hits.len();
+        for w in 0..S::WAYS {
+            let mut set = S::lanes(S::eq(found[w], S::splat(t.rows as u8)));
+            while set != 0 {
+                let l = w * S::N + set.trailing_zeros() as usize;
+                set &= set - 1;
+                // Lanes to spare are the last ones.
+                if l < ids.len() {
+                    hits.as_mut_ptr().add(n).write(*ids.get_unchecked(l));
+                    n += 1;
+                }
+            }
+        }
+        hits.set_len(n);
     }
 }

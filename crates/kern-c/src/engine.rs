@@ -1,5 +1,5 @@
 //! The vector code built once for each instruction set.
-use crate::front::{self, Engine, Front, Job, Scratch, Stream};
+use crate::front::{self, Engine, Front, Group, Job, List, Scratch, Stream};
 use crate::lanes::*;
 use crate::plan::Plan;
 use fzr_core::Chunk;
@@ -45,19 +45,19 @@ macro_rules! engine {
                 unsafe { front::run(self, p, chunk, candidates, s, out) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn single(&self, x: Text, b: &Batch, out: &mut [u8; 64]) {
+            unsafe fn single(&self, x: Text, b: Batch, out: &mut [u8; 64]) {
                 unsafe { score_single::<$lanes, _>(&self.codes, x, b, out) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn short<const M: usize>(&self, x: Text, b: &Batch, out: &mut [u8; 64]) {
+            unsafe fn short<const M: usize>(&self, x: Text, b: Batch, out: &mut [u8; 64]) {
                 unsafe { score_short::<$lanes, _, M>(&self.codes, x, b, out) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn match_long(&self, x: Text, b: &Batch, t: &mut Columns) -> u64 {
+            unsafe fn match_long(&self, x: Text, b: Batch, t: &mut Columns) -> u64 {
                 unsafe { match_long::<$lanes, _>(&self.codes, &self.order, x, b, t) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn long(&self, x: Text, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
+            unsafe fn long(&self, x: Text, b: Batch, t: &mut Columns, out: &mut [u8; 64]) {
                 unsafe { score_long::<$lanes, _>(&self.codes, &self.order, x, b, t, out) }
             }
         }
@@ -85,6 +85,10 @@ macro_rules! engine {
             ) {
                 unsafe { self.codes.item(text, from, len, blocks, s) }
             }
+            #[inline(always)]
+            unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> Option<usize> {
+                unsafe { self.codes.list(g, s, list) }
+            }
         }
 
         impl Engine for $name {
@@ -99,11 +103,11 @@ macro_rules! engine {
                 unsafe { self.finish_batch(job, s, batch) }
             }
             #[inline(always)]
-            unsafe fn matching(&self, x: Text, b: &Batch, t: &mut Columns) -> u64 {
+            unsafe fn matching(&self, x: Text, b: Batch, t: &mut Columns) -> u64 {
                 unsafe { self.match_long(x, b, t) }
             }
             #[inline(always)]
-            unsafe fn score(&self, x: Text, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
+            unsafe fn score(&self, x: Text, b: Batch, t: &mut Columns, out: &mut [u8; 64]) {
                 unsafe {
                     match self.rows {
                         1 => self.single(x, b, out),

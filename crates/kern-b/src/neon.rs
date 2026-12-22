@@ -83,17 +83,6 @@ impl Simd for Neon {
         }
     }
 
-    #[inline(always)]
-    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8) {
-        unsafe {
-            let case = vdupq_n_u8(if fold { 0x20 } else { 0 });
-            for (k, v) in block(p).into_iter().enumerate() {
-                let upper = vcltq_u8(vsubq_u8(v, vdupq_n_u8(b'A')), vdupq_n_u8(26));
-                vst1q_u8(out.add(k * 16), vorrq_u8(v, vandq_u8(upper, case)));
-            }
-        }
-    }
-
     const N: usize = 16;
     type V = uint8x16_t;
     /// All bits of a byte are set, or none.
@@ -180,12 +169,18 @@ impl Simd for Neon {
     }
     const NTH: usize = 31;
     #[inline(always)]
-    unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
-        // SAFETY: as above.
+    unsafe fn lower(v: uint8x16_t) -> uint8x16_t {
+        unsafe {
+            let upper = vcltq_u8(vsubq_u8(v, vdupq_n_u8(b'A')), vdupq_n_u8(26));
+            vorrq_u8(v, vandq_u8(upper, vdupq_n_u8(0x20)))
+        }
+    }
+    #[inline(always)]
+    unsafe fn columns(p: *const u8, from: *const u32) -> [uint8x16_t; 16] {
         unsafe {
             let mut a = [vdupq_n_u8(0); 16];
             for l in 0..16 {
-                a[l] = vld1q_u8(p.add(from[l]));
+                a[l] = vld1q_u8(p.add(*from.add(l) as usize));
             }
             // Interleaving the halves four times transposes 16 by 16.
             for _ in 0..4 {
@@ -195,18 +190,17 @@ impl Simd for Neon {
                     a[2 * k + 1] = vzip2q_u8(last[k], last[k + 8]);
                 }
             }
-            for (c, v) in a.into_iter().enumerate() {
-                vst1q_u8(out.0.as_mut_ptr().add(c * 16), v);
-            }
+            a
         }
     }
+    const WAYS: usize = 4;
     #[inline(always)]
-    unsafe fn keep(m: uint8x16_t, out: *mut u8) {
-        unsafe { vst1q_u8(out, m) }
-    }
-    const KEPT: usize = 16;
-    #[inline(always)]
-    unsafe fn kept(p: *const u8, l: usize) -> bool {
-        unsafe { *p.add(l) != 0 }
+    unsafe fn lanes(m: uint8x16_t) -> u64 {
+        unsafe {
+            let sum = vandq_u8(m, vld1q_u8(WEIGHTS.as_ptr()));
+            let sum = vpaddq_u8(sum, sum);
+            let sum = vpaddq_u8(sum, sum);
+            vgetq_lane_u16::<0>(vreinterpretq_u16_u8(vpaddq_u8(sum, sum))) as u64
+        }
     }
 }

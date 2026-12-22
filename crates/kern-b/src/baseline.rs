@@ -85,17 +85,6 @@ impl Simd for Baseline {
         }
         unsafe { !block!(from, |v| each!(|i| all_if(v[i] == 0))) }
     }
-    #[inline(always)]
-    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8) {
-        for k in 0..4 {
-            unsafe {
-                let v = Self::load(p.add(k * 16));
-                let case = if fold { 0x20 } else { 0 };
-                let v = each!(|i| v[i] | if v[i].wrapping_sub(b'A') < 26 { case } else { 0 });
-                Self::store(out.add(k * 16), v);
-            }
-        }
-    }
 
     const N: usize = 16;
     type V = V;
@@ -183,21 +172,23 @@ impl Simd for Baseline {
     }
     const NTH: usize = 63;
     #[inline(always)]
-    unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
+    unsafe fn lower(v: V) -> V {
+        each!(|i| v[i] | if v[i].wrapping_sub(b'A') < 26 { 0x20 } else { 0 })
+    }
+    #[inline(always)]
+    unsafe fn columns(p: *const u8, from: *const u32) -> [V; 16] {
+        let mut out = [[0; 16]; 16];
         for l in 0..16 {
-            let row = unsafe { Self::load(p.add(from[l])) };
+            let row = unsafe { Self::load(p.add(*from.add(l) as usize)) };
             for c in 0..16 {
-                out.0[c * 16 + l] = row[c];
+                out[c][l] = row[c];
             }
         }
+        out
     }
+    const WAYS: usize = 2;
     #[inline(always)]
-    unsafe fn keep(m: V, out: *mut u8) {
-        unsafe { Self::store(out, m) }
-    }
-    const KEPT: usize = 16;
-    #[inline(always)]
-    unsafe fn kept(p: *const u8, l: usize) -> bool {
-        unsafe { *p.add(l) != 0 }
+    unsafe fn lanes(m: V) -> u64 {
+        bits(m)
     }
 }

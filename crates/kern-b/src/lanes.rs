@@ -6,7 +6,6 @@
 //! the lanes of a vector walk as many stretches of the event list side by
 //! side, each through its own items, so that no item waits for another and no
 //! lane is idle.
-use crate::filter::Lots;
 use crate::layout::{Items, Layout};
 use crate::plan::Plan;
 use crate::simd::{Aligned, Sets, Simd, repeat};
@@ -439,9 +438,45 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
         let result = buf.result.as_mut_ptr();
         for l in 0..S::N {
             for i in lots.items(l) {
-                let end = *first.add(i + 1) as usize - lots.from[l];
+                let end = *first.add(i + 1) as usize - lots.from[l] as usize;
                 *result.add(i) = *bests.add(end * S::N + l);
             }
         }
+    }
+}
+
+/// How items are dealt out to lanes.
+struct Lots {
+    /// Where each lane begins to read.
+    from: [u32; 64],
+    /// The first item of each lane, and of the next one.
+    first: [usize; 65],
+    /// How much the busiest lane has to read.
+    columns: usize,
+}
+
+impl Lots {
+    /// For items that start at the given places, in ascending order, with the
+    /// end of the last one behind.
+    #[inline(always)]
+    fn new<S: Simd>(starts: &[u32]) -> Lots {
+        let count = starts.len() - 1;
+        let n = starts[count] as usize;
+        let mut lots = Lots { from: [0; 64], first: [0; 65], columns: 0 };
+        let mut start = 0;
+        for l in 0..S::N {
+            let limit = ((l + 1) * n / S::N) as u32;
+            let more = starts[start..count].partition_point(|&s| s < limit);
+            let end = if l + 1 == S::N { count } else { start + more };
+            lots.from[l] = starts[start];
+            lots.columns = lots.columns.max(starts[end] as usize - starts[start] as usize);
+            start = end;
+            lots.first[l + 1] = end;
+        }
+        lots
+    }
+    #[inline(always)]
+    fn items(&self, l: usize) -> Range<usize> {
+        self.first[l]..self.first[l + 1]
     }
 }

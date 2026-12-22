@@ -122,16 +122,6 @@ impl Simd for Avx512 {
         n
     }
 
-    #[inline(always)]
-    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8) {
-        unsafe {
-            let v = Self::load(p);
-            let upper = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, Self::splat(b'A')), Self::splat(26));
-            let v = _mm512_mask_add_epi8(v, if fold { upper } else { 0 }, v, Self::splat(0x20));
-            Self::store(out, v);
-        }
-    }
-
     const N: usize = 64;
     type V = __m512i;
     type M = u64;
@@ -193,7 +183,7 @@ impl Simd for Avx512 {
     }
     #[inline(always)]
     unsafe fn unless(m: u64, v: __m512i) -> __m512i {
-        unsafe { _mm512_maskz_mov_epi8(!m, v) }
+        unsafe { _mm512_mask_mov_epi8(v, m, _mm512_setzero_si512()) }
     }
     #[inline(always)]
     unsafe fn count(m: u64, v: __m512i) -> __m512i {
@@ -217,39 +207,38 @@ impl Simd for Avx512 {
     }
     const NTH: usize = 63;
     #[inline(always)]
-    unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
-        for part in 0..4 {
-            unsafe {
-                let row = |l: usize| _mm_loadu_si128(p.add(part * 16 + from[l]).cast());
-                let mut a = [_mm512_setzero_si512(); 16];
-                for l in 0..16 {
-                    let v = _mm512_castsi128_si512(row(l));
-                    let v = _mm512_inserti32x4::<1>(v, row(l + 16));
-                    let v = _mm512_inserti32x4::<2>(v, row(l + 32));
-                    a[l] = _mm512_inserti32x4::<3>(v, row(l + 48));
-                }
-                // Interleaving the halves four times transposes 16 by 16.
-                for _ in 0..4 {
-                    let last = a;
-                    for k in 0..8 {
-                        a[2 * k] = _mm512_unpacklo_epi8(last[k], last[k + 8]);
-                        a[2 * k + 1] = _mm512_unpackhi_epi8(last[k], last[k + 8]);
-                    }
-                }
-                for (c, v) in a.into_iter().enumerate() {
-                    _mm512_store_si512(out.0.as_mut_ptr().add((part * 16 + c) * 64).cast(), v);
-                }
-            }
+    unsafe fn lower(v: __m512i) -> __m512i {
+        unsafe {
+            let upper = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, Self::splat(b'A')), Self::splat(26));
+            _mm512_mask_add_epi8(v, upper, v, Self::splat(0x20))
         }
     }
     #[inline(always)]
-    unsafe fn keep(m: u64, out: *mut u8) {
-        unsafe { out.cast::<u64>().write_unaligned(m) }
+    unsafe fn columns(p: *const u8, from: *const u32) -> [__m512i; 16] {
+        unsafe {
+            let row = |l: usize| _mm_loadu_si128(p.add(*from.add(l) as usize).cast());
+            let mut a = [_mm512_setzero_si512(); 16];
+            for l in 0..16 {
+                let v = _mm512_castsi128_si512(row(l));
+                let v = _mm512_inserti32x4::<1>(v, row(l + 16));
+                let v = _mm512_inserti32x4::<2>(v, row(l + 32));
+                a[l] = _mm512_inserti32x4::<3>(v, row(l + 48));
+            }
+            // Interleaving the halves four times transposes 16 by 16.
+            for _ in 0..4 {
+                let last = a;
+                for k in 0..8 {
+                    a[2 * k] = _mm512_unpacklo_epi8(last[k], last[k + 8]);
+                    a[2 * k + 1] = _mm512_unpackhi_epi8(last[k], last[k + 8]);
+                }
+            }
+            a
+        }
     }
-    const KEPT: usize = 8;
+    const WAYS: usize = 2;
     #[inline(always)]
-    unsafe fn kept(p: *const u8, l: usize) -> bool {
-        unsafe { *p.add(l / 8) >> (l % 8) & 1 == 1 }
+    unsafe fn lanes(m: u64) -> u64 {
+        m
     }
     #[inline(always)]
     unsafe fn gather(t: &Tables, p: *const u8, set: u64, starts: u64, at: u8, out: Out, n: usize) {
@@ -401,20 +390,6 @@ impl Simd for Avx2 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8) {
-        unsafe {
-            for half in 0..2 {
-                let v = Self::load(p.add(half * 32));
-                // Moves the letters to the bottom of the signed numbers.
-                let moved = _mm256_add_epi8(v, Self::splat(128 - b'A'));
-                let upper = _mm256_cmpgt_epi8(Self::splat(128 + 26), moved);
-                let case = Self::and(upper, Self::splat(if fold { 0x20 } else { 0 }));
-                Self::store(out.add(half * 32), Self::or(v, case));
-            }
-        }
-    }
-
     const N: usize = 32;
     type V = __m256i;
     /// All bits of a byte are set, or none.
@@ -508,35 +483,36 @@ impl Simd for Avx2 {
     }
     const NTH: usize = 31;
     #[inline(always)]
-    unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
-        for part in 0..2 {
-            unsafe {
-                let row = |l: usize| _mm_loadu_si128(p.add(part * 16 + from[l]).cast());
-                let mut a = [_mm256_setzero_si256(); 16];
-                for l in 0..16 {
-                    a[l] = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(row(l)), row(l + 16));
-                }
-                // Interleaving the halves four times transposes 16 by 16.
-                for _ in 0..4 {
-                    let last = a;
-                    for k in 0..8 {
-                        a[2 * k] = _mm256_unpacklo_epi8(last[k], last[k + 8]);
-                        a[2 * k + 1] = _mm256_unpackhi_epi8(last[k], last[k + 8]);
-                    }
-                }
-                for (c, v) in a.into_iter().enumerate() {
-                    _mm256_store_si256(out.0.as_mut_ptr().add((part * 16 + c) * 32).cast(), v);
-                }
-            }
+    unsafe fn lower(v: __m256i) -> __m256i {
+        unsafe {
+            // Moves the letters to the bottom of the signed numbers.
+            let moved = _mm256_add_epi8(v, Self::splat(128 - b'A'));
+            let upper = _mm256_cmpgt_epi8(Self::splat(128 + 26), moved);
+            Self::or(v, Self::and(upper, Self::splat(0x20)))
         }
     }
     #[inline(always)]
-    unsafe fn keep(m: __m256i, out: *mut u8) {
-        unsafe { out.cast::<i32>().write_unaligned(_mm256_movemask_epi8(m)) }
+    unsafe fn columns(p: *const u8, from: *const u32) -> [__m256i; 16] {
+        unsafe {
+            let row = |l: usize| _mm_loadu_si128(p.add(*from.add(l) as usize).cast());
+            let mut a = [_mm256_setzero_si256(); 16];
+            for l in 0..16 {
+                a[l] = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(row(l)), row(l + 16));
+            }
+            // Interleaving the halves four times transposes 16 by 16.
+            for _ in 0..4 {
+                let last = a;
+                for k in 0..8 {
+                    a[2 * k] = _mm256_unpacklo_epi8(last[k], last[k + 8]);
+                    a[2 * k + 1] = _mm256_unpackhi_epi8(last[k], last[k + 8]);
+                }
+            }
+            a
+        }
     }
-    const KEPT: usize = 4;
+    const WAYS: usize = 2;
     #[inline(always)]
-    unsafe fn kept(p: *const u8, l: usize) -> bool {
-        unsafe { *p.add(l / 8) >> (l % 8) & 1 == 1 }
+    unsafe fn lanes(m: __m256i) -> u64 {
+        unsafe { _mm256_movemask_epi8(m) as u32 as u64 }
     }
 }

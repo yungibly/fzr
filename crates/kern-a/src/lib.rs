@@ -1,10 +1,13 @@
 //! A [`FuzzyKernel`] that scores 16 to 64 items at once.
 //!
 //! `engine` has the algorithm, written against the operations in `simd`,
-//! which `x86`, `neon` and `portable` implement.
+//! which `x86`, `neon` and `portable` implement. `packed` is a faster one for
+//! short patterns that needs instructions only some CPUs have.
 mod engine;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg(target_arch = "x86_64")]
+mod packed;
 mod plan;
 mod portable;
 mod simd;
@@ -24,6 +27,9 @@ use std::ops::Range;
 /// An instruction set the engine is compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
+    /// AVX-512 with VBMI2 and VPOPCNTDQ.
+    Avx512Vbmi2,
+    /// AVX-512 F, BW, DQ and VL.
     Avx512,
     Avx2,
     Sse41,
@@ -33,11 +39,17 @@ pub enum Isa {
 
 impl Isa {
     /// All of them, fastest first.
-    pub const ALL: [Isa; 5] = [Isa::Avx512, Isa::Avx2, Isa::Sse41, Isa::Neon, Isa::Portable];
+    pub const ALL: [Isa; 6] =
+        [Isa::Avx512Vbmi2, Isa::Avx512, Isa::Avx2, Isa::Sse41, Isa::Neon, Isa::Portable];
 
     #[cfg(target_arch = "x86_64")]
     pub fn available(self) -> bool {
         match self {
+            Isa::Avx512Vbmi2 => {
+                Isa::Avx512.available()
+                    && is_x86_feature_detected!("avx512vbmi2")
+                    && is_x86_feature_detected!("avx512vpopcntdq")
+            }
             Isa::Avx512 => {
                 is_x86_feature_detected!("avx512f")
                     && is_x86_feature_detected!("avx512bw")
@@ -72,21 +84,33 @@ pub struct Kernel {
     pattern: FuzzyPattern,
     signature: u64,
     plan: Option<Plan>,
+    #[cfg(target_arch = "x86_64")]
+    recipe: Option<packed::Recipe>,
     isa: Isa,
 }
 
 /// Buffers for [`Kernel`]; they grow with the longest items seen.
 #[derive(Default)]
-pub struct Scratch(Buffers);
+pub struct Scratch {
+    engine: Buffers,
+    #[cfg(target_arch = "x86_64")]
+    packed: packed::Buffers,
+}
 
 impl Kernel {
     /// Uses `isa` even if there is a faster one. Panics if the CPU lacks it.
     pub fn with_isa(pattern: &FuzzyPattern, isa: Isa) -> Kernel {
         assert!(isa.available(), "{isa:?} is not available");
+        let plan = Plan::new(pattern);
         Kernel {
             pattern: pattern.clone(),
             signature: pattern.bytes.iter().fold(0, |a, &b| a | signature_bit(b)),
-            plan: Plan::new(pattern),
+            #[cfg(target_arch = "x86_64")]
+            recipe: match &plan {
+                Some(plan) if isa == Isa::Avx512Vbmi2 => packed::Recipe::new(plan),
+                _ => None,
+            },
+            plan,
             isa,
         }
     }
@@ -110,43 +134,73 @@ impl FuzzyKernel for Kernel {
         scratch: &mut Scratch,
         out: &mut Vec<Hit>,
     ) {
+        let Some(plan) = &self.plan else {
+            return run_scalar(self, chunk, candidates, out);
+        };
+        let any_dead = chunk.dead_count() > 0;
+        let items = Survivors { kernel: self, chunk, candidates, any_dead };
         // SAFETY: `with_isa` made sure that the CPU has the instruction set.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(recipe) = &self.recipe
+                && chunk.raw().len() <= packed::MAX_TEXT
+            {
+                return packed::run(&items, plan, recipe, &mut scratch.packed, out);
+            }
             match self.isa {
                 #[cfg(target_arch = "x86_64")]
-                Isa::Avx512 => run::<x86::Avx512>(self, chunk, candidates, scratch, out),
+                Isa::Avx512Vbmi2 | Isa::Avx512 => run::<x86::Avx512>(items, plan, scratch, out),
                 #[cfg(target_arch = "x86_64")]
-                Isa::Avx2 => run::<x86::Avx2>(self, chunk, candidates, scratch, out),
+                Isa::Avx2 => run::<x86::Avx2>(items, plan, scratch, out),
                 #[cfg(target_arch = "x86_64")]
-                Isa::Sse41 => run::<x86::Sse41>(self, chunk, candidates, scratch, out),
+                Isa::Sse41 => run::<x86::Sse41>(items, plan, scratch, out),
                 #[cfg(target_arch = "aarch64")]
-                Isa::Neon => run::<neon::Neon>(self, chunk, candidates, scratch, out),
-                _ => run::<portable::Portable>(self, chunk, candidates, scratch, out),
+                Isa::Neon => run::<neon::Neon>(items, plan, scratch, out),
+                _ => run::<portable::Portable>(items, plan, scratch, out),
             }
         }
     }
 }
 
-unsafe fn run<S: Simd>(
-    kernel: &Kernel,
-    chunk: &Chunk,
-    candidates: Option<&[u64]>,
-    scratch: &mut Scratch,
-    out: &mut Vec<Hit>,
-) {
-    let Some(plan) = &kernel.plan else {
-        return run_scalar(kernel, chunk, candidates, out);
-    };
-    let task = Run { kernel, plan, chunk, candidates, scratch, out, s: PhantomData::<S> };
+/// The items that are worth a look.
+struct Survivors<'a> {
+    kernel: &'a Kernel,
+    chunk: &'a Chunk,
+    candidates: Option<&'a [u64]>,
+    any_dead: bool,
+}
+
+impl Survivors<'_> {
+    /// Bit i is set for item `64 * w + i` unless that is dead, not a
+    /// candidate, not ASCII, or lacks a character of the pattern.
+    #[inline(always)]
+    unsafe fn word<S: Simd>(&self, w: usize) -> u64 {
+        let meta = self.chunk.meta();
+        let sigs = &meta.sig[w * 64..meta.sig.len().min(w * 64 + 64)];
+        let want = self.kernel.signature;
+        let mut bits = match sigs.try_into() {
+            // SAFETY: the caller vouches for S.
+            Ok(sigs) => unsafe { S::supersets(sigs, want) },
+            Err(_) => sigs.iter().rev().fold(0, |r, s| r << 1 | u64::from(want & !s == 0)),
+        };
+        bits &= !meta.non_ascii[w] & self.candidates.map_or(!0, |c| c[w]);
+        if self.any_dead {
+            for i in 0..sigs.len() {
+                bits &= !(u64::from(self.chunk.is_dead(w * 64 + i)) << i);
+            }
+        }
+        bits
+    }
+}
+
+unsafe fn run<S: Simd>(items: Survivors, plan: &Plan, scratch: &mut Scratch, out: &mut Vec<Hit>) {
     // SAFETY: the caller vouches for S.
-    unsafe { S::enter(task) }
+    unsafe { S::enter(Run { items, plan, scratch, out, s: PhantomData::<S> }) }
 }
 
 struct Run<'a, S> {
-    kernel: &'a Kernel,
+    items: Survivors<'a>,
     plan: &'a Plan,
-    chunk: &'a Chunk,
-    candidates: Option<&'a [u64]>,
     scratch: &'a mut Scratch,
     out: &'a mut Vec<Hit>,
     s: PhantomData<S>,
@@ -156,25 +210,17 @@ impl<S: Simd> Task for Run<'_, S> {
     type Out = ();
     #[inline(always)]
     unsafe fn run(self) {
-        let Run { kernel, plan, chunk, candidates, scratch, out, .. } = self;
-        let (items, meta) = (chunk.items(), chunk.meta());
-        let any_dead = chunk.dead_count() > 0;
-        let mut engine = Engine::<S>::new(plan, chunk.raw(), items.len(), &mut scratch.0);
-        for (w, sigs) in meta.sig.chunks(64).enumerate() {
-            let mut bits = match sigs.try_into() {
-                // SAFETY: the caller vouches for S.
-                Ok(sigs) => unsafe { S::supersets(sigs, kernel.signature) },
-                Err(_) => {
-                    let has = |s: &u64| u64::from(kernel.signature & !s == 0);
-                    sigs.iter().rev().fold(0, |r, s| r << 1 | has(s))
-                }
-            };
-            bits &= !meta.non_ascii[w] & candidates.map_or(!0, |c| c[w]);
+        let Run { items: survivors, plan, scratch, out, .. } = self;
+        let (chunk, items) = (survivors.chunk, survivors.chunk.items());
+        let mut engine = Engine::<S>::new(plan, chunk.raw(), items.len(), &mut scratch.engine);
+        for w in 0..items.len().div_ceil(64) {
+            // SAFETY: the caller vouches for S.
+            let mut bits = unsafe { survivors.word::<S>(w) };
             while bits != 0 {
                 let i = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let ItemSpan { off, len } = items[i];
-                if (len as usize) < plan.pattern.len() || any_dead && chunk.is_dead(i) {
+                if (len as usize) < plan.pattern.len() {
                     continue;
                 }
                 if len as usize <= SHORT {
@@ -182,7 +228,7 @@ impl<S: Simd> Task for Run<'_, S> {
                     unsafe { engine.add(off, len, i as u32) };
                     continue;
                 }
-                match long_item(kernel, plan, chunk.text(i)) {
+                match long_item(survivors.kernel, plan, chunk.text(i)) {
                     None => {}
                     Some(Long::Score(s)) => engine.put(i, s),
                     Some(Long::Window { from, len, before }) => {
