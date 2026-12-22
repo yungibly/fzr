@@ -115,11 +115,8 @@ impl Reading {
     fn command(&self, job: Job, store: &Store, state: &State, notify: &Notify) -> Result<(), String> {
         let Job { line, env, files } = job;
         let failed = || format!("Command failed: {}", String::from_utf8_lossy(&line));
-        let mut command = self.shell.background(&line);
+        let mut command = self.shell.background(&line, env);
         command.stdin(Stdio::null()).stdout(Stdio::piped());
-        if !env.is_empty() {
-            command.env_clear().envs(env);
-        }
         let out = {
             // `stop` waits here: nobody would end the command after us.
             let mut slot = state.child.lock().unwrap();

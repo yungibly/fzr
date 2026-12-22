@@ -29,6 +29,10 @@ const LOADING: Duration = Duration::from_millis(500);
 const SPINNING: Duration = Duration::from_millis(200);
 /// Least time between wakes caused by a command's output.
 const PACE: Duration = Duration::from_millis(30);
+/// How long a command may go on after another has been asked for, as in fzf.
+/// Most end before that, rather than halfway through writing to a cache or
+/// with the index of git locked.
+const GRACE: Duration = Duration::from_millis(500);
 /// Clears the screen; programs that redraw themselves use it.
 const CLEAR: &[u8] = b"\x1b[2J";
 
@@ -43,21 +47,23 @@ struct Output {
     cleared: usize,
 }
 
-/// A running preview command.
+/// A preview command that has been started.
+#[derive(Clone, Default)]
 struct Run {
     output: Arc<Mutex<Output>>,
     child: Arc<Mutex<Option<Child>>>,
     stopped: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
 }
 
 impl Run {
     /// The command starts on a thread of its own: that takes longer than
     /// drawing a frame does.
     fn start(shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, tabstop: usize, wake: Wake) -> Run {
-        let run = Run { output: Arc::default(), child: Arc::default(), stopped: Arc::default() };
-        let mut command = shell.background(line);
-        command.stdin(Stdio::null()).env_clear().envs(env);
-        let (output, child, stopped) = (run.output.clone(), run.child.clone(), run.stopped.clone());
+        let run = Run::default();
+        let mut command = shell.background(line, env);
+        command.stdin(Stdio::null());
+        let Run { output, child, stopped, ended } = run.clone();
         let work = move || {
             let mut slot = child.lock().unwrap();
             if stopped.load(Ordering::Relaxed) {
@@ -78,6 +84,7 @@ impl Run {
                 }
                 Err(e) => {
                     reader.feed(e.to_string().as_bytes(), true);
+                    ended.store(true, Ordering::Relaxed);
                     return wake();
                 }
             };
@@ -101,6 +108,7 @@ impl Run {
             reader.feed(b"", true);
             drop(pipe);
             wait(&child);
+            ended.store(true, Ordering::Relaxed);
             drop(files);
             wake();
         };
@@ -114,12 +122,6 @@ impl Run {
         if let Some(child) = &*self.child.lock().unwrap() {
             kill_group(child);
         }
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -166,6 +168,8 @@ enum Body {
 }
 
 enum Next {
+    /// Starts a command as soon as the one before it has ended.
+    Start(Box<dyn FnOnce() -> Run>),
     Command(Run),
     File(Request),
 }
@@ -179,6 +183,8 @@ struct Pending {
 
 pub struct Preview {
     pub command: PreviewCommand,
+    /// There is a command, or an action that could bring one.
+    pub possible: bool,
     /// As changed by `toggle-preview` and the like.
     pub window: PreviewWindow,
     pub initial: PreviewWindow,
@@ -189,6 +195,9 @@ pub struct Preview {
     colored: bool,
     previewer: Option<Previewer>,
     body: Body,
+    /// The command that was started last, and since when it is no longer wanted.
+    running: Option<(Run, Option<Instant>)>,
+    grace: Duration,
     /// Replaces `body` once there is something to see.
     pending: Option<Pending>,
     /// Number of the line at the top, below the header lines.
@@ -200,10 +209,17 @@ pub struct Preview {
     scrollable: Cell<bool>,
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl Preview {
     pub fn new(o: &Options) -> Preview {
         Preview {
             command: o.preview.clone(),
+            possible: o.may_preview(),
             window: o.preview_window.clone(),
             initial: o.preview_window.clone(),
             forced: false,
@@ -212,6 +228,8 @@ impl Preview {
             colored: o.base_theme.as_ref().is_none_or(|t| t.colored),
             previewer: None,
             body: Body::Empty,
+            running: None,
+            grace: GRACE,
             pending: None,
             offset: 0,
             follow: None,
@@ -223,12 +241,35 @@ impl Preview {
     /// Runs a command and shows its output when there is some.
     pub fn run(&mut self, shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, offset: usize, wake: Wake) {
         self.cancel();
-        let run = Run::start(shell, line, env, files, self.tabstop, wake);
-        self.pending = Some(Pending { since: Instant::now(), offset: Some(offset), next: Next::Command(run) });
+        let (shell, line, tabstop) = (shell.clone(), line.to_vec(), self.tabstop);
+        let start = Box::new(move || Run::start(&shell, &line, env, files, tabstop, wake));
+        self.pending = Some(Pending { since: Instant::now(), offset: Some(offset), next: Next::Start(start) });
+        self.start_next();
+    }
+
+    /// Starts a command that had to wait, if it no longer has to.
+    pub fn start_next(&mut self) {
+        if let Some((run, Some(since))) = &self.running
+            && (run.ended.load(Ordering::Relaxed) || since.elapsed() >= self.grace)
+        {
+            run.stop();
+            self.running = None;
+        }
+        if self.running.is_none() {
+            self.pending = self.pending.take().map(|p| match p.next {
+                Next::Start(start) => {
+                    let run = start();
+                    self.running = Some((run.clone(), None));
+                    Pending { next: Next::Command(run), ..p }
+                }
+                _ => p,
+            });
+        }
     }
 
     /// Shows a file through the in-process previewer.
     pub fn show(&mut self, request: Request, neighbours: &[Request], offset: Option<usize>, rows: usize, wake: Wake) {
+        self.cancel();
         let previewer = self.previewer.get_or_insert_with(|| {
             let options = PreviewOptions {
                 theme: if self.colored { Theme::ansi() } else { Theme::plain() },
@@ -241,20 +282,32 @@ impl Preview {
         previewer.want(&request, neighbours);
         if !matches!(&self.body, Body::File(r, _) if *r == request) {
             self.pending = Some(Pending { since: Instant::now(), offset, next: Next::File(request) });
-        } else {
-            self.pending = None;
         }
     }
 
     /// Stops what is running, but keeps what is shown.
     pub fn cancel(&mut self) {
         self.pending = None;
-        if let Body::Command(run, _) = &self.body {
+        let shown = match (&self.running, &self.body) {
+            (Some((run, _)), Body::Command(shown, _)) => Arc::ptr_eq(&run.output, &shown.output),
+            _ => false,
+        };
+        if shown {
+            self.stop();
+        } else if let Some((_, since)) = &mut self.running {
+            since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// As [`Preview::cancel`], but waits for nothing.
+    pub fn stop(&mut self) {
+        self.pending = None;
+        if let Some((run, _)) = self.running.take() {
             run.stop();
         }
     }
     pub fn clear(&mut self) {
-        self.pending = None;
+        self.cancel();
         self.body = Body::Empty;
         self.offset = 0;
     }
@@ -262,6 +315,7 @@ impl Preview {
     /// Takes over what has become ready since the last call.
     pub fn poll(&mut self, window: &PreviewWindow, area: Rect, sign: &str) {
         let ready = self.pending.as_ref().is_some_and(|p| match &p.next {
+            Next::Start(_) => false,
             Next::Command(run) => {
                 let output = run.output.lock().unwrap();
                 let enough = !output.lines.is_empty() && output.lines.len() >= p.offset.unwrap_or(0);
@@ -276,6 +330,7 @@ impl Preview {
             self.follow = window.follow.then_some(true);
             self.offset = offset.unwrap_or(0);
             match next {
+                Next::Start(_) => unreachable!("it has no output"),
                 Next::Command(run) => self.body = Body::Command(run, since),
                 Next::File(request) => {
                     let doc = self.previewer.as_ref().and_then(|v| v.get(&request)).unwrap_or_default();
@@ -314,13 +369,15 @@ impl Preview {
     /// When to look again even if nobody calls.
     pub fn deadline(&self) -> Option<Instant> {
         let now = Instant::now();
-        match &self.pending {
+        let last = self.running.as_ref().and_then(|(_, since)| *since).map(|t| t + self.grace);
+        let next = match &self.pending {
             Some(p) => [PARTIAL, LOADING].into_iter().map(|d| p.since + d).find(|t| *t > now),
             None => self.streaming_since().map(|since| match now - since {
                 past if past < SPINNING => since + SPINNING,
                 past => now + SPINNER_PACE - Duration::from_millis(past.as_millis() as u64 % SPINNER_PACE.as_millis() as u64),
             }),
-        }
+        };
+        last.into_iter().chain(next).min()
     }
 
     /// Since when the command runs whose output so far is shown.
@@ -369,7 +426,7 @@ impl Preview {
     }
 
     /// Scrolls to a line. Returns whether that changed anything.
-    pub fn scroll_to(&mut self, to: i64, w: &PreviewWindow, height: i32) -> bool {
+    pub fn scroll_to(&mut self, to: i64, w: &PreviewWindow, area: Rect, sign: &str) -> bool {
         if !self.scrollable.get() {
             return false;
         }
@@ -382,7 +439,7 @@ impl Preview {
         let changed = to != self.offset as i64;
         self.offset = to as usize;
         if changed && self.follow.is_some() {
-            self.follow = Some(to >= total - (height as i64 - first));
+            self.follow = Some(self.offset >= self.end(w, area, sign));
         }
         changed
     }
@@ -663,6 +720,7 @@ mod tests {
         while !done(p) {
             assert!(Instant::now() < end, "timed out");
             std::thread::sleep(Duration::from_millis(5));
+            p.start_next();
             p.poll(w, area, "> ");
         }
     }
@@ -678,9 +736,9 @@ mod tests {
         p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", env, Vec::new(), 1, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 6 && p.pending.is_none());
         assert_eq!(show(&p, &w, 12, 4), ["head     2/6", "10", "11", "12"]);
-        p.scroll_to(p.offset as i64 + 3, &w, 4);
+        p.scroll_to(p.offset as i64 + 3, &w, area, "> ");
         assert_eq!(show(&p, &w, 12, 4), ["head     5/6", "13", "aaaaaaaaaaaa", "> bbbb"]);
-        p.scroll_to(-100, &w, 4);
+        p.scroll_to(-100, &w, area, "> ");
         assert_eq!(p.offset, 1, "header lines stay");
     }
 
@@ -717,6 +775,45 @@ mod tests {
         settle(&mut p, &w, area, |p| p.streaming_since().is_none());
         assert_eq!(show(&p, &w, 10, 3)[0], "1      1/9");
         assert_eq!(p.deadline(), None);
+    }
+
+    #[test]
+    fn scrolling_away_from_the_end_of_a_wrapped_line() {
+        let o = crate::options::tests::opts(&["--preview=x", "--preview-window=follow,wrap"]);
+        let mut p = Preview::new(&o);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 10, h: 3 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        p.run(&Shell::new("sh -c"), b"seq 2; seq 50 | tr -d '\\n'", env, Vec::new(), 0, Arc::new(|| {}));
+        settle(&mut p, &w, area, |p| p.total() == 3 && p.pending.is_none());
+        assert!(show(&p, &w, 10, 3)[0].ends_with("3/3"));
+        for to in [1, 0, 1, 2] {
+            p.scroll_to(to, &w, area, "> ");
+            p.poll(&w, area, "> ");
+            assert_eq!((p.offset, p.follow), (to as usize, Some(to == 2)));
+        }
+    }
+
+    /// Whatever it writes to is complete then, and written to in order.
+    #[test]
+    fn a_short_command_may_finish_before_the_next_one_starts() {
+        let o = crate::options::tests::opts(&["--preview=x"]);
+        let mut p = Preview::new(&o);
+        p.grace = Duration::from_secs(60);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 10, h: 3 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        let file = TempFile::with(b"").unwrap();
+        let path = std::path::PathBuf::from(OsStr::from_bytes(file.path()));
+        let sh = Shell::new("sh -c");
+        for n in 1..=3 {
+            let line = format!("echo {n} >> {0}; echo end >> {0}; cat {0}", path.display());
+            p.run(&sh, line.as_bytes(), env.clone(), Vec::new(), 0, Arc::new(|| {}));
+        }
+        settle(&mut p, &w, area, |p| p.pending.is_none());
+        // The second one was no longer wanted when it could have started.
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written, "1\nend\n3\nend\n");
     }
 
     #[test]

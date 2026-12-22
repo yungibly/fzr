@@ -791,6 +791,7 @@ impl State {
             scrollbar: !self.scrollbars().1.is_empty(),
             preview: &self.preview.window,
             preview_active: self.preview.command != PreviewCommand::None,
+            previewer: self.preview.possible,
             preview_forced: self.preview.forced,
         }
     }
@@ -824,7 +825,7 @@ impl State {
     pub fn min_height(&self) -> i32 {
         let spec = self.spec();
         let w = &self.preview.window;
-        let preview = spec.preview_active && w.above_or_below();
+        let preview = spec.previewer && w.above_or_below();
         let preview = if preview { 1 + w.border(self.o.layout).lines() } else { 0 };
         1 + spec.input_rows().max(1) + preview + self.borders[0].lines()
     }
@@ -847,7 +848,7 @@ impl State {
                 rows = rows.max(1 + lines);
             }
         }
-        rows
+        rows + spec.frame()
     }
 
     // Commands.
@@ -913,5 +914,33 @@ mod tests {
         assert_eq!(withdraw(1), (8, 4, Some(5), vec![5, 8]), "before the cursor");
         assert_eq!(withdraw(7), (7, 4, Some(5), vec![5, 8]), "after it");
         assert_eq!(withdraw(5), (6, 4, Some(6), vec![8]), "under it");
+    }
+
+    /// A percentage of `--preview-window` is one of what is within the border.
+    #[test]
+    fn height_that_leaves_no_row_empty() {
+        let height = |line: &str, items| {
+            let o = opts(&line.split(' ').collect::<Vec<_>>());
+            State::new(o, Theme::empty(), (80, 24)).content_height(items)
+        };
+        assert_eq!(height("--height=~100% --info=inline", 3), 4);
+        assert_eq!(height("--height=~100% --info=inline --border --preview=x --preview-window=up,60%", 3), 12);
+        let line = "--height=~100% --border=sharp --preview=x --preview-window=up,40%,border-bottom --padding=1 \
+                    --header=hello --header-lines=2";
+        assert_eq!(height(line, 1), 14);
+    }
+
+    #[test]
+    fn separator_next_to_a_preview_that_may_come() {
+        let shown = |line: &str| {
+            let o = opts(&line.split(' ').collect::<Vec<_>>());
+            State::new(o, Theme::empty(), (80, 24)).spec().separator_shown()
+        };
+        let line = "--list-border --preview-window=next,border-left,5";
+        assert!(!shown(line), "the list's border does");
+        assert!(shown(&format!("{line} --bind=a:preview(x)")));
+        assert!(shown(&format!("{line} --bind=a:transform(x)")));
+        assert!(shown(&format!("{line} --preview=x")));
+        assert!(!shown("--list-border --preview-window=next --preview=x"), "the preview's border does");
     }
 }

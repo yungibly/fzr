@@ -1,15 +1,26 @@
 //! System calls on the terminal device.
 use libc::termios;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
+}
+
+/// Set by `set_tty`.
+static DEVICE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Uses the terminal `device` rather than the controlling one, or with an
+/// empty name the one on stderr. A program that gets it as an input or output
+/// can tell its name, which it cannot for `/dev/tty`.
+pub fn set_tty(device: PathBuf) {
+    let _ = DEVICE.set(device);
 }
 
 /// Opens the controlling terminal for reading or writing, or failing that the
@@ -26,10 +37,14 @@ pub(crate) fn open_nonblocking() -> io::Result<File> {
 
 fn open_with(write: bool, flags: i32) -> io::Result<File> {
     let open = |path: PathBuf| OpenOptions::new().read(!write).write(write).custom_flags(flags | libc::O_NOCTTY).open(path);
-    open("/dev/tty".into()).or_else(|e| match (2..3).chain(0..2).find_map(tty_name) {
-        Some(path) => open(path),
-        None => Err(io::Error::new(e.kind(), "failed to open /dev/tty")),
-    })
+    let usual = || PathBuf::from("/dev/tty");
+    let first = DEVICE.get().cloned().unwrap_or_else(usual);
+    let named = (2..3).chain(0..2).filter_map(tty_name);
+    std::iter::once(first)
+        .chain(named)
+        .chain([usual()])
+        .find_map(|path| open(path).ok().filter(File::is_terminal))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "failed to open /dev/tty"))
 }
 
 fn tty_name(fd: RawFd) -> Option<PathBuf> {

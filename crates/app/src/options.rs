@@ -52,6 +52,8 @@ pub struct Popup {
     pub height: Size,
     pub position: Position,
     pub native_border: bool,
+    /// Column and row for tmux, in place of the position.
+    pub at: Option<[String; 2]>,
     index: usize,
 }
 
@@ -183,6 +185,11 @@ pub struct Options {
     /// Print something and exit.
     pub script: Option<Script>,
     pub popup: Option<Popup>,
+    /// The finder in the popup reads nothing, even if there is an input. Vim
+    /// cannot start us without one.
+    pub force_tty_in: bool,
+    /// The terminal in place of `/dev/tty`. Empty for the one on stderr.
+    pub tty: Option<PathBuf>,
 
     pub exact: bool,
     pub extended: bool,
@@ -308,6 +315,8 @@ impl Default for Options {
         Options {
             script: None,
             popup: None,
+            force_tty_in: false,
+            tty: None,
             exact: false,
             extended: true,
             case: Case::Smart,
@@ -589,10 +598,11 @@ fn parse_label_position(label: &mut Label, s: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_popup(s: Option<&str>, index: usize) -> Result<Popup, String> {
+pub fn parse_popup(s: Option<&str>, index: usize) -> Result<Popup, String> {
     let half = Size::percent(50.0);
     let full = Size::percent(100.0);
-    let mut popup = Popup { width: half, height: half, position: Position::Center, native_border: false, index };
+    let mut popup =
+        Popup { width: half, height: half, position: Position::Center, native_border: false, at: None, index };
     let Some(s) = s else { return Ok(popup) };
     let invalid = || {
         format!(
@@ -607,7 +617,7 @@ fn parse_popup(s: Option<&str>, index: usize) -> Result<Popup, String> {
         tokens.remove(i);
         popup.native_border = true;
     }
-    popup.position = match tokens.first().copied().unwrap_or("center") {
+    popup.position = match tokens.first().copied().unwrap_or_default() {
         "top" | "up" => Position::Up,
         "bottom" | "down" => Position::Down,
         "left" => Position::Left,
@@ -623,21 +633,17 @@ fn parse_popup(s: Option<&str>, index: usize) -> Result<Popup, String> {
         Position::Left | Position::Right => popup.height = full,
         _ => {}
     }
-    let sizes: Vec<Size> = tokens
-        .iter()
-        .skip(1)
-        .map(|t| parse_size(t, 100.0, "size"))
-        .collect::<Result<_, _>>()
-        .map_err(|_| invalid())?;
-    match sizes[..] {
+    let size = |t| parse_size(t, 100.0, "size").map_err(|_| invalid());
+    match tokens[1..] {
         [] => {}
-        [a] => match popup.position {
-            Position::Up | Position::Down => popup.height = a,
-            Position::Left | Position::Right => popup.width = a,
-            _ => (popup.width, popup.height) = (a, a),
+        [a] => match (popup.position, size(a)?) {
+            (Position::Up | Position::Down, a) => popup.height = a,
+            (Position::Left | Position::Right, a) => popup.width = a,
+            (_, a) => (popup.width, popup.height) = (a, a),
         },
-        [w, h] => (popup.width, popup.height) = (w, h),
-        _ => return Err(invalid()),
+        [w, h] => (popup.width, popup.height) = (size(w)?, size(h)?),
+        // fzf forgets about the sizes then.
+        [w, ..] => _ = size(w)?,
     }
     Ok(popup)
 }
@@ -932,7 +938,7 @@ impl Options {
             "--no-tac" => self.tac = false,
             "--tail" => {
                 let n = a.number("number of items to keep required")?;
-                let positive = u32::try_from(n).ok().filter(|n| *n > 0);
+                let positive = u32::try_from(n.min(u32::MAX as i64)).ok().filter(|n| *n > 0);
                 self.tail = positive.ok_or("number of items to keep must be a positive integer")?;
             }
             "--no-tail" => self.tail = 0,
@@ -1093,8 +1099,8 @@ impl Options {
             "--no-height" => self.height = Height::default(),
             "--min-height" => {
                 let s = a.required("minimum height required: HEIGHT[+]")?;
-                let n = s.strip_suffix('+').unwrap_or(&s).parse::<u16>();
-                let n = n.map_err(|_| "minimum height must be a non-negative integer")? as i32;
+                let n = int(s.strip_suffix('+').unwrap_or(&s)).ok().filter(|n| *n >= 0);
+                let n = n.ok_or("minimum height must be a non-negative integer")?.min(u16::MAX as i64) as i32;
                 self.min_height = if s.ends_with('+') { -n } else { n };
             }
             "--margin" => {
@@ -1178,13 +1184,16 @@ impl Options {
 
             "--ambidouble" => self.ambidouble = true,
             "--no-ambidouble" => self.ambidouble = false,
-            "--listen" | "--listen-unsafe" | "--nushell" | "--man" | "--bench" | "--proxy-script" | "--tty-default"
-            | "--no-tty-default" | "--force-tty-in" | "--profile-cpu" | "--profile-mem" | "--profile-block"
-            | "--profile-mutex" => {
+            "--tty-default" => self.tty = Some(a.required_os("tty device name required")?.into()),
+            "--no-tty-default" => self.tty = Some(PathBuf::new()),
+            "--force-tty-in" => self.force_tty_in = true,
+            "--no-force-tty-in" => self.force_tty_in = false,
+            "--listen" | "--listen-unsafe" | "--nushell" | "--man" | "--bench" | "--proxy-script" | "--profile-cpu"
+            | "--profile-mem" | "--profile-block" | "--profile-mutex" => {
                 a.value = None;
                 return Err(format!("option not supported by fzr: {arg}"));
             }
-            "--no-listen" | "--no-listen-unsafe" | "--no-force-tty-in" => {}
+            "--no-listen" | "--no-listen-unsafe" => {}
 
             _ => return self.apply_short(arg),
         }
@@ -1260,6 +1269,20 @@ impl Options {
     /// Whether the popup was asked for after any `--height`.
     pub fn popup_wins(&self) -> bool {
         self.popup.as_ref().is_some_and(|p| p.index >= self.height.index)
+    }
+
+    /// Whether there is a preview, or an action that could bring one.
+    pub fn may_preview(&self) -> bool {
+        let brings = |k| {
+            matches!(
+                k,
+                Kind::Preview
+                    | Kind::ChangePreview
+                    | Kind::Transform(Target::Actions)
+                    | Kind::BgTransform(Target::Actions)
+            )
+        };
+        self.preview != PreviewCommand::None || self.keymap.0.values().flat_map(|l| l.iter()).any(|a| brings(a.kind))
     }
 
     pub fn starts_with_command(&self) -> bool {
@@ -1432,7 +1455,9 @@ pub fn input_border_faces_list(layout: Layout, border: Border) -> bool {
 }
 
 fn non_negative(n: i64, label: &str) -> Result<i32, String> {
-    i32::try_from(n).ok().filter(|n| *n >= 0).ok_or_else(|| format!("{label} must be a non-negative integer"))
+    u32::try_from(n.min(MAX_MULTI as i64))
+        .map(|n| n as i32)
+        .map_err(|_| format!("{label} must be a non-negative integer"))
 }
 
 fn fields(a: &mut Args) -> Result<i32, String> {
@@ -1630,6 +1655,17 @@ pub mod tests {
         fails(&["--style=loud"], "unsupported style preset");
     }
 
+    /// Numbers that only say "as much as there is".
+    #[test]
+    fn large_numbers() {
+        let o = opts(&["--scroll-off=99999999999", "--hscroll-off=99999999999", "--min-height=99999999999"]);
+        assert_eq!((o.scroll_off, o.hscroll_off, o.min_height), (i32::MAX, i32::MAX, 65535));
+        assert_eq!(opts(&["--tail=99999999999", "--freeze-left=99999999999"]).tail, u32::MAX);
+        fails(&["--scroll-off=-1"], "scroll offset must be a non-negative integer");
+        fails(&["--min-height=-1"], "minimum height must be a non-negative integer");
+        fails(&["--tail=0"], "number of items to keep must be a positive integer");
+    }
+
     #[test]
     fn popup_sizes() {
         let p = |s: &str| {
@@ -1642,7 +1678,10 @@ pub mod tests {
         assert_eq!(p("60%"), (Position::Center, pc(60.0), pc(60.0)));
         assert_eq!(p("bottom,20"), (Position::Down, pc(100.0), n(20.0)));
         assert_eq!(p("left,30%,50"), (Position::Left, pc(30.0), n(50.0)));
-        fails(&["--popup=1,2,3,4"], "invalid popup option");
+        let four = opts(&["--popup=center,60%,70%,80%"]).popup.unwrap();
+        assert_eq!((four.width, four.height), (Size::percent(50.0), Size::percent(50.0)));
+        fails(&["--popup=a,2,3,4"], "invalid popup option");
+        fails(&["--popup=1,2,3,4,5"], "invalid popup option");
         assert!(opts(&["--height=5", "--popup"]).popup_wins());
         assert!(!opts(&["--popup", "--height=5"]).popup_wins());
     }

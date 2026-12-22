@@ -6,7 +6,7 @@
 //! leaves `output`, and `message` or `become` if there is any.
 use crate::border::Border;
 use crate::env::Env;
-use crate::options::{Options, Popup, Position, Quad};
+use crate::options::{self, Options, Popup, Position, Quad, Size};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
@@ -24,6 +24,65 @@ pub const BECOME: i32 = 126;
 
 pub fn wanted(o: &Options) -> bool {
     o.filter.is_none() && o.popup_wins() && std::env::var_os("TMUX").is_some_and(|t| !t.is_empty())
+}
+
+/// Where the shell integration of fzf runs `fzf-tmux [LAYOUT] -- [OPTIONS]`,
+/// ours has `--fzf-tmux` in front of the same arguments. Leaves the options in
+/// `args` and returns the popup that comes nearest to the layout.
+pub fn like_fzf_tmux(args: &mut Vec<OsString>) -> Result<Option<Popup>, String> {
+    if args.first().is_none_or(|a| a != "--fzf-tmux") {
+        return Ok(None);
+    }
+    let mut position = "bottom";
+    let mut sizes = vec!["50%".to_owned()];
+    let mut at = None;
+    let mut rest = args.split_off(1).into_iter().peekable();
+    args.clear();
+    while let Some(arg) = rest.next().filter(|a| a != "--") {
+        let text = arg.to_string_lossy();
+        let Some((letter, attached)) = text.strip_prefix('-').and_then(|s| {
+            let letter = s.chars().next().filter(|c| "pwhxydulr".contains(*c))?;
+            Some((letter, &s[1..]))
+        }) else {
+            args.push(arg);
+            continue;
+        };
+        position = match letter {
+            'd' => "bottom",
+            'u' => "top",
+            'l' => "left",
+            'r' => "right",
+            _ => "center",
+        };
+        if position != "center" {
+            (sizes, at) = (vec!["50%".into()], None);
+        } else if at.is_none() {
+            (sizes, at) = (vec!["50%".into(); 2], Some(["C".to_owned(), "C".to_owned()]));
+        }
+        let valid = |s: &str| {
+            let letter = matches!(letter, 'x' | 'y') && matches!(s.as_bytes(), [b'A'..=b'Z']);
+            letter || !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'%' | b','))
+        };
+        let value = match attached {
+            "" => rest.next_if(|s| valid(&s.to_string_lossy())).map(|s| s.to_string_lossy().into_owned()),
+            _ => Some(attached.to_owned()).filter(|s| valid(s)),
+        };
+        let Some(value) = value else { continue };
+        match (letter, &mut at) {
+            ('p', _) => {
+                let ends = (value.split(',').next(), value.rsplit(',').next());
+                sizes = [ends.0, ends.1].into_iter().flatten().map(str::to_owned).collect();
+            }
+            ('h', _) => sizes[1] = value,
+            ('x', Some(at)) => at[0] = value,
+            ('y', Some(at)) => at[1] = value,
+            _ => sizes[0] = value,
+        }
+    }
+    args.extend(rest);
+    let mut popup = options::parse_popup(Some(&format!("{position},{}", sizes.join(","))), usize::MAX)?;
+    popup.at = at;
+    Ok(Some(popup))
 }
 
 /// How the finder in the popup ended.
@@ -68,17 +127,45 @@ fn arguments(o: &Options, popup: &Popup, args: &[OsString]) -> Vec<OsString> {
 }
 
 fn placement(p: &Popup) -> Vec<String> {
-    let (x, y) = match p.position {
-        Position::Up => ("C", "0"),
-        Position::Down => ("C", "9999"),
-        Position::Left => ("0", "C"),
-        Position::Right => ("R", "C"),
+    let (x, y) = match (&p.at, p.position) {
+        (Some([x, y]), _) => (x.as_str(), y.as_str()),
+        (_, Position::Up) => ("C", "0"),
+        (_, Position::Down) => ("C", "9999"),
+        (_, Position::Left) => ("0", "C"),
+        (_, Position::Right) => ("R", "C"),
         _ => ("C", "C"),
     };
-    let size = |s: crate::options::Size| format!("{}{}", s.value as i64, if s.percent { "%" } else { "" });
+    let size = |s: Size| format!("{}{}", s.value as i64, if s.percent { "%" } else { "" });
     let mut out = vec![format!("-x{x}"), format!("-y{y}"), format!("-w{}", size(p.width)), format!("-h{}", size(p.height))];
     if !p.native_border {
         out.push("-B".into());
+    }
+    out
+}
+
+/// tmux refuses a popup that is larger than the terminal.
+fn fit(popup: &mut Popup) {
+    let sizes = [&mut popup.width, &mut popup.height];
+    if sizes.iter().all(|s| s.percent) {
+        return;
+    }
+    let ask = ["display-message", "-p", "#{client_width} #{client_height}"];
+    let answer = Command::new("tmux").args(ask).output().map_or(Vec::new(), |o| o.stdout);
+    let answer = String::from_utf8_lossy(&answer);
+    for (size, limit) in sizes.into_iter().zip(answer.split_whitespace()) {
+        let limit = limit.parse().unwrap_or(f64::MAX);
+        if !size.percent && size.value > limit {
+            size.value = limit;
+        }
+    }
+}
+
+/// tmux expands formats in the directory, and ends a command at an argument
+/// that ends in `;`.
+fn in_format(path: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = path.iter().flat_map(|&b| if b == b'#' { vec![b, b] } else { vec![b] }).collect();
+    if out.last() == Some(&b';') {
+        out.insert(out.len() - 1, b'\\');
     }
     out
 }
@@ -92,7 +179,8 @@ impl Drop for Directory {
 }
 
 pub fn run(o: &Options, args: &[OsString], stdin_is_tty: bool) -> io::Result<Outcome> {
-    let popup = o.popup.as_ref().expect("a popup is wanted");
+    let popup = &mut o.popup.clone().expect("a popup is wanted");
+    fit(popup);
     let id = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
     let dir = Directory(std::env::temp_dir().join(format!("fzr-popup-{}-{id:x}", std::process::id())));
     // Fails if there is anything already, even a symbolic link.
@@ -103,7 +191,7 @@ pub fn run(o: &Options, args: &[OsString], stdin_is_tty: bool) -> io::Result<Out
     let count = args.len().to_string();
     let start = [count.as_bytes()].into_iter().chain(args.iter().map(|a| a.as_bytes())).chain(env.iter().map(|e| &e[..]));
     fs::write(dir.0.join("start"), join(start))?;
-    if !stdin_is_tty {
+    if !stdin_is_tty && !o.force_tty_in {
         let pipe = dir.0.join("input");
         let name = std::ffi::CString::new(pipe.as_os_str().as_bytes())?;
         // SAFETY: `name` is a NUL-terminated string for the duration of the call.
@@ -128,8 +216,7 @@ pub fn run(o: &Options, args: &[OsString], stdin_is_tty: bool) -> io::Result<Out
     line.push(" exec ");
     line.push(quote(std::env::current_exe()?.as_os_str()));
     let here = std::env::current_dir().unwrap_or_else(|_| ".".into()).into_os_string().into_vec();
-    // tmux expands formats in the directory.
-    let here: Vec<u8> = here.iter().flat_map(|&b| if b == b'#' { vec![b, b] } else { vec![b] }).collect();
+    let here = in_format(&here);
     let mut tmux = Command::new("tmux");
     tmux.arg("display-popup").arg("-E").args(placement(popup));
     tmux.arg("-d").arg(OsStr::from_bytes(&here)).args(["sh", "-c"]).arg(line);
@@ -235,6 +322,44 @@ mod tests {
         assert_eq!(place("bottom,30%,border-native"), "-xC -y9999 -w100% -h30%");
         assert_eq!(place("left,40"), "-x0 -yC -w40 -h100% -B");
         assert_eq!(place("right,40,10"), "-xR -yC -w40 -h10 -B");
+    }
+
+    #[test]
+    fn layouts_of_fzf_tmux() {
+        // What fzf-tmux 0.76.0 hands to tmux, for popups to the letter.
+        let translate = |line: &str| {
+            let mut args = ["--fzf-tmux"].into_iter().chain(line.split_whitespace()).map(OsString::from).collect();
+            let popup = like_fzf_tmux(&mut args).unwrap().unwrap();
+            let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap()).collect();
+            [placement(&popup).join(" ").trim_end_matches(" -B"), &args.join(" ")].join(" | ")
+        };
+        assert_eq!(translate(""), "-xC -y9999 -w100% -h50% | ");
+        assert_eq!(translate("-d40% -- -m"), "-xC -y9999 -w100% -h40% | -m");
+        assert_eq!(translate("-d 15 -- -p a -- b"), "-xC -y9999 -w100% -h15 | -p a -- b");
+        assert_eq!(translate("-u 30% --"), "-xC -y0 -w100% -h30% | ");
+        assert_eq!(translate("-l 30 --"), "-x0 -yC -w30 -h100% | ");
+        assert_eq!(translate("-r --reverse -- -q -d"), "-xR -yC -w50% -h100% | --reverse -q -d");
+        assert_eq!(translate("-p"), "-xC -yC -w50% -h50% | ");
+        assert_eq!(translate("-p 80% --"), "-xC -yC -w80% -h80% | ");
+        assert_eq!(translate("-p80%,60 --"), "-xC -yC -w80% -h60 | ");
+        assert_eq!(translate("-w 62% -h 38% -m"), "-xC -yC -w62% -h38% | -m");
+        assert_eq!(translate("-h 38% -xR -y S --"), "-xR -yS -w50% -h38% | ");
+        assert_eq!(translate("-p -x 3 -y0 --"), "-x3 -y0 -w50% -h50% | ");
+        // The last one decides, but adds to a popup.
+        assert_eq!(translate("-p 80% -d --"), "-xC -y9999 -w100% -h50% | ");
+        assert_eq!(translate("-l 20 -x 5 -p 90%,70% --"), "-x5 -yC -w90% -h70% | ");
+        // Not a size, as in FZF_TMUX_HEIGHT=~40%.
+        assert_eq!(translate("-d~40% --"), "-xC -y9999 -w100% -h50% | ");
+
+        let mut args = vec!["--fzf-tmux".into(), "-p%".into()];
+        assert!(like_fzf_tmux(&mut args).is_err_and(|e| e.contains("invalid popup option")));
+        let mut args = vec!["-d".into(), "--fzf-tmux".into()];
+        assert_eq!((like_fzf_tmux(&mut args), args.len()), (Ok(None), 2));
+    }
+
+    #[test]
+    fn directories_that_mean_something_to_tmux() {
+        assert_eq!(in_format(b"/a;/#(b)#;"), b"/a;/##(b)##\\;");
     }
 
     #[test]

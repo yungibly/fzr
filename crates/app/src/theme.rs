@@ -4,11 +4,11 @@ use core::ops::{Index, IndexMut};
 use fzr_core::{Attr, Color, Style};
 
 /// Attribute bits beyond those of [`Attr`].
-pub const REGULAR: u16 = 1 << 8;
+pub const REGULAR: u16 = 1 << 11;
 /// Bold set by the program, which `regular` does not remove.
-const BOLD_FORCE: u16 = 1 << 10;
+const BOLD_FORCE: u16 = 1 << 12;
 /// Ignore the colours of `--ansi` input here.
-pub const STRIP: u16 = 1 << 12;
+pub const STRIP: u16 = 1 << 13;
 
 const BOLD: u16 = Attr::BOLD.0;
 const DIM: u16 = Attr::DIM.0;
@@ -16,7 +16,12 @@ const UNDERLINE: u16 = Attr::UNDERLINE.0;
 const REVERSE: u16 = Attr::REVERSE.0;
 
 pub fn merge_attr(a: u16, b: u16) -> u16 {
-    if b & REGULAR != 0 { (b & !REGULAR) | (a & BOLD_FORCE) } else { (a & !REGULAR) | b }
+    if b & REGULAR != 0 {
+        return (b & !REGULAR) | (a & BOLD_FORCE);
+    }
+    // One kind of underline replaces another.
+    let replaced = if b & UNDERLINE != 0 { Attr::UNDERLINE_STYLE.0 } else { 0 };
+    (a & !REGULAR & !replaced) | b
 }
 
 /// One theme entry. `None` and 0 mean "not specified".
@@ -224,13 +229,13 @@ pub fn parse(theme: &mut Theme, spec: &str) -> Result<Option<Theme>, String> {
         let (name, values) = part.split_once(':').ok_or_else(invalid)?;
         let tint = &mut theme[slot(name).ok_or_else(invalid)?];
         for value in values.split(':') {
-            apply(tint, value).ok_or_else(invalid)??;
+            apply(tint, value).ok_or_else(invalid)?;
         }
     }
     Ok(base)
 }
 
-fn apply(tint: &mut Tint, value: &str) -> Option<Result<(), String>> {
+fn apply(tint: &mut Tint, value: &str) -> Option<()> {
     let named = [
         "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "bright-black", "bright-red",
         "bright-green", "bright-yellow", "bright-blue", "bright-magenta", "bright-cyan", "bright-white",
@@ -249,9 +254,10 @@ fn apply(tint: &mut Tint, value: &str) -> Option<Result<(), String>> {
         "reverse" => REVERSE,
         "strikethrough" => Attr::STRIKE.0,
         "strip" => STRIP,
-        "underline-double" | "underline-curly" | "underline-dotted" | "underline-dashed" => {
-            return Some(Err(format!("--color: {value} is not supported (use underline)")));
-        }
+        "underline-double" => UNDERLINE | Attr::UNDERLINE_DOUBLE.0,
+        "underline-curly" => UNDERLINE | Attr::UNDERLINE_CURLY.0,
+        "underline-dotted" => UNDERLINE | Attr::UNDERLINE_DOTTED.0,
+        "underline-dashed" => UNDERLINE | Attr::UNDERLINE_DASHED.0,
         _ => {
             tint.color = Some(if let Some(i) = named.iter().position(|n| *n == value) {
                 Color::Indexed(i as u8)
@@ -270,7 +276,7 @@ fn apply(tint: &mut Tint, value: &str) -> Option<Result<(), String>> {
         }
     };
     tint.attr |= attr;
-    Some(Ok(()))
+    Some(())
 }
 
 /// Foreground, background and attributes of one kind of text. Parts that are
@@ -292,7 +298,7 @@ impl Pair {
         Style {
             fg: self.fg.unwrap_or_default(),
             bg: self.bg.unwrap_or_default(),
-            attr: Attr((self.attr & 0x7f) | bold),
+            attr: Attr((self.attr & (0x7f | Attr::UNDERLINE_STYLE.0)) | bold),
         }
     }
     pub fn with_attr(self, attr: u16) -> Pair {
@@ -550,9 +556,23 @@ mod tests {
         parse(&mut t, "fg:231,bg:232 hl+:bold:#ff0010").unwrap();
         assert_eq!(t[Slot::Fg], Tint::index(231));
         assert_eq!(t[Slot::CurrentMatch], Tint { color: Some(Color::Rgb(255, 0, 16)), attr: BOLD });
-        for bad in ["fg", "nope:1", "fg:256", "fg:#12345", "fg:#+12345", "fg:-2", "fg:mauve", "hl:underline-curly"] {
+        for bad in ["fg", "nope:1", "fg:256", "fg:#12345", "fg:#+12345", "fg:-2", "fg:mauve", "hl:underline-wavy"] {
             assert!(parse(&mut t, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn kinds_of_underline() {
+        let p = build("fg:underline-curly,fg+:underline-dashed,hl:underline-double");
+        assert_eq!(p.normal.style().attr, Attr::UNDERLINE | Attr::UNDERLINE_CURLY);
+        assert_eq!(p.current.style().attr, Attr::UNDERLINE | Attr::UNDERLINE_DASHED | Attr::BOLD);
+        // Not the union of the two, which would be a third kind.
+        assert_eq!(p.normal.merge(p.matched).style().attr, Attr::UNDERLINE | Attr::UNDERLINE_DOUBLE);
+        assert_eq!(p.normal.with_attr(UNDERLINE).style().attr, Attr::UNDERLINE);
+        assert_eq!(p.normal.with_attr(BOLD).style().attr, Attr::UNDERLINE | Attr::UNDERLINE_CURLY | Attr::BOLD);
+        // From the input, where it used to mean `regular`.
+        let curly = Pair::of(Style { attr: Attr::UNDERLINE | Attr::UNDERLINE_CURLY, ..Style::default() });
+        assert_eq!(p.current.merge(curly).style().attr, Attr::UNDERLINE | Attr::UNDERLINE_CURLY | Attr::BOLD);
     }
 
     #[test]

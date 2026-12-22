@@ -71,6 +71,10 @@ function fzf_complete -w fzr -d 'fzf command completion and wildcard expansion s
 
   set -lx FZR_DEFAULT_OPTS_FILE ''
 
+  set -l -- fzf_cmd fzr
+  test "$FZF_TMUX" = 1
+  and set -- fzf_cmd fzr --fzf-tmux $FZF_TMUX_OPTS -d$FZF_TMUX_HEIGHT --
+
   set -l result
 
   # Get the completion list from stdin when it's not a tty
@@ -80,11 +84,11 @@ function fzf_complete -w fzr -d 'fzf command completion and wildcard expansion s
     or set -- custom_post_func _fzf_complete_$cmd[1]_post
 
     if functions -q $custom_post_func
-      fzr | $custom_post_func $cmd | while read -l r; set -a -- result $r; end
+      $fzf_cmd | $custom_post_func $cmd | while read -l r; set -a -- result $r; end
     else if string match -q -- '*--print0*' "$FZR_DEFAULT_OPTS"
-      fzr | while read -lz r; set -a -- result $r; end
+      $fzf_cmd | while read -lz r; set -a -- result $r; end
     else
-      fzr | while read -l r; set -a -- result $r; end
+      $fzf_cmd | while read -l r; set -a -- result $r; end
     end
 
   # Wildcard expansion
@@ -95,7 +99,7 @@ function fzf_complete -w fzr -d 'fzf command completion and wildcard expansion s
       'test -d "$i"; and string match -qv -- "*/" $i; and set -- i $i/;' \
       'string join0 -- $i; end'
 
-    set -- result (string escape -n -- (fzr --read0 --print0 --scheme=path --no-multi-line | string split0))
+    set -- result (string escape -n -- ($fzf_cmd --read0 --print0 --scheme=path --no-multi-line | string split0))
 
   # Command completion
   else
@@ -132,7 +136,7 @@ function fzf_complete -w fzr -d 'fzf command completion and wildcard expansion s
       end
       set -- tabstop (math $tabstop + 4)
 
-      set -- result (string collect -- $list | fzr --delimiter="\t" --tabstop=$tabstop --wrap-sign=\t"↳ " --accept-nth=1)
+      set -- result (string collect -- $list | $fzf_cmd --delimiter="\t" --tabstop=$tabstop --wrap-sign=\t"↳ " --accept-nth=1)
     end
   end
 
