@@ -7,6 +7,7 @@ use fzr_core::Pool;
 use rustix::fs::CWD;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 #[derive(Default)]
 pub struct Index {
@@ -87,6 +88,10 @@ impl<'a> Input<'a> {
 
 /// Names longer than this do not occur; refusing them keeps lengths small.
 const MAX_NAME: usize = 1 << 20;
+/// Version 4 leaves out what a name shares with the one before. All names
+/// together may be this many times larger than the file, enough for an average
+/// of 1000 bytes. A forged file could ask for thousands of times its size.
+const MAX_GROWTH: usize = 16;
 
 impl Index {
     /// None if the index cannot be understood. A missing index is empty.
@@ -106,7 +111,8 @@ impl Index {
                 let base = git_dir.join(format!("sharedindex.{name}"));
                 let (base, _) = Index::parse(read(&base, pool)?, hash_len)?;
                 let (deleted, replaced) = if link.at < link.b.len() {
-                    (bitmap(&mut link)?, bitmap(&mut link)?)
+                    let n = base.entries.len();
+                    (bitmap(&mut link, n)?, bitmap(&mut link, n)?)
                 } else {
                     Default::default()
                 };
@@ -119,7 +125,7 @@ impl Index {
                 name(a) == name(b)
             });
         }
-        Some(index)
+        index.is_sorted(pool).then_some(index)
     }
 
     /// Returns the entries as they come and the contents of the split
@@ -162,6 +168,9 @@ impl Index {
                 }
                 let keep = last.start..last.end - strip.min(last.len());
                 off = names.len();
+                if names.len() + keep.len() > MAX_GROWTH * data.len() {
+                    return None;
+                }
                 names.extend_from_within(keep);
                 let rest = &data[f.at..];
                 let n = rest.iter().take(MAX_NAME).position(|&b| b == 0)?;
@@ -232,7 +241,22 @@ impl Index {
         for &a in added {
             push(&self, a, a.kind());
         }
-        Some(out)
+        u32::try_from(out.data.len()).is_ok().then_some(out)
+    }
+
+    /// All that looks for an entry or a directory relies on the order.
+    fn is_sorted(&self, pool: &Pool) -> bool {
+        const PIECE: usize = 1 << 14;
+        let sorted = AtomicBool::new(true);
+        pool.run(self.entries.len().div_ceil(PIECE), |_, i| {
+            let from = &self.entries[i * PIECE..];
+            // Each piece takes a look at the first entry of the next.
+            let piece = &from[..from.len().min(PIECE + 1)];
+            if !piece.is_sorted_by(|&a, &b| self.name_of(a) < self.name_of(b)) {
+                sorted.store(false, Relaxed);
+            }
+        });
+        sorted.into_inner()
     }
 
     fn name_of(&self, e: Entry) -> &[u8] {
@@ -301,9 +325,12 @@ fn read(path: &Path, pool: &Pool) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// Decodes an EWAH-compressed bitmap.
-fn bitmap(f: &mut Input) -> Option<Vec<u64>> {
+/// Decodes an EWAH-compressed bitmap that says something about `n` entries.
+fn bitmap(f: &mut Input, n: usize) -> Option<Vec<u64>> {
     let bits = f.u32()? as usize;
+    if bits.div_ceil(64) > n.div_ceil(64) {
+        return None;
+    }
     let words = f.u32()? as usize;
     let mut raw = Input { b: f.take(words.checked_mul(8)?)?, at: 0 };
     f.u32()?;
@@ -397,6 +424,24 @@ mod tests {
                 let _ = Index::parse(bad, 20);
             }
         }
-        assert!(bitmap(&mut Input { b: &[0xff; 64], at: 0 }).is_none());
+        assert!(bitmap(&mut Input { b: &[0xff; 64], at: 0 }, usize::MAX).is_none());
+    }
+
+    /// Files of a few hundred kilobytes that ask for hundreds of megabytes.
+    #[test]
+    fn forged_files_do_not_fill_the_memory() {
+        let entry = |strip: u8, rest: &[u8]| [&[0; 40 + 20 + 2], &[strip][..], rest, &[0]].concat();
+        let mut file = [&b"DIRC\0\0\0\x04"[..], &3001u32.to_be_bytes()].concat();
+        file.extend(entry(0, &[b'a'; 100_000]));
+        (0..3000).for_each(|_| file.extend(entry(0, b"a")));
+        file.extend([0; 20]);
+        assert!(Index::parse(file, 20).is_none());
+
+        let words = |run: u64| (run << 1 | 1).to_be_bytes();
+        let map = |bits: u32, run| [&bits.to_be_bytes()[..], &[0, 0, 0, 1], &words(run), &[0; 4]].concat();
+        let decode = |b: &[u8], n| bitmap(&mut Input { b, at: 0 }, n);
+        assert_eq!(decode(&map(100, 2), 100), Some(vec![!0; 2]));
+        assert_eq!(decode(&map(128, 2), 100), Some(vec![!0; 2]));
+        assert_eq!(decode(&map(u32::MAX, u32::MAX as u64 / 64), 100), None);
     }
 }

@@ -1,7 +1,7 @@
 //! What is known about a tree before it is walked: the directories, and the
 //! items that were published for them.
 use crate::Filter;
-use crate::hash::hash;
+use crate::hash::Key;
 use crate::index::{EntryKind, Index};
 use fzr_core::{Chunk, ChunkBuilder, ItemSpan, PAD, Pool, Store};
 use std::ops::Range;
@@ -268,20 +268,25 @@ impl Publisher<'_> {
 }
 
 /// Finds entries of one directory by name.
-#[derive(Default)]
 pub struct Names {
+    /// Secret, so that nobody can fill a directory with names that all end up
+    /// in the same place.
+    key: Key,
     /// Open addressing, a power of two long: part of the hash, and 1 + the
     /// entry's number.
     slots: Vec<(u32, u32)>,
 }
 
 impl Names {
+    pub fn new() -> Names {
+        Names { key: Key::secret(), slots: Vec::new() }
+    }
     pub fn reset(&mut self, len: usize) {
         self.slots.clear();
         self.slots.resize((len * 2).next_power_of_two().max(4), (0, 0));
     }
     pub fn insert(&mut self, name: &[u8], number: usize) {
-        let h = hash(name);
+        let h = self.key.hash(name);
         let mask = self.slots.len() - 1;
         let mut at = h as usize & mask;
         while self.slots[at].1 != 0 {
@@ -291,7 +296,7 @@ impl Names {
     }
     /// The entry with this name for which `is` holds.
     pub fn find(&self, name: &[u8], is: impl Fn(usize) -> bool) -> Option<usize> {
-        let h = hash(name);
+        let h = self.key.hash(name);
         let mask = self.slots.len() - 1;
         let mut at = h as usize & mask;
         loop {
@@ -303,6 +308,26 @@ impl Names {
                 return Some(number as usize - 1);
             }
             at = (at + 1) & mask;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::made_up_names;
+    use std::collections::HashSet;
+
+    /// A directory of 200,000 such names took two minutes to look through.
+    #[test]
+    fn made_up_names_do_not_collide() {
+        for made_up in made_up_names(1000) {
+            let mut names = Names::new();
+            names.reset(made_up.len());
+            made_up.iter().enumerate().for_each(|(i, n)| names.insert(n, i));
+            let parts: HashSet<u32> = names.slots.iter().map(|s| s.0).collect();
+            assert!(parts.len() > 990, "{} of {:?}", parts.len(), made_up[0]);
+            assert_eq!(names.find(&made_up[7], |i| i == 7), Some(7));
         }
     }
 }
