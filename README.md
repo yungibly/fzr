@@ -108,6 +108,7 @@ The same searches on other machines, from a key press to the screen:
 | | fzf | fzr |
 | --- | --- | --- |
 | ARM server, Neoverse N2, 4 cores | 81 to 504 ms | 9 to 25 ms |
+| Mac, Apple M1, 3 cores of a shared machine | 121 to 827 ms | 20 to 42 ms |
 
 ## Licence
 
