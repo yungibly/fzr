@@ -513,6 +513,12 @@ unsafe fn sift_ways<L: Lanes, const WAYS: usize>(e: &Sieve, text: *const u8, b: 
 /// Buffers for `match_long` and `score_long`: one vector per column.
 #[repr(C, align(64))]
 pub struct Columns {
+    /// First column where a lane can use each row: where the row matches if all
+    /// characters are matched as early as possible.
+    from: [u8; 64],
+    /// The bytes that `Decode` takes.
+    cur: Column,
+    prev: Column,
     code: Column,
     /// Characters between this column and the one before.
     skipped: Column,
@@ -539,6 +545,9 @@ impl Default for Columns {
     fn default() -> Self {
         let z = [[0; 64]; MAX_COLS + 1];
         Columns {
+            from: [0; 64],
+            cur: z,
+            prev: z,
             code: z,
             skipped: z,
             near: z,
@@ -560,9 +569,10 @@ unsafe fn put<L: Lanes>(c: &mut Column, x: usize, v: L::V) {
     L::store(c.get_unchecked_mut(x).as_mut_ptr(), v)
 }
 
-/// Finds the lanes that have the pattern's characters in order.
+/// Finds the lanes that have the pattern's characters in order. `score_long`
+/// needs what this leaves in `t` if `KEEP` is set.
 #[inline(always)]
-pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
+pub unsafe fn match_long<L: Lanes, D: Decode<L>, const KEEP: bool>(
     d: &D,
     o: &Order,
     text: Text,
@@ -570,17 +580,29 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
     t: &mut Columns,
 ) -> u64 {
     let w = Widths::<L>::new(b);
-    // Characters matched so far.
-    let mut done = L::splat(0);
+    // Characters matched so far, and the most in any lane.
+    let (mut done, mut most) = (L::splat(0), 0);
     for part in 0..w.most.div_ceil(16) {
         let n = (w.most - 16 * part).min(16);
-        let (_, cur) = Columns16::<L>::first_chars::<D>(text, b, part, n);
+        let (prev, cur) = Columns16::<L>::first_chars::<D>(text, b, part, n);
         for x in 0..n {
             let at = 16 * part + x;
             let c = w.within(at, d.code(cur[x]));
-            put::<L>(&mut t.code, at, c);
             // As in `sift`, too many do no harm.
             done = L::count(done, c, L::lookup64(&o.forth, o.rows, done));
+            if KEEP {
+                put::<L>(&mut t.cur, at, cur[x]);
+                if D::PAIRS {
+                    put::<L>(&mut t.prev, at, prev[x]);
+                }
+                put::<L>(&mut t.code, at, c);
+                // The CPU guesses this right more often than not, and need not
+                // wait for the count then.
+                if most < o.rows && L::any(L::gt(done, L::splat(most as u8))) {
+                    t.from[most & 63] = at as u8;
+                    most += 1;
+                }
+            }
         }
     }
     L::bits(L::ge(done, L::splat(o.rows as u8)))
@@ -668,39 +690,42 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
 ) {
     let m = o.rows;
     let w = Widths::<L>::new(b);
-    // The first and last column where a lane can use each row: where the
-    // row matches if all characters are matched as early, and as late, as
-    // possible.
-    let (mut from, mut to) = ([0u8; 64], [0u8; 64]);
+    // The end of the columns where a lane can use each row: where the row
+    // matches if all characters are matched as late as possible.
+    let mut to = [0u8; 64];
     let (mut n, mut done) = (L::splat(0), 0);
-    for x in 0..w.most {
-        n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.forth, m, n));
-        from[done & 63] = x as u8;
-        done += (L::any(L::ge(n, L::splat(done as u8 + 1))) && done < m) as usize;
-    }
-    debug_assert!(done == m);
-    (n, done) = (L::splat(0), 0);
     for x in (0..w.most).rev() {
         n = L::count(n, get::<L>(&t.code, x), L::lookup64(&o.back, m, n));
-        to[(m + 63 - done) & 63] = x as u8 + 1;
-        done += (L::any(L::ge(n, L::splat(done as u8 + 1))) && done < m) as usize;
+        if done < m && L::any(L::gt(n, L::splat(done as u8))) {
+            done += 1;
+            to[(m - done) & 63] = x as u8 + 1;
+        }
     }
+    debug_assert!(done == m);
+    let from = t.from;
 
     let one = L::splat(1);
     let strong_of = strong_table::<L>(RUN1);
     let mut before = w.off;
     for part in 0..w.most.div_ceil(16) {
         let n = (w.most - 16 * part).min(16);
-        let c = Columns16::<L>::new::<D>(text, b, part, n);
+        let from = text.pos.add(16 * part);
+        let pos = if n <= 8 {
+            transpose::<L, 1, false>(from, b.starts.as_ptr())
+        } else {
+            transpose::<L, 1, true>(from, b.starts.as_ptr())
+        };
         for x in 0..n {
             let at = 16 * part + x;
-            let mut bonus = d.bonus(c.cur[x], c.prev[x]);
+            let cur = get::<L>(&t.cur, at);
+            let prev = if D::PAIRS { get::<L>(&t.prev, at) } else { cur };
+            let mut bonus = d.bonus(cur, prev);
             if at == 0 {
-                let start = L::eq(before, c.pos[0]);
-                bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
+                let start = L::eq(before, pos[0]);
+                bonus = L::select(start, d.bonus_at_start(cur), bonus);
             }
-            let skipped = L::sub(L::sub(c.pos[x], before), one);
-            before = c.pos[x];
+            let skipped = L::sub(L::sub(pos[x], before), one);
+            before = pos[x];
             let near = L::eq(skipped, L::splat(0));
             let gain = L::add(bonus, L::splat(RUN1 - 2));
             let gain_near = L::add(bonus, L::splat(RUN1));

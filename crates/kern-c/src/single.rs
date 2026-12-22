@@ -28,11 +28,12 @@ pub struct Single<L: Lanes> {
     sets: [u8; 4],
     /// All occurrences are strong.
     pub all_strong: bool,
-    /// Scores of a strong one after each character, and at an item's start.
-    after: [u8; 256],
+    /// Scores of a strong one after each character, and then as many zeros.
+    after: [u8; 512],
+    /// Score at an item's start.
     at_start: u8,
-    better: u8,
-    least: u8,
+    /// Scores if there is no occurrence, a weak one, or a `BETTER` one.
+    weak: [u8; 3],
 }
 
 /// 64 characters of text.
@@ -46,8 +47,8 @@ struct Block {
 #[derive(Default)]
 pub struct Blocks(Vec<Block>);
 impl Blocks {
-    /// Position of the first occurrence of a kind from `from` on, or the
-    /// highest number.
+    /// Position of the first occurrence of a kind from `from` on, or the end of
+    /// the last block.
     ///
     /// # Safety
     /// `from` must be in one of the blocks, or right behind the last.
@@ -126,10 +127,9 @@ impl<L: Lanes> Single<L> {
             pair: [table::<L>(&low), table::<L>(&high)],
             sets: bits,
             all_strong: weak().next().is_none(),
-            after: std::array::from_fn(|b| score(bonus(class(b as u8), c))),
+            after: std::array::from_fn(|b| if b < 256 { score(bonus(class(b as u8), c)) } else { 0 }),
             at_start: score(bonus(initial, c)),
-            better: score(better),
-            least: score(least),
+            weak: [0, score(least), score(better)],
         })
     }
 
@@ -226,7 +226,7 @@ impl<L: Lanes> Single<L> {
                 (strong, better) = (to_strong >> 63, to_better >> 63);
             }
         }
-        let mut next = [u32::MAX; 3];
+        let mut next = [64 * count as u32; 3];
         for i in [count + 1, count] {
             b.add(i).write(Block { at: [0; 3], next });
         }
@@ -239,27 +239,32 @@ impl<L: Lanes> Single<L> {
             (*b.add(i)).next = next;
         }
 
+        // All bits of `a < b`. Compilers make jumps of comparisons that lead to
+        // a choice, and the CPU would guess half of these wrong.
+        let below = |a: usize, b: usize| (a as isize).wrapping_sub(b as isize) >> (isize::BITS - 1);
         let mut n = out.len();
         let to = out.as_mut_ptr();
         for (i, s) in items.iter().enumerate() {
             let at = s.off as usize - from;
             let end = at + s.len as usize;
             let any = blocks.next(ANY, at);
+            let has = below(any, end);
             let (strong, mut score);
             if ALL_STRONG {
                 (strong, score) = (any, 0);
             } else {
                 strong = blocks.next(STRONG, at + 1);
-                let better = blocks.next(BETTER, at + 1);
-                score = select_unpredictable(any < end, self.least, 0);
-                score = select_unpredictable(better < end, self.better, score);
+                let better = below(blocks.next(BETTER, at + 1), end);
+                score = self.weak[((has as usize) & 1) + (better as usize & 1)] as isize;
             }
-            // `end` is behind an item, but the first may be empty.
-            let prev = *text.get_unchecked((from + strong.min(end)).saturating_sub(1));
-            score = select_unpredictable(strong < end, self.after[prev as usize], score);
-            score = select_unpredictable((any == at) & (at < end), self.at_start, score);
+            // Blocks can be read to their end. A strong one has the higher score.
+            let prev = *text.as_ptr().add((from + strong).saturating_sub(1)) as usize;
+            let none = below(strong, end) as usize & 256 ^ 256;
+            score = score.max(self.after[prev | none] as isize);
+            let start = !below(at, any) & below(at, end);
+            score ^= (score ^ self.at_start as isize) & start;
             to.add(n).write(Hit { item: (base + i) as u32, score: score as u16 });
-            n += (bits & 1) as usize & (score != 0) as usize;
+            n += bits as usize & has as usize & 1;
             bits >>= 1;
         }
         out.set_len(n);

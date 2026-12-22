@@ -10,6 +10,13 @@ pub struct Items<'a> {
 }
 
 impl<'a> Items<'a> {
+    /// The first 64 bytes, with one more before them.
+    #[inline(always)]
+    pub fn head(self, before: u8) -> [u8; 65] {
+        let mut head = [before; 65];
+        head[1..].copy_from_slice(&self.text[..64]);
+        head
+    }
     /// The number of blocks of 64 bytes that cover the text.
     #[inline(always)]
     pub fn blocks(self) -> usize {

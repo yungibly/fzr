@@ -1,5 +1,5 @@
 //! Items or patterns too long for the other modules, one item at a time, and
-//! fzf's V1 algorithm.
+//! fzf's V1 algorithm, ported from `FuzzyMatchV1` in its `src/algo/algo.go`.
 use crate::cell::{self, Cell, Gap};
 use crate::plan::Plan;
 use crate::simd::Simd;

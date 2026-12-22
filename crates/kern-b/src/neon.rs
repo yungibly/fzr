@@ -1,4 +1,6 @@
-use crate::simd::{Aligned, HIGH, Sets, Simd};
+//! NEON, which every aarch64 CPU this is built for has.
+use crate::lanes::{Out, Tables};
+use crate::simd::{Aligned, HIGH, PLACES, Sets, Simd};
 use std::arch::aarch64::*;
 
 #[derive(Clone, Copy)]
@@ -8,6 +10,7 @@ type Block = [uint8x16_t; 4];
 
 static WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
+// SAFETY (both): there is NEON, and the caller promises a valid pointer.
 #[inline(always)]
 unsafe fn block(p: *const u8) -> Block {
     unsafe { [vld1q_u8(p), vld1q_u8(p.add(16)), vld1q_u8(p.add(32)), vld1q_u8(p.add(48))] }
@@ -24,8 +27,8 @@ unsafe fn bits(v: Block) -> u64 {
     }
 }
 
-// SAFETY (all blocks): every aarch64 CPU this is built for has NEON, and the
-// caller promises valid pointers for what is read and written.
+// SAFETY (all blocks): there is NEON, and the caller promises valid pointers
+// for what is read and written.
 impl Simd for Neon {
     #[inline(always)]
     unsafe fn find(p: *const u8, c: u8, letter: bool) -> u64 {
@@ -199,6 +202,50 @@ impl Simd for Neon {
             let sum = vpaddq_u8(sum, sum);
             let sum = vpaddq_u8(sum, sum);
             vgetq_lane_u16::<0>(vreinterpretq_u16_u8(vpaddq_u8(sum, sum))) as u64
+        }
+    }
+    #[inline(always)]
+    unsafe fn gather(p: *const u8, set: u64, at: u8, out: Out, mut n: usize) -> usize {
+        unsafe {
+            for k in 0..4 {
+                // Two halves of eight bytes, each with its own destination.
+                let (low, high) = ((set >> (k * 16)) as u8, (set >> (k * 16 + 8)) as u8);
+                let place = vcombine_u64(
+                    vld1_u64(&PLACES.0[low as usize]),
+                    vld1_u64(&PLACES.0[high as usize]),
+                );
+                let eight = vcombine_u8(vdup_n_u8(0), vdup_n_u8(8));
+                let place = vorrq_u8(vreinterpretq_u8_u64(place), eight);
+                let middle = n + PLACES.1[low as usize] as usize;
+                let p = p.add(k * 16);
+                let byte = vqtbl1q_u8(vld1q_u8(p), place);
+                let before = vqtbl1q_u8(vld1q_u8(p.sub(1)), place);
+                let place = vaddq_u8(place, vdupq_n_u8(at.wrapping_add(k as u8 * 16)));
+                for (out, v) in [(out.byte, byte), (out.before, before), (out.place, place)] {
+                    vst1_u8(out.add(n), vget_low_u8(v));
+                    vst1_u8(out.add(middle), vget_high_u8(v));
+                }
+                n = middle + PLACES.1[high as usize] as usize;
+            }
+        }
+        n
+    }
+    #[inline(always)]
+    unsafe fn encode(t: &Tables, n: usize, out: Out) {
+        unsafe {
+            let part = |t: &[u8], k: usize| vld1q_u8_x4(t[k * 64..][..64].as_ptr());
+            let look_up = |t: &[u8], i: uint8x16_t| {
+                let low = vqtbl4q_u8(part(t, 0), i);
+                vqtbx4q_u8(low, part(t, 1), veorq_u8(i, vdupq_n_u8(64)))
+            };
+            for e in (0..n).step_by(16) {
+                let now = look_up(&t.now.0, vld1q_u8(out.byte.add(e)));
+                let before = look_up(&t.before.0, vld1q_u8(out.before.add(e)));
+                let pair = vorrq_u8(before, vandq_u8(now, vdupq_n_u8(7)));
+                let rank = vqtbl4q_u8(part(&t.rank.0, 0), pair);
+                let code = vorrq_u8(rank, vandq_u8(now, vdupq_n_u8(0xf0)));
+                vst1q_u8(out.code.add(e), code);
+            }
         }
     }
 }

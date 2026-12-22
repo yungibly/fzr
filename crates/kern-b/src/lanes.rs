@@ -28,8 +28,6 @@ const NO_CHAR: u8 = 255;
 
 /// Lookup tables for one pattern. An event's code is a character number (or
 /// the next free one for none) times 16, plus the rank of its bonus.
-// Some fields are for AVX-512 alone.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub struct Tables {
     m: usize,
     /// The code for none.
@@ -38,13 +36,9 @@ pub struct Tables {
     /// The first and last character of the pattern, and whether they also
     /// match their upper case forms.
     edges: [(u8, bool); 2],
-    /// `grid[row[a] + b]` is the code of `b` after `a`, and `initial_row` the
-    /// row for the first byte of an item.
-    pub row: [u16; 256],
-    pub initial_row: usize,
-    pub grid: Box<[u8; 8 * 256]>,
-    /// The same in two steps: character number times 16, plus class; class
-    /// before times eight; and the rank of the bonus for both classes.
+    /// What makes up a code, by character: its number times 16, plus its class;
+    /// the class of the one before, times eight; and the rank of the bonus for
+    /// both classes.
     pub now: Aligned<128>,
     pub before: Aligned<128>,
     pub rank: Aligned<64>,
@@ -83,11 +77,6 @@ impl Tables {
             BONUS.iter().position(|&x| x == b).unwrap() as u8
         };
         let initial = plan.pattern.tables.initial;
-        let grid = (0..8 * 256).map(|i| match (i / 256, i % 256) {
-            (7, _) => none,
-            (_, b) if number[b] == NO_CHAR => none,
-            (before, b) => number[b] * 16 + rank(before, class[b]),
-        });
         let now =
             |b: usize| if number[b] == NO_CHAR { none + 7 } else { number[b] * 16 + class[b] };
         let by_bonus = |f: fn(u8) -> u8| repeat(|r| BONUS.get(r).map_or(0, |&b| f(b)));
@@ -102,9 +91,6 @@ impl Tables {
             none,
             chars: Sets::new(|_, b| number[b as usize] != NO_CHAR),
             edges: [0, m - 1].map(|i| (plan.pattern.bytes[i], plan.folds(plan.pattern.bytes[i]))),
-            row: class.map(|c| c as u16 * 256),
-            initial_row: initial as usize * 256,
-            grid: grid.collect::<Box<[u8]>>().try_into().unwrap(),
             now: Aligned(std::array::from_fn(now)),
             before: Aligned(std::array::from_fn(|b| class[b] * 8)),
             rank: Aligned(std::array::from_fn(|i| {
@@ -138,7 +124,7 @@ pub struct Buffers {
     code: Vec<u8>,
     dist: Vec<u8>,
     place: Vec<u8>,
-    /// Bytes of the events and before them, if `code` is made from them.
+    /// The events' bytes and those before them, which `code` is made of.
     byte: Vec<u8>,
     before: Vec<u8>,
     /// The number of events.
@@ -157,8 +143,6 @@ pub struct Buffers {
 }
 
 /// Where [`Simd::gather`] puts events.
-// Some fields are for AVX-512 alone.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct Out {
     pub code: *mut u8,
@@ -209,6 +193,7 @@ pub unsafe fn whole<S: Simd>(
     buf.blocks.clear();
     buf.blocks.reserve(blocks + 1);
     buf.first.resize(items.spans.len() + 1, 0);
+    let head = items.head(t.initial);
     // SAFETY: there is room for as many events as there are bytes, and the
     // items' positions are within the text.
     unsafe {
@@ -219,6 +204,7 @@ pub unsafe fn whole<S: Simd>(
         for b in 0..blocks {
             let p = items.text.as_ptr().add(b * 64);
             S::prefetch(p.wrapping_add(1024));
+            let p = if b == 0 { head.as_ptr().add(1) } else { p };
             let (start, end) = (*starts.add(b), *ends.add(b));
             // The bits from each start to the next end.
             let (d, b1) = end.overflowing_sub(start);
@@ -226,13 +212,10 @@ pub unsafe fn whole<S: Simd>(
             borrow = b1 | b2;
             let set = S::within(p, &t.chars)[0] & (d | end) | start;
             sets.add(b).write((set, n as u32));
-            // Nothing is before the first block, item or not.
-            S::gather(t, p, set, start | (b == 0) as u64, (b * 64) as u8, out, n);
-            n += set.count_ones() as usize;
+            n = S::gather(p, set, (b * 64) as u8, out, n);
         }
         sets.add(blocks).write((0, n as u32));
         buf.n = n;
-        S::encode(t, n, out);
         distances(buf);
         let (first, dist) = (buf.first.as_mut_ptr(), buf.dist.as_mut_ptr());
         for (i, s) in items.spans.iter().enumerate() {
@@ -240,7 +223,9 @@ pub unsafe fn whole<S: Simd>(
             let e = before + (set & !(!0 << (s.off % 64))).count_ones();
             *first.add(i) = e;
             *dist.add(e as usize) = START;
+            *out.before.add(e as usize) = t.initial;
         }
+        S::encode(t, n, out);
         *first.add(items.spans.len()) = n as u32;
         score::<S>(t, items.spans.len(), buf);
         for (w, (found, scores)) in found.iter_mut().zip(scores.chunks_exact_mut(64)).enumerate() {
@@ -257,19 +242,20 @@ pub unsafe fn whole<S: Simd>(
     }
 }
 
-/// Puts an item that matches on the list of those to score. It starts at `p`
-/// and has up to `MAX_LEN` bytes.
+/// Puts an item that matches on the list of those to score.
 ///
 /// # Safety
-/// The CPU must support `S`, and 64 bytes must be readable from every byte of
-/// the item on.
+/// The CPU must support `S`, `items` must be as described there, and `id` be
+/// the index of one with 1 to `MAX_LEN` bytes.
 #[inline(always)]
-pub unsafe fn add<S: Simd>(t: &Tables, id: u32, p: *const u8, len: usize, buf: &mut Buffers) {
+pub unsafe fn add<S: Simd>(t: &Tables, items: Items, id: u32, buf: &mut Buffers) {
     let out = buf.room(buf.n + 256);
     buf.added.push(id);
     buf.first.push(buf.n as u32);
     // SAFETY: there is room, and each block starts within the item.
     unsafe {
+        let span = *items.spans.get_unchecked(id as usize);
+        let (p, len) = (items.text.as_ptr().add(span.off as usize), span.len as usize);
         let words = len.div_ceil(64);
         let mut sets = [0; 4];
         let mut open = 0;
@@ -285,11 +271,19 @@ pub unsafe fn add<S: Simd>(t: &Tables, id: u32, p: *const u8, len: usize, buf: &
             let ends = S::find(q, t.edges[1].0, t.edges[1].1) & there;
             last = if ends != 0 { w * 64 + 63 - ends.leading_zeros() as usize } else { last };
         }
+        // `gather` needs a byte before each block.
+        let head;
+        let start = if span.off > 0 {
+            p
+        } else {
+            head = items.head(t.initial);
+            head.as_ptr().add(1)
+        };
         // and nothing behind the last row's last one.
         for w in 0..=last / 64 {
             let set = sets[w] & if w == last / 64 { !0 >> (63 - last % 64) } else { !0 };
-            S::gather(t, p.add(w * 64), set, (w == 0) as u64, w as u8 * 64, out, buf.n);
-            buf.n += set.count_ones() as usize;
+            let q = if w == 0 { start } else { p.add(w * 64) };
+            buf.n = S::gather(q, set, w as u8 * 64, out, buf.n);
         }
     }
 }
@@ -308,12 +302,13 @@ pub unsafe fn finish<S: Simd>(
     if !buf.added.is_empty() {
         let out = buf.room(buf.n);
         // SAFETY: all events have been written.
-        unsafe { S::encode(t, buf.n, out) };
-        // SAFETY: the same.
         unsafe { distances(buf) };
         for &e in &buf.first {
             buf.dist[e as usize] = START;
+            buf.before[e as usize] = t.initial;
         }
+        // SAFETY: the same.
+        unsafe { S::encode(t, buf.n, out) };
         buf.first.push(buf.n as u32);
         // SAFETY: the events are complete now.
         unsafe { score::<S>(t, buf.added.len(), buf) };

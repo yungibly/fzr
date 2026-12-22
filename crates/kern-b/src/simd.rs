@@ -13,9 +13,27 @@ pub fn repeat(f: impl Fn(usize) -> u8) -> Aligned<64> {
     Aligned(std::array::from_fn(|i| f(i % 16)))
 }
 
+/// The positions of the bits in a byte, one per byte, and their number.
+pub static PLACES: ([u64; 256], [u8; 256]) = {
+    let (mut places, mut counts) = ([0; 256], [0; 256]);
+    let mut i = 0;
+    while i < 256 {
+        let mut bit = 0;
+        while bit < 8 {
+            if i >> bit & 1 == 1 {
+                places[i] |= bit << (counts[i] * 8);
+                counts[i] += 1;
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    (places, counts)
+};
+
 /// A few sets of ASCII characters, to look bytes up in all of them at once.
 /// Bytes from 128 on may count as any other.
-// Some fields are for AVX-512 alone.
+// `flags` is for AVX-512 alone.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct Sets<const K: usize> {
@@ -153,40 +171,41 @@ pub trait Simd: Copy + 'static {
     /// The set of lanes as bits.
     unsafe fn lanes(m: Self::M) -> u64;
 
-    /// Writes the bytes in `set` of the block `p` to `out` as events number
-    /// `n` and up, with `p` being position `at`. Where `starts` has a bit, an
-    /// item starts. Up to 64 events more than there are may be written, and
-    /// up to 128 in total.
+    /// Appends the bytes in `set` of the block `p` to the `n` events in `out`,
+    /// and returns the new number, leaving `code` to `encode`. The block starts
+    /// at position `at`, and the byte before it must be readable. Up to 64
+    /// events more than there are may be written.
     #[inline(always)]
-    unsafe fn gather(
-        t: &Tables,
-        p: *const u8,
-        mut set: u64,
-        starts: u64,
-        at: u8,
-        out: Out,
-        mut n: usize,
-    ) {
+    unsafe fn gather(p: *const u8, mut set: u64, at: u8, out: Out, mut n: usize) -> usize {
         let end = n + set.count_ones() as usize;
         while n < end {
             // Doing a few too many is cheaper than a mispredicted branch.
-            for k in 0..4 {
+            for k in n..n + 4 {
                 let j = set.trailing_zeros() as usize & 63;
                 set &= set.wrapping_sub(1);
-                let first = starts >> j & 1 == 1;
-                // SAFETY: only an item's first byte may have none before it.
+                // SAFETY: the caller promises the block, the byte before and
+                // the room.
                 unsafe {
-                    let before = *p.wrapping_add(j).wrapping_sub(!first as usize);
-                    let row = if first { t.initial_row } else { t.row[before as usize] as usize };
-                    *out.code.add(n + k) = *t.grid.get_unchecked(row + *p.add(j) as usize);
-                    *out.place.add(n + k) = at.wrapping_add(j as u8);
+                    *out.byte.add(k) = *p.add(j);
+                    *out.before.add(k) = *p.add(j).sub(1);
+                    *out.place.add(k) = at.wrapping_add(j as u8);
                 }
             }
             n += 4;
         }
+        end
     }
 
-    /// Fills in the codes of the first `n` events, if `gather` left that.
+    /// Fills in the codes of the first `n` events, and up to 63 more.
     #[inline(always)]
-    unsafe fn encode(_t: &Tables, _n: usize, _out: Out) {}
+    unsafe fn encode(t: &Tables, n: usize, out: Out) {
+        for e in 0..n {
+            // SAFETY: there are `n` events.
+            unsafe {
+                let now = t.now.0[*out.byte.add(e) as usize & 127];
+                let before = t.before.0[*out.before.add(e) as usize & 127];
+                *out.code.add(e) = now & 0xf0 | t.rank.0[(before | now & 7) as usize & 63];
+            }
+        }
+    }
 }

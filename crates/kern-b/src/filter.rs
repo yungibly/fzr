@@ -27,8 +27,8 @@ pub struct Tables {
 #[derive(Clone, Copy, PartialEq)]
 enum Fold {
     No,
-    /// All characters are letters. Making any others lower case then does no
-    /// harm, unless it makes letters of them.
+    /// To lower case by setting a bit. That changes other bytes too, but makes
+    /// no letters of them, so it will do if the pattern is all letters.
     Letters,
     Yes,
 }

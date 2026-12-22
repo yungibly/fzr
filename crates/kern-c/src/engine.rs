@@ -82,7 +82,11 @@ macro_rules! engine {
             }
             #[target_feature(enable = $features)]
             unsafe fn match_long(&self, x: Text, b: Batch, t: &mut Columns) -> u64 {
-                match_long::<$lanes, _>(&self.codes, &self.order, x, b, t)
+                if self.rows > SHORT_ROWS {
+                    match_long::<$lanes, _, true>(&self.codes, &self.order, x, b, t)
+                } else {
+                    match_long::<$lanes, _, false>(&self.codes, &self.order, x, b, t)
+                }
             }
             #[target_feature(enable = $features)]
             unsafe fn long(&self, x: Text, b: Batch, t: &mut Columns, out: &mut [u8; 64]) {

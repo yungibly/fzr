@@ -223,9 +223,7 @@ impl Kernel {
                     );
                     if let Some(t) = tables {
                         for &i in &s.hits {
-                            let span = items.spans.get_unchecked(i as usize);
-                            let p = items.text.as_ptr().add(span.off as usize);
-                            lanes::add::<S>(t, i, p, span.len as usize, &mut s.lanes);
+                            lanes::add::<S>(t, items, i, &mut s.lanes);
                         }
                         lanes::finish::<S>(t, &mut s.lanes, |i, score| match score {
                             Some(score) => {
