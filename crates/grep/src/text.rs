@@ -315,6 +315,11 @@ impl<'a> Loader<'a> {
                 if let Some(p) = encoding.last_line_end(&self.text) {
                     break p;
                 }
+                // Nothing after it counts. Disk images may have gigabytes of
+                // them and no line end.
+                if encoding.has_nul(&self.text) {
+                    break self.text.len();
+                }
                 if self.text.len() >= MAX_LINE {
                     break self.text.len() & !1;
                 }
@@ -432,6 +437,14 @@ impl Encoding {
         out.into_bytes()
     }
 
+    /// Whether undecoded `text` has a NUL character.
+    fn has_nul(self, text: &[u8]) -> bool {
+        if self == Encoding::Utf8 {
+            return memchr::memchr(0, text).is_some();
+        }
+        text.chunks_exact(2).any(|b| b == [0, 0])
+    }
+
     /// Where the last complete line of undecoded `text` ends.
     fn last_line_end(self, text: &[u8]) -> Option<usize> {
         if self == Encoding::Utf8 {
@@ -452,4 +465,35 @@ fn cut_at_nul(text: &mut Vec<u8>, start: usize, head: bool) -> bool {
     };
     text.truncate(start + keep);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct One(std::path::PathBuf);
+    impl Paths for One {
+        fn path(&self, _: u32) -> Option<&[u8]> {
+            Some(self.0.as_os_str().as_bytes())
+        }
+    }
+
+    /// Files without a line end are read whole before they are searched, but
+    /// not to find out that they are binary.
+    #[test]
+    fn a_disk_image_is_not_read_to_its_end() {
+        let one = One(std::env::temp_dir().join(format!("fzr-grep-image-{}", std::process::id())));
+        let source = || Source { paths: &one, follow: false };
+        let (budget, ids, cancel) = (Arc::new(Budget::new(0)), AtomicUsize::new(0), Cancel::new());
+        for start in [&b""[..], b"\xff\xfe", b"\xfe\xffx"] {
+            std::fs::write(&one.0, start).unwrap();
+            // Takes no space on disk.
+            File::options().write(true).open(&one.0).unwrap().set_len(64 << 20).unwrap();
+            let mut loader = Loader::new(source(), &budget, &ids, &cancel);
+            assert_ne!(loader.add(0), Stamp::NONE);
+            assert!(loader.text.capacity() < 4 * UNIT, "{start:?}: {}", loader.text.capacity());
+            assert!(loader.finish().unwrap().is_empty());
+        }
+        std::fs::remove_file(&one.0).unwrap();
+    }
 }
