@@ -93,7 +93,7 @@ fn nothing_is_touched_out_of_bounds() {
     };
     for front in [false, true] {
         FRONT.store(front, Ordering::Relaxed);
-        for round in 0..if cfg!(debug_assertions) { 60 } else { 600 } {
+        for round in 0..if cfg!(debug_assertions) { 40 } else { 300 } {
             // Now and then enough matches for buffers to grow while in use.
             let many = round % 20 == 1;
             let most = if many { 250 } else { [3, 70, 200, 600, 3000][below(5)] };

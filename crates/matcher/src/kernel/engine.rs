@@ -953,6 +953,39 @@ impl<S: Simd> Task for Sift<'_, S> {
     }
 }
 
+// The ways to score a group are functions of their own. Without optimisation,
+// one that has all of them inlined needs more stack than a thread has.
+
+struct Single<'a, 'i, S, const LAST: bool>(&'a Input<'i>, PhantomData<S>);
+impl<S: Simd, const LAST: bool> Task for Single<'_, '_, S, LAST> {
+    type Out = [u16; MAX_LANES];
+    #[inline(always)]
+    unsafe fn run(self) -> [u16; MAX_LANES] {
+        // SAFETY: the caller vouches for S.
+        unsafe { single::<S, LAST>(self.0) }
+    }
+}
+
+struct Small<'a, 'i, S, const M: usize>(&'a Input<'i>, PhantomData<S>);
+impl<S: Simd, const M: usize> Task for Small<'_, '_, S, M> {
+    type Out = [u16; MAX_LANES];
+    #[inline(always)]
+    unsafe fn run(self) -> [u16; MAX_LANES] {
+        // SAFETY: the caller vouches for S.
+        unsafe { small::<S, M>(self.0) }
+    }
+}
+
+struct Banded<'a, 'i, S, H>(&'a Input<'i>, &'a Columns, &'a Band, PhantomData<(S, H)>);
+impl<S: Simd, H: Score<S>> Task for Banded<'_, '_, S, H> {
+    type Out = [u16; MAX_LANES];
+    #[inline(always)]
+    unsafe fn run(self) -> [u16; MAX_LANES] {
+        // SAFETY: the caller vouches for S.
+        unsafe { recurrence::<S, H>(self.0, self.1, self.2) }
+    }
+}
+
 /// Scores a group, or one vector of it. FRESH items may not match; if few do,
 /// those that do are left for another group.
 struct Process<'a, S, const FRESH: bool> {
@@ -975,17 +1008,17 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
             let m = i.plan.pattern.len();
             if m == 1 {
                 let scores = match i.plan.counts {
-                    Counts::Last => single::<S, true>(i),
-                    _ => single::<S, false>(i),
+                    Counts::Last => S::enter(Single::<S, true>(i, PhantomData)),
+                    _ => S::enter(Single::<S, false>(i, PhantomData)),
                 };
                 out.put::<S>(i, &scores);
                 return 0;
             }
             if m <= SMALL {
                 let scores = match m {
-                    2 => small::<S, 2>(i),
-                    3 => small::<S, 3>(i),
-                    _ => small::<S, 4>(i),
+                    2 => S::enter(Small::<S, 2>(i, PhantomData)),
+                    3 => S::enter(Small::<S, 3>(i, PhantomData)),
+                    _ => S::enter(Small::<S, 4>(i, PhantomData)),
                 };
                 if FRESH {
                     work.saw(S::LANES, S::nonzero(&scores) & i.lanes());
@@ -1008,9 +1041,10 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
             let lanes = S::load(lanes.0.as_ptr());
             let band = by_tables!(i.plan, band(i, &columns, lanes));
             let (mut scores, base) = if self.wide {
-                (recurrence::<S, Wide>(i, &columns, &band), 0)
+                (S::enter(Banded::<S, Wide>(i, &columns, &band, PhantomData)), 0)
             } else {
-                (recurrence::<S, Narrow>(i, &columns, &band), base(m - 1) as u16)
+                let task = Banded::<S, Narrow>(i, &columns, &band, PhantomData);
+                (S::enter(task), base(m - 1) as u16)
             };
             let g = &*i.group;
             for (l, score) in scores[..S::LANES.min(g.n - i.first)].iter_mut().enumerate() {
