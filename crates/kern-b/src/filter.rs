@@ -48,10 +48,21 @@ impl Tables {
     }
 }
 
-#[derive(Default)]
+/// The items of one length, waiting for a group to be complete.
+#[derive(Clone, Copy)]
+struct Bin {
+    ids: [u32; MOST],
+    n: usize,
+}
+
 pub struct Buffers {
-    /// The items by length, with room for all of them in each bin.
-    bins: Vec<u32>,
+    bins: Box<[Bin; BINS]>,
+}
+
+impl Default for Buffers {
+    fn default() -> Self {
+        Buffers { bins: Box::new([Bin { ids: [0; MOST], n: 0 }; BINS]) }
+    }
 }
 
 /// Appends those of `wanted` that match to `hits`, in any order. Those that
@@ -59,56 +70,75 @@ pub struct Buffers {
 ///
 /// # Safety
 /// The CPU must support `S`, `items` must be as described there, and `wanted`
-/// yield valid indices, not more than `count`.
+/// yield valid indices.
 #[inline(always)]
 pub unsafe fn run<S: Simd>(
-    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, count: usize, buf: &mut Buffers,
-    hits: &mut Vec<u32>, long: &mut Vec<u32>,
+    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, hits: &mut Vec<u32>,
+    long: &mut Vec<u32>,
 ) {
-    if buf.bins.len() < BINS * count {
-        buf.bins.resize(BINS * count, 0);
-    }
-    let bins = buf.bins.as_mut_ptr();
-    let mut used = [0; BINS];
-    for i in wanted {
-        // SAFETY: the index is valid, and no bin gets more than `count`.
-        unsafe {
-            let span = *items.spans.get_unchecked(i as usize);
-            let last = (span.len as usize).wrapping_sub(1);
-            if last >= MAX_LEN {
-                if span.len > 0 {
-                    long.push(i);
-                }
-                continue;
-            }
-            let p = items.text.as_ptr().add(span.off as usize);
-            S::prefetch(p);
-            S::prefetch(p.add(last));
-            let n = used.get_unchecked_mut(last / STEP);
-            bins.add(last / STEP * count + *n).write(i);
-            *n += 1;
-        }
-    }
-    // SAFETY: this moves each bin down to where the ones before it end, and
-    // the items there are valid.
+    // SAFETY: passed on.
     unsafe {
-        let mut n = 0;
-        for (b, &used) in used.iter().enumerate() {
-            std::ptr::copy(bins.add(b * count), bins.add(n), used);
-            n += used;
-        }
-        hits.reserve(n);
-        for ids in std::slice::from_raw_parts(bins, n).chunks(S::N * S::WAYS) {
-            match t.fold {
-                Fold::No => group::<S, 0>(t, items, ids, hits),
-                Fold::Letters => group::<S, 1>(t, items, ids, hits),
-                Fold::Yes => group::<S, 2>(t, items, ids, hits),
-            }
+        match t.fold {
+            Fold::No => sort::<S, 0>(t, items, wanted, buf, hits, long),
+            Fold::Letters => sort::<S, 1>(t, items, wanted, buf, hits, long),
+            Fold::Yes => sort::<S, 2>(t, items, wanted, buf, hits, long),
         }
     }
 }
 
-/// Does the same for up to `S::N * S::WAYS` items of 1 to `MAX_LEN` bytes.
+/// Puts items in bins, and has groups worked on as soon as they are complete.
+#[inline(always)]
+unsafe fn sort<S: Simd, const FOLD: u8>(
+    t: &Tables, items: Items, wanted: impl Iterator<Item = u32>, buf: &mut Buffers, hits: &mut Vec<u32>,
+    long: &mut Vec<u32>,
+) {
+    let size = S::N * S::WAYS;
+    for i in wanted {
+        // SAFETY: the index is valid.
+        let span = unsafe { *items.spans.get_unchecked(i as usize) };
+        let last = (span.len as usize).wrapping_sub(1);
+        if last >= MAX_LEN {
+            if span.len > 0 {
+                long.push(i);
+            }
+            continue;
+        }
+        let p = items.text.as_ptr().wrapping_add(span.off as usize);
+        S::prefetch(p);
+        S::prefetch(p.wrapping_add(last));
+        // SAFETY: `last` is below `MAX_LEN`, and `n` below `size`.
+        unsafe {
+            let bin = buf.bins.get_unchecked_mut(last / STEP);
+            *bin.ids.get_unchecked_mut(bin.n) = i;
+            bin.n += 1;
+            if bin.n == size {
+                bin.n = 0;
+                group::<S, FOLD>(t, items, &bin.ids[..size], hits);
+            }
+        }
+    }
+    // What is left shares groups with items of about the same length.
+    let mut ids = [0; MOST];
+    let mut n = 0;
+    for bin in buf.bins.iter_mut() {
+        for &i in &bin.ids[..std::mem::take(&mut bin.n)] {
+            ids[n] = i;
+            n += 1;
+            if n == size {
+                n = 0;
+                // SAFETY: passed on.
+                unsafe { group::<S, FOLD>(t, items, &ids[..size], hits) };
+            }
+        }
+    }
+    if n > 0 {
+        // SAFETY: passed on.
+        unsafe { group::<S, FOLD>(t, items, &ids[..n], hits) };
+    }
+}
+
+/// Appends those that match of up to `S::N * S::WAYS` items of 1 to `MAX_LEN`
+/// bytes. `FOLD` is `t.fold` as a number.
 #[inline(always)]
 unsafe fn group<S: Simd, const FOLD: u8>(t: &Tables, items: Items, ids: &[u32], hits: &mut Vec<u32>) {
     const { assert!(S::N * S::WAYS <= MOST && MOST / 16 <= 8) };
@@ -162,6 +192,7 @@ unsafe fn group<S: Simd, const FOLD: u8>(t: &Tables, items: Items, ids: &[u32], 
                 }
             }
         }
+        hits.reserve(ids.len());
         let mut n = hits.len();
         for w in 0..S::WAYS {
             let mut set = S::lanes(S::eq(found[w], S::splat(t.rows as u8)));

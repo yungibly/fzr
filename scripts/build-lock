@@ -1,5 +1,6 @@
 #!/bin/sh
 # Runs a build or test. Any number run together, but never during a benchmark.
+# What the command leaves running does not keep the lock.
 d=${TMPDIR:-/tmp}/fzr-locks; mkdir -p "$d"
 flock "$d/gate" true
-exec flock -s "$d/cpu" "$@"
+exec flock -o -s "$d/cpu" "$@"

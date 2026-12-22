@@ -202,7 +202,7 @@ impl Kernel {
                 }
                 Engine::Multi(f, tables) => {
                     s.hits.clear();
-                    filter::run::<S>(f, items, each(&s.wanted), count, &mut s.filter, &mut s.hits, &mut s.long);
+                    filter::run::<S>(f, items, each(&s.wanted), &mut s.filter, &mut s.hits, &mut s.long);
                     if let Some(t) = tables {
                         for &i in &s.hits {
                             let span = items.spans.get_unchecked(i as usize);

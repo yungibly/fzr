@@ -2,21 +2,16 @@
 // See `lanes`: a caller vouches for the CPU and the pointers, and there is
 // nothing to add in each function.
 #![allow(unsafe_op_in_unsafe_fn)]
-#[cfg(target_arch = "x86_64")]
-use crate::avx2;
-#[cfg(target_arch = "x86_64")]
-use crate::avx512;
 use crate::front::{self, Engine, Front, Group, Job, List, Scratch, Stream};
 use crate::lanes::*;
-#[cfg(target_arch = "aarch64")]
-use crate::neon;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::nibble;
 use crate::plan::Plan;
 use crate::single::Single;
 use fzr_core::Chunk;
 use fzr_core::kernel::Hit;
 
+/// `ordered_rows` and `sift_rows` are the constants of `Engine`. `always_single`
+/// tells whether `Single` is faster than the rest even if it must tell apart
+/// three kinds of matches.
 macro_rules! engine {
     (
         $name:ident: $features:literal,
@@ -134,11 +129,11 @@ macro_rules! engine {
             const SIFT_ROWS: usize = $sift;
             #[inline(always)]
             unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64 {
-                $functions::with_signature(sigs, sig)
+                crate::$functions::with_signature(sigs, sig)
             }
             #[inline(always)]
             unsafe fn hits(&self, scores: &[u16], base: usize, to: *mut Hit) -> usize {
-                $functions::hits(scores, base, to)
+                crate::$functions::hits(scores, base, to)
             }
             #[inline(always)]
             unsafe fn hits_of(
@@ -148,7 +143,7 @@ macro_rules! engine {
                 n: usize,
                 to: *mut Hit,
             ) -> usize {
-                $functions::hits_of(scores, ids, n, to)
+                crate::$functions::hits_of(scores, ids, n, to)
             }
             #[inline(always)]
             unsafe fn finish_list(&self, job: &Job<Self>, s: &mut Scratch, at: usize, n: usize) {
@@ -196,8 +191,8 @@ engine!(
     ordered_rows: 3,
     sift_rows: 9,
     always_single: false,
-    lanes: avx512::L64,
-    codes: avx512::Codes,
+    lanes: crate::avx512::L64,
+    codes: crate::avx512::Codes,
     functions: avx512,
 );
 #[cfg(target_arch = "x86_64")]
@@ -206,8 +201,8 @@ engine!(
     ordered_rows: 1,
     sift_rows: 5,
     always_single: true,
-    lanes: avx2::L32,
-    codes: nibble::Codes<avx2::L32>,
+    lanes: crate::avx2::L32,
+    codes: crate::nibble::Codes<crate::avx2::L32>,
     functions: avx2,
 );
 #[cfg(target_arch = "aarch64")]
@@ -216,7 +211,7 @@ engine!(
     ordered_rows: 1,
     sift_rows: 5,
     always_single: true,
-    lanes: neon::L16,
-    codes: nibble::Codes<neon::L16>,
+    lanes: crate::neon::L16,
+    codes: crate::nibble::Codes<crate::neon::L16>,
     functions: neon,
 );
