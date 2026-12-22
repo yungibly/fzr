@@ -6,7 +6,7 @@ use fzr_core::Chunk;
 use fzr_core::kernel::Hit;
 
 macro_rules! engine {
-    ($name:ident, $features:literal, $lanes:ty, $codes:ty, $new:expr, $with_signature:path, $hits:expr) => {
+    ($name:ident, $features:literal, $lanes:ty, $codes:ty, $new:expr, $with_signature:path, $hits:path, $hits_of:path) => {
         pub struct $name {
             codes: $codes,
             order: Order,
@@ -77,6 +77,10 @@ macro_rules! engine {
             unsafe fn finish_batch(&self, job: &Job<Self>, s: &mut Scratch, batch: usize) {
                 unsafe { s.finish(job, batch) }
             }
+            #[target_feature(enable = $features)]
+            unsafe fn score_list(&self, job: &Job<Self>, s: &mut Scratch, at: usize, n: usize) {
+                unsafe { s.finish_list(job, at, n) }
+            }
         }
 
         impl Front for $name {
@@ -96,7 +100,7 @@ macro_rules! engine {
                 unsafe { self.codes.item(text, from, len, blocks, s) }
             }
             #[inline(always)]
-            unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> Option<usize> {
+            unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> u64 {
                 unsafe { self.codes.list(g, s, list) }
             }
         }
@@ -111,6 +115,20 @@ macro_rules! engine {
             #[inline(always)]
             unsafe fn hits(&self, scores: &[u16], base: usize, to: *mut Hit) -> usize {
                 unsafe { $hits(scores, base, to) }
+            }
+            #[inline(always)]
+            unsafe fn hits_of(
+                &self,
+                scores: &[u8; 64],
+                ids: &[u32; 64],
+                n: usize,
+                to: *mut Hit,
+            ) -> usize {
+                unsafe { $hits_of(scores, ids, n, to) }
+            }
+            #[inline(always)]
+            unsafe fn finish_list(&self, job: &Job<Self>, s: &mut Scratch, at: usize, n: usize) {
+                unsafe { self.score_list(job, s, at, n) }
             }
             #[inline(always)]
             unsafe fn finish(&self, job: &Job<Self>, s: &mut Scratch, batch: usize) {
@@ -147,12 +165,13 @@ macro_rules! engine {
 #[cfg(target_arch = "x86_64")]
 engine!(
     Avx512,
-    "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx2,popcnt,lzcnt,bmi1,bmi2",
+    "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx512vpopcntdq,avx2,popcnt,lzcnt,bmi1,bmi2",
     crate::avx512::L64,
     crate::avx512::Codes,
     crate::avx512::Codes::new,
     crate::avx512::with_signature,
-    crate::avx512::hits
+    crate::avx512::hits,
+    crate::avx512::hits_of
 );
 #[cfg(target_arch = "x86_64")]
 engine!(
@@ -162,7 +181,8 @@ engine!(
     crate::nibble::Codes<crate::avx2::L32>,
     crate::nibble::Codes::<crate::avx2::L32>::new,
     crate::avx2::with_signature,
-    front::hits
+    front::hits,
+    front::hits_of
 );
 #[cfg(target_arch = "aarch64")]
 engine!(
@@ -172,5 +192,6 @@ engine!(
     crate::nibble::Codes<crate::neon::L16>,
     crate::nibble::Codes::<crate::neon::L16>::new,
     crate::neon::with_signature,
-    front::hits
+    front::hits,
+    front::hits_of
 );

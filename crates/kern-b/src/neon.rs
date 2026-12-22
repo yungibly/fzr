@@ -57,21 +57,6 @@ impl Simd for Neon {
         }
     }
     #[inline(always)]
-    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
-        unsafe {
-            let bit = vld1q_u8(WEIGHTS.as_ptr());
-            for part in 0..4 {
-                let mut n = vdupq_n_u8(0);
-                for k in 0..3 {
-                    let set = (sets[k] >> (part * 16)) as u16;
-                    let both = vcombine_u8(vdup_n_u8(set as u8), vdup_n_u8((set >> 8) as u8));
-                    n = vorrq_u8(n, vandq_u8(vtstq_u8(both, bit), vdupq_n_u8(1 << k)));
-                }
-                vst1q_u8(out.add(part * 16), Self::look_up(table, n));
-            }
-        }
-    }
-    #[inline(always)]
     unsafe fn widen(from: *const u8, out: *mut u16) -> u64 {
         unsafe {
             let v = block(from);
@@ -80,6 +65,16 @@ impl Simd for Neon {
                 vst1q_u16(out.add(k * 16 + 8), vmovl_high_u8(v));
             }
             bits(v.map(|v| vtstq_u8(v, v)))
+        }
+    }
+    #[inline(always)]
+    unsafe fn positive(p: *const u16) -> u64 {
+        unsafe {
+            let part = |k: usize| {
+                let v = vmovn_high_u16(vmovn_u16(vld1q_u16(p.add(k * 16))), vld1q_u16(p.add(k * 16 + 8)));
+                vtstq_u8(v, v)
+            };
+            bits([part(0), part(1), part(2), part(3)])
         }
     }
 

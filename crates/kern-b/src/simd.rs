@@ -73,42 +73,17 @@ pub trait Simd: Copy + 'static {
         sigs.iter().enumerate().fold(0, |a, (i, &s)| a | ((want & !s == 0) as u64) << i)
     }
 
-    /// Subtracts `from` from `set`, as one long number that goes on from one
-    /// call to the next with `borrow`.
+    /// The lowest `n` bits, or all if `n` is 64 or more, up to 255.
     #[inline(always)]
-    unsafe fn subtract(set: &Tile, from: &Tile, borrow: &mut bool) -> Tile {
-        let mut out = Tile::ZERO;
-        for ((out, &a), &b) in out.0.iter_mut().zip(&set.0).zip(&from.0) {
-            let (d, b1) = a.overflowing_sub(b);
-            let (d, b2) = d.overflowing_sub(*borrow as u64);
-            *borrow = b1 | b2;
-            *out = d;
-        }
-        out
+    unsafe fn below(n: usize) -> u64 {
+        if n < 64 { !(!0 << n) } else { !0 }
     }
-
-    /// The bits of each set where `mask` has any, moved together.
-    #[inline(always)]
-    unsafe fn extract<const K: usize>(sets: [u64; K], mut mask: u64) -> [u64; K] {
-        let mut to = [0; K];
-        let mut bit = 1;
-        while mask != 0 {
-            let i = mask.trailing_zeros();
-            for (to, set) in to.iter_mut().zip(sets) {
-                *to |= if set >> i & 1 == 1 { bit } else { 0 };
-            }
-            mask &= mask - 1;
-            bit <<= 1;
-        }
-        to
-    }
-
-    /// The bits `i` of all three sets make a number: `out[i]` becomes the byte
-    /// of that number in `table`, for 64 elements.
-    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8);
 
     /// Copies 64 bytes, and tells which are not 0.
     unsafe fn widen(from: *const u8, out: *mut u16) -> u64;
+
+    /// Which of 64 numbers are not 0. They must be below 256.
+    unsafe fn positive(p: *const u16) -> u64;
 
     /// Writes the hits of the items in `set`, given 64 items' scores, and
     /// returns their number. There must be room for 64, however many it is.

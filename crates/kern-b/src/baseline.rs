@@ -72,18 +72,20 @@ impl Simd for Baseline {
         out
     }
     #[inline(always)]
-    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
-        for i in 0..64 {
-            let n = (sets[0] >> i & 1) | (sets[1] >> i & 1) << 1 | (sets[2] >> i & 1) << 2;
-            unsafe { *out.add(i) = table.0[n as usize] };
-        }
-    }
-    #[inline(always)]
     unsafe fn widen(from: *const u8, out: *mut u16) -> u64 {
         for i in 0..64 {
             unsafe { *out.add(i) = *from.add(i) as u16 };
         }
         unsafe { !block!(from, |v| each!(|i| all_if(v[i] == 0))) }
+    }
+    #[inline(always)]
+    unsafe fn positive(p: *const u16) -> u64 {
+        let mut set = 0;
+        for k in 0..4 {
+            let v = unsafe { p.add(k * 16).cast::<[u16; 16]>().read_unaligned() };
+            set |= bits(each!(|i| all_if(v[i] != 0))) << (k * 16);
+        }
+        set
     }
 
     const N: usize = 16;

@@ -19,7 +19,7 @@ use plan::Plan;
 /// The versions of the vector code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
-    /// With the VBMI and VBMI2 extensions.
+    /// With the VBMI, VBMI2 and VPOPCNTDQ extensions.
     Avx512,
     Avx2,
     Neon,
@@ -42,6 +42,7 @@ impl Isa {
                 && is_x86_feature_detected!("avx512bw")
                 && is_x86_feature_detected!("avx512vbmi")
                 && is_x86_feature_detected!("avx512vbmi2")
+                && is_x86_feature_detected!("avx512vpopcntdq")
             {
                 v.push(Isa::Avx512);
             }

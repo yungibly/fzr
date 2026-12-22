@@ -1,5 +1,5 @@
 use crate::lanes::{Out, Tables};
-use crate::simd::{Aligned, HIGH, Sets, Simd, Tile};
+use crate::simd::{Aligned, HIGH, Sets, Simd};
 use fzr_core::kernel::Hit;
 use std::arch::x86_64::*;
 use std::mem::offset_of;
@@ -58,41 +58,8 @@ impl Simd for Avx512 {
         set
     }
     #[inline(always)]
-    unsafe fn subtract(set: &Tile, from: &Tile, borrow: &mut bool) -> Tile {
-        let mut out = Tile::ZERO;
-        for i in (0..64).step_by(8) {
-            unsafe {
-                let a = _mm512_load_si512(set.0.as_ptr().add(i).cast());
-                let b = _mm512_load_si512(from.0.as_ptr().add(i).cast());
-                let d = _mm512_sub_epi64(a, b);
-                // Where a word borrows from the next one, and where it does so
-                // only if the one before borrows from it. Adding carries the
-                // borrows through the latter.
-                let borrows = _mm512_cmplt_epu64_mask(a, b) as u32;
-                let zero = _mm512_testn_epi64_mask(d, d) as u32;
-                let sum = (borrows << 1 | *borrow as u32) + zero;
-                *borrow = sum >> 8 != 0;
-                let less = _mm512_mask_add_epi64(d, (sum ^ zero) as u8, d, _mm512_set1_epi64(-1));
-                _mm512_store_si512(out.0.as_mut_ptr().add(i).cast(), less);
-            }
-        }
-        out
-    }
-    #[inline(always)]
-    unsafe fn extract<const K: usize>(mut sets: [u64; K], mask: u64) -> [u64; K] {
-        for s in &mut sets {
-            *s = unsafe { _pext_u64(*s, mask) };
-        }
-        sets
-    }
-    #[inline(always)]
-    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
-        unsafe {
-            let n = _mm512_maskz_mov_epi8(sets[0], Self::splat(1));
-            let n = _mm512_mask_add_epi8(n, sets[1], n, Self::splat(2));
-            let n = _mm512_mask_add_epi8(n, sets[2], n, Self::splat(4));
-            Self::store(out, Self::look_up(table, n));
-        }
+    unsafe fn below(n: usize) -> u64 {
+        unsafe { _bzhi_u64(!0, n as u32) }
     }
     #[inline(always)]
     unsafe fn widen(from: *const u8, out: *mut u16) -> u64 {
@@ -102,6 +69,13 @@ impl Simd for Avx512 {
             _mm512_storeu_si512(out.cast(), _mm512_cvtepu8_epi16(_mm512_castsi512_si256(v)));
             _mm512_storeu_si512(out.add(32).cast(), _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(v)));
             _mm512_test_epi8_mask(v, v)
+        }
+    }
+    #[inline(always)]
+    unsafe fn positive(p: *const u16) -> u64 {
+        unsafe {
+            let (a, b) = (_mm512_loadu_si512(p.cast()), _mm512_loadu_si512(p.add(32).cast()));
+            _mm512_test_epi16_mask(a, a) as u64 | (_mm512_test_epi16_mask(b, b) as u64) << 32
         }
     }
     #[inline(always)]
@@ -359,28 +333,8 @@ impl Simd for Avx2 {
         set
     }
     #[inline(always)]
-    unsafe fn extract<const K: usize>(mut sets: [u64; K], mask: u64) -> [u64; K] {
-        for s in &mut sets {
-            *s = unsafe { _pext_u64(*s, mask) };
-        }
-        sets
-    }
-    #[inline(always)]
-    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
-        unsafe {
-            // Spreads 32 bits over as many bytes, 8 of which look at the same.
-            let which = _mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303);
-            let bit = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
-            for half in 0..2 {
-                let mut n = _mm256_setzero_si256();
-                for k in 0..3 {
-                    let set = _mm256_set1_epi32((sets[k] >> (half * 32)) as i32);
-                    let is = Self::has(_mm256_shuffle_epi8(set, which), bit);
-                    n = Self::or(n, Self::and(is, Self::splat(1 << k)));
-                }
-                Self::store(out.add(half * 32), Self::look_up(table, n));
-            }
-        }
+    unsafe fn below(n: usize) -> u64 {
+        unsafe { _bzhi_u64(!0, n as u32) }
     }
     #[inline(always)]
     unsafe fn widen(from: *const u8, out: *mut u16) -> u64 {
@@ -394,6 +348,20 @@ impl Simd for Avx2 {
             let zero = _mm256_setzero_si256();
             !bits((_mm256_cmpeq_epi8(a, zero), _mm256_cmpeq_epi8(b, zero)))
         }
+    }
+    #[inline(always)]
+    unsafe fn positive(p: *const u16) -> u64 {
+        let mut set = 0;
+        for half in 0..2 {
+            unsafe {
+                let (a, b) = halves(p.add(half * 32).cast());
+                // Each half of the result has eight of `a` and eight of `b`.
+                let v = _mm256_permute4x64_epi64::<0b11011000>(_mm256_packus_epi16(a, b));
+                let none = _mm256_cmpeq_epi8(v, _mm256_setzero_si256());
+                set |= (!_mm256_movemask_epi8(none) as u32 as u64) << (half * 32);
+            }
+        }
+        set
     }
 
     const N: usize = 32;

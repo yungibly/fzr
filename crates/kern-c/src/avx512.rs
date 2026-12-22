@@ -1,5 +1,5 @@
 //! AVX-512 with the byte permutations of VBMI and VBMI2 (Ice Lake, Zen 4).
-use crate::front::{AHEAD, BATCH_OF, Front, Group, List, ROOM, Stream, mask};
+use crate::front::{AHEAD, Front, Group, List, ROOM, Stream, list_one_by_one, mask};
 use crate::lanes::{Decode, Lanes, MAX_COLS, MAX_ROWS};
 use crate::plan::Plan;
 use fzr_core::kernel::{Hit, LOWER, UPPER};
@@ -404,111 +404,134 @@ impl Front for Codes {
             }
         }
     }
-    /// Does in vectors what `Scratch::dense` does item by item, except for the
-    /// steps that would need loads from many addresses.
     #[inline(always)]
-    unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> Option<usize> {
-        if g.layout.gap > 1 {
-            return None;
+    unsafe fn list(&self, g: &Group, s: &Stream, list: &mut List) -> u64 {
+        if g.gap > 1 {
+            // SAFETY: passed on.
+            return unsafe { list_one_by_one(g, s, list) };
         }
-        let count = g.items.len();
-        assert!(count <= 64);
+        let mut wide = 0;
         unsafe {
-            // Where each item starts, and the block and bit it ends at.
-            let (mut offs, mut words, mut bits) = ([0u32; 64], [0u32; 64], [0u32; 64]);
-            for i in (0..count).step_by(16) {
-                let some = mask(count - i) as u32;
-                let p = g.items.as_ptr().add(i).cast::<i64>();
-                let a = _mm512_maskz_loadu_epi64(some as u8, p);
-                let b = _mm512_maskz_loadu_epi64((some >> 8) as u8, p.wrapping_add(8));
-                let even = _mm512_loadu_si512(EVEN.as_ptr().cast());
-                let off = _mm512_permutex2var_epi32(a, even, b);
-                let odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
-                let len = _mm512_permutex2var_epi32(a, odd, b);
-                let off = _mm512_sub_epi32(off, set(g.from));
-                let end = _mm512_add_epi32(off, len);
-                _mm512_storeu_si512(offs.as_mut_ptr().add(i).cast(), off);
-                let word = _mm512_srli_epi32::<6>(end);
-                _mm512_storeu_si512(words.as_mut_ptr().add(i).cast(), word);
-                let bit = _mm512_and_si512(end, _mm512_set1_epi32(63));
-                _mm512_storeu_si512(bits.as_mut_ptr().add(i).cast(), bit);
-            }
-
-            // How much of the stream comes before each of these ends.
-            let mut ends = [0u32; 65];
-            let rank = |word: usize, bit: u32| {
-                // Volatile, or the compiler would vectorize this too.
-                let hits = s.hits.as_ptr().add(word).read_volatile();
-                let before = hits & !(!0 << bit);
-                (*s.ranks.as_ptr().add(word) + before.count_ones(), hits)
-            };
-            ends[0] = rank(offs[0] as usize / 64, offs[0] % 64).0;
-            if g.layout.gap == 0 {
-                for i in 0..count {
-                    ends[i + 1] = rank(words[i] as usize, bits[i]).0;
-                }
-            } else {
-                let mut between = 0;
-                for i in 0..count {
-                    let hits;
-                    (ends[i + 1], hits) = rank(words[i] as usize, bits[i]);
-                    between |= hits >> bits[i];
-                }
-                if between & 1 == 1 {
-                    return None;
-                }
-            }
-
-            let mut n = 0;
-            list.wide = 0;
-            for i in (0..count).step_by(16) {
-                let start = _mm512_loadu_si512(ends.as_ptr().add(i).cast());
-                let end = _mm512_loadu_si512(ends.as_ptr().add(i + 1).cast());
-                let cols = _mm512_sub_epi32(end, start);
+            let first = s.rank(g.items[0].off as usize - g.from).0;
+            let mut next = _mm512_set1_epi64(first as i64);
+            let even = _mm512_loadu_si512(EVEN.as_ptr().cast());
+            let count = _mm512_cvtepu8_epi32(_mm_loadu_si128(COUNT.as_ptr().cast()));
+            for i in (0..g.items.len()).step_by(16) {
+                let a = locate(g, s, i, &mut next);
+                let b = locate(g, s, i + 8, &mut next);
+                let [off, cols, start] = [
+                    _mm512_permutex2var_epi32(a[0], even, b[0]),
+                    _mm512_permutex2var_epi32(a[1], even, b[1]),
+                    _mm512_permutex2var_epi32(a[2], even, b[2]),
+                ];
                 let wanted = (g.bits >> i) as u16;
                 let wanted = _mm512_mask_cmpge_epu32_mask(wanted, cols, set(g.rows));
                 let fits = _mm512_mask_cmple_epu32_mask(wanted, cols, set(MAX_COLS));
-                list.wide |= ((wanted & !fits) as u64) << i;
-                // Widths are multiples of 4.
-                let fours = _mm512_srli_epi32::<2>(_mm512_sub_epi32(cols, set(1)));
-                let batch = _mm512_loadu_si512(BATCH_OF_FOURS.as_ptr().cast());
-                let batch = _mm512_slli_epi32::<16>(_mm512_permutexvar_epi16(fours, batch));
-                let off = _mm512_loadu_si512(offs.as_ptr().add(i).cast());
-                let off = _mm512_and_si512(_mm512_slli_epi32::<8>(off), set(0xFF00));
-                let shape = _mm512_or_si512(_mm512_or_si512(cols, off), batch);
-                let id = _mm512_add_epi32(
-                    set(g.base + i),
-                    _mm512_cvtepu8_epi32(_mm_loadu_si128(COUNT.as_ptr().cast())),
-                );
+                wide |= ((wanted & !fits) as u64) << i;
+                // As `lanes::shape`.
+                let shape = _mm512_or_si512(cols, _mm512_slli_epi32::<8>(off));
+                let id = _mm512_add_epi32(set(g.base + i), count);
                 let [ids, shapes, starts] = [&mut list.ids, &mut list.shapes, &mut list.starts]
-                    .map(|to| to.as_mut_ptr().add(n).cast());
+                    .map(|to| to.as_mut_ptr().add(list.len).cast());
                 _mm512_storeu_si512(ids, _mm512_maskz_compress_epi32(fits, id));
                 _mm512_storeu_si512(shapes, _mm512_maskz_compress_epi32(fits, shape));
                 _mm512_storeu_si512(starts, _mm512_maskz_compress_epi32(fits, start));
-                n += fits.count_ones() as usize;
+                list.len += fits.count_ones() as usize;
             }
-            Some(n)
         }
+        wide
     }
 }
 
+/// For the 8 items from `i` on in a group: where they start in its text, how
+/// many characters they have in the stream, and where these start. `next` is
+/// where those of an item that follows start, in its highest lane.
+#[inline(always)]
+unsafe fn locate(g: &Group, s: &Stream, i: usize, next: &mut __m512i) -> [__m512i; 3] {
+    let n = g.items.len().saturating_sub(i).min(8);
+    unsafe {
+        if n == 0 {
+            return [_mm512_setzero_si512(); 3];
+        }
+        let some = (0xFFu32 >> (8 - n)) as u8;
+        let low = _mm512_set1_epi64(0xFFFF_FFFF);
+        // `len` above `off`
+        let item = _mm512_maskz_loadu_epi64(some, g.items.as_ptr().add(i).cast());
+        let off = _mm512_sub_epi64(_mm512_and_si512(item, low), _mm512_set1_epi64(g.from as i64));
+        let end = _mm512_add_epi64(off, _mm512_srli_epi64::<32>(item));
+        let block = _mm512_srli_epi64::<6>(end);
+        let block_of = |i: usize| {
+            let item = g.items.get_unchecked(i);
+            ((item.off + item.len) as usize - g.from) / 64
+        };
+        let (first, last) = (block_of(i), block_of(i + n - 1));
+        let (hits, rank) = (s.hits.as_ptr(), s.ranks.as_ptr());
+        let (hits, rank) = if last - first < 16 {
+            let i = _mm512_sub_epi64(block, _mm512_set1_epi64(first as i64));
+            let (hits, rank) = (hits.add(first).cast::<__m512i>(), rank.add(first));
+            let (a, b) = (hits.read_unaligned(), hits.add(1).read_unaligned());
+            (
+                _mm512_permutex2var_epi64(a, i, b),
+                _mm512_permutexvar_epi32(i, _mm512_loadu_si512(rank.cast())),
+            )
+        } else {
+            let zero = _mm512_setzero_si512();
+            (
+                _mm512_mask_i64gather_epi64::<8>(zero, some, block, hits.cast()),
+                _mm512_mask_i64gather_epi64::<4>(zero, some, block, rank.cast()),
+            )
+        };
+        let bit = _mm512_and_si512(end, _mm512_set1_epi64(63));
+        // A shift by 64 leaves nothing.
+        let before = _mm512_sllv_epi64(hits, _mm512_sub_epi64(_mm512_set1_epi64(64), bit));
+        let end = _mm512_add_epi64(_mm512_and_si512(rank, low), _mm512_popcnt_epi64(before));
+        // If the byte in between is in the stream, it is skipped.
+        let gap = _mm512_and_si512(_mm512_srlv_epi64(hits, bit), _mm512_set1_epi64(g.gap as i64));
+        let after = _mm512_add_epi64(end, gap);
+        let start = _mm512_alignr_epi64::<7>(after, *next);
+        *next = after;
+        [off, _mm512_sub_epi64(end, start), start]
+    }
+}
 #[inline(always)]
 unsafe fn set(x: usize) -> __m512i {
     unsafe { _mm512_set1_epi32(x as i32) }
 }
 
 static EVEN: [i32; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30];
-/// `BATCH_OF` for `4 * i + 1` to `4 * i + 4` columns.
-static BATCH_OF_FOURS: [u16; 32] = {
-    let mut t = [0; 32];
-    let mut i = 0;
-    while i < 32 {
-        t[i] = BATCH_OF[4 * i + 4] as u16;
-        assert!(BATCH_OF[4 * i + 1] == BATCH_OF[4 * i + 4]);
-        i += 1;
+
+/// See `Engine::hits_of`.
+///
+/// # Safety
+/// As there.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
+#[inline]
+pub unsafe fn hits_of(scores: &[u8; 64], ids: &[u32; 64], n: usize, to: *mut Hit) -> usize {
+    let mut len = 0;
+    for i in (0..n.min(64)).step_by(8) {
+        // SAFETY: the arrays have 64 elements, and there is room for 8 hits
+        // more than have been seen.
+        unsafe {
+            let score = _mm512_cvtepu8_epi64(_mm_loadl_epi64(scores.as_ptr().add(i).cast()));
+            let id = _mm512_cvtepu32_epi64(_mm256_loadu_si256(ids.as_ptr().add(i).cast()));
+            len += put_hits(score, id, to.add(len));
+        }
     }
-    t
-};
+    len
+}
+/// Writes those of 8 hits whose score is not 0 and returns how many.
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn put_hits(score: __m512i, id: __m512i, to: *mut Hit) -> usize {
+    const { assert!(size_of::<Hit>() == 8 && ROOM >= 8) };
+    let id = _mm512_sll_epi64(id, _mm_cvtsi32_si128(8 * offset_of!(Hit, item) as i32));
+    let shifted = _mm512_sll_epi64(score, _mm_cvtsi32_si128(8 * offset_of!(Hit, score) as i32));
+    let some = _mm512_test_epi64_mask(score, score);
+    let hits = _mm512_maskz_compress_epi64(some, _mm512_or_si512(id, shifted));
+    // SAFETY: the caller vouches for room for 8.
+    unsafe { _mm512_storeu_si512(to.cast(), hits) };
+    some.count_ones() as usize
+}
 
 /// See `Engine::hits`.
 ///
@@ -517,9 +540,6 @@ static BATCH_OF_FOURS: [u16; 32] = {
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2")]
 #[inline]
 pub unsafe fn hits(scores: &[u16], base: usize, to: *mut Hit) -> usize {
-    const { assert!(size_of::<Hit>() == 8 && ROOM >= 8) };
-    let item_at = _mm_cvtsi32_si128(8 * offset_of!(Hit, item) as i32);
-    let score_at = _mm_cvtsi32_si128(8 * offset_of!(Hit, score) as i32);
     let mut n = 0;
     for (i, s) in scores.chunks(8).enumerate() {
         let k = (0xFFu32 >> (8 - s.len())) as u8;
@@ -534,16 +554,9 @@ pub unsafe fn hits(scores: &[u16], base: usize, to: *mut Hit) -> usize {
                 t[..s.len()].copy_from_slice(s);
                 _mm_loadu_si128(t.as_ptr().cast())
             };
-            let score = _mm512_cvtepu16_epi64(s);
-            let item = _mm512_cvtepu8_epi64(_mm_loadl_epi64(COUNT.as_ptr().cast()));
-            let item = _mm512_add_epi64(item, _mm512_set1_epi64((base + 8 * i) as i64));
-            let hit = _mm512_or_si512(
-                _mm512_sll_epi64(item, item_at),
-                _mm512_sll_epi64(score, score_at),
-            );
-            let some = _mm512_test_epi64_mask(score, score);
-            _mm512_storeu_si512(to.add(n).cast(), _mm512_maskz_compress_epi64(some, hit));
-            n += some.count_ones() as usize;
+            let id = _mm512_cvtepu8_epi64(_mm_loadl_epi64(COUNT.as_ptr().cast()));
+            let id = _mm512_add_epi64(id, _mm512_set1_epi64((base + 8 * i) as i64));
+            n += put_hits(_mm512_cvtepu16_epi64(s), id, to.add(n));
         }
     }
     n

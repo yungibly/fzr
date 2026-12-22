@@ -103,7 +103,6 @@ pub struct Scratch {
     /// Items that `long` has to look at.
     long: Vec<u32>,
     layout: Layout,
-    single: single::Buffers,
     filter: filter::Buffers,
     lanes: lanes::Buffers,
     longs: long::Buffers,
@@ -185,22 +184,19 @@ impl Kernel {
             s.found.resize(words, 0);
             let (scores, found) = (&mut s.scores[..words * 64], &mut s.found[..]);
             s.long.clear();
-            let longer_than = |max: usize, list: &mut Vec<u32>| {
-                list.extend(each(&s.wanted).filter(|&i| items.spans[i as usize].len as usize > max));
-            };
             match &self.engine {
                 Engine::Single(t) => {
-                    s.layout.mark(items, V2_MAX_CELLS);
-                    single::run::<S>(t, items, &s.layout, &mut s.single, scores, found);
-                    if s.layout.partial {
-                        longer_than(V2_MAX_CELLS, &mut s.long);
+                    single::run::<S>(t, items, each(&s.wanted), scores, &mut s.long);
+                    for (found, scores) in found.iter_mut().zip(scores.chunks_exact(64)) {
+                        *found = S::positive(scores.as_ptr());
                     }
                 }
                 Engine::Multi(_, Some(t)) if self.expect_most(count, items.spans.len()) => {
                     s.layout.mark(items, lanes::MAX_LEN);
                     lanes::whole::<S>(t, items, &s.layout, &mut s.lanes, scores, found);
                     if s.layout.partial {
-                        longer_than(lanes::MAX_LEN, &mut s.long);
+                        let long = |&i: &u32| items.spans[i as usize].len as usize > lanes::MAX_LEN;
+                        s.long.extend(each(&s.wanted).filter(long));
                     }
                 }
                 Engine::Multi(f, tables) => {
