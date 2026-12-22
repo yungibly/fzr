@@ -1,0 +1,60 @@
+한글 test한국어文件夹/Tests、
+한국어/文件 文件夹Makefile文件夹 音楽𠮷野家
+文件core ー 文件夹京都、、 １２３、
+。/core
+
+net 한글、中文
+資料
+데이터/
+한국어、カタカナ 
+net、「引用」資料 MAKEFILE/カタカナ日本語、한글/
+日本/LIB カタカナ 。 漢字、
+fooがぎぐ데이터 。、東京都、ひらがな/
+、 ひらがな、drivers、
+文件 파일、
+README.MDfooBar/config ー 
+、がぎぐ 
+
+１２３ Lib lib写真 中文/音楽 日本語 
+文件夹foo、
+文件夹東京都 lib/main/BAZ、𠮷野家데이터、
+FooBarBaz、
+𠮷野家 
+「引用」、
+main、
+ひらがな/core/日本語 한글、bazドキュメント、FooBarBaz/
+「引用」、데이터文件、資料、
+파일/
+。 ー、
+한국어/
+漢字、文件、
+日本語 、
+日本、데이터 foo資料파일、파일、
+drivers파일 ｶﾀｶﾅ
+音楽 ー 京都 
+ドキュメント、
+資料/𠮷野家、漢字 ひらがな/FooBarBaz 資料 
+日本語
+𠮷野家 、/core、
+ドキュメント、東京都 
+util FOO/ーnetカタカナｶﾀｶﾅ/
+ー/utils、
+文件夹、src、漢字/foo、libｶﾀｶﾅ、
+漢字中文/index、ｶﾀｶﾅ/foo「引用」/
+BAZ 東京都、漢字/net 漢字、
+
+カタカナ京都 中文、FOO 
+京都京都파일、写真、日本語
+
+데이터utils FooBarBaz 
+ｶﾀｶﾅ/파일文件、
+資料、lib 
+파일 中文 kernel
+１２３/net、 文件/
+文件/foo/文件夹test/１２３ カタカナfooBar 
+ひらがな、、、
+
+中文漢字、
+
+kernel １２３、ひらがな、fooBar
+がぎぐ Makefile/ー/
