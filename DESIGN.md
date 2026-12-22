@@ -25,6 +25,11 @@ run in-process.
   prints U+FFFD in their place, which breaks file names.
 - With `--ansi`, text keeps its colour when a sequence without effect ends the
   line. fzf drops the colour. Matching and output are the same.
+- `fzf-tmux` has no counterpart. The shell integration honours `FZF_TMUX` and
+  `FZF_TMUX_OPTS`, but `-d`, `-u`, `-l` and `-r` open a popup at that side of
+  the terminal and of that size, not a split pane. Popups are placed as asked.
+  `__fzfcmd` prints `fzr --fzf-tmux LAYOUT --`; what stands between the two is
+  read as fzf-tmux would read it.
 
 ## Crates
 

@@ -73,12 +73,14 @@ fn fail(message: &str) -> ! {
 
 fn main() {
     let inside = popup::Inside::detect().map(|r| r.unwrap_or_else(|e| fail(&format!("--popup: {e}"))));
-    let args = match &inside {
+    let mut args = match &inside {
         Some(inside) => inside.args.clone(),
         None => std::env::args_os().skip(1).collect(),
     };
     let stdin_is_tty = io::stdin().is_terminal();
-    let options = options::parse(&args, stdin_is_tty).unwrap_or_else(|e| fail(&e));
+    let popup = popup::like_fzf_tmux(&mut args).unwrap_or_else(|e| fail(&e));
+    let mut options = options::parse(&args, stdin_is_tty).unwrap_or_else(|e| fail(&e));
+    options.popup = popup.or(options.popup);
     if let Some(script) = options.script {
         write_out(help::text(script).as_bytes());
         leave(0);

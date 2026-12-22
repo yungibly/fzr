@@ -52,6 +52,8 @@ pub struct Popup {
     pub height: Size,
     pub position: Position,
     pub native_border: bool,
+    /// Column and row for tmux, in place of the position.
+    pub at: Option<[String; 2]>,
     index: usize,
 }
 
@@ -589,10 +591,11 @@ fn parse_label_position(label: &mut Label, s: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_popup(s: Option<&str>, index: usize) -> Result<Popup, String> {
+pub fn parse_popup(s: Option<&str>, index: usize) -> Result<Popup, String> {
     let half = Size::percent(50.0);
     let full = Size::percent(100.0);
-    let mut popup = Popup { width: half, height: half, position: Position::Center, native_border: false, index };
+    let mut popup =
+        Popup { width: half, height: half, position: Position::Center, native_border: false, at: None, index };
     let Some(s) = s else { return Ok(popup) };
     let invalid = || {
         format!(

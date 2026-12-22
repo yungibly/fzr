@@ -118,3 +118,79 @@ fn commands_end_with_us_even_while_they_start() {
                 9>&1 > /dev/null | cat; echo ended >&2";
     Session::start(line).see("ended");
 }
+
+/// Stands in for tmux where the popup is as large as the terminal. Notes what
+/// it is asked for.
+const TMUX: &str = r#"#!/bin/sh
+case $1 in
+  display-message) echo 60 12 ;;
+  *) echo "$@" > asked
+     while [ "$1" != sh ]; do shift; done
+     exec "$@" < /dev/tty > /dev/tty 2>&1 ;;
+esac
+"#;
+
+/// Goes in front of a line, to run it as if in tmux.
+const IN_TMUX: &str = "chmod +x bin/tmux; export PATH=\"$PWD/bin:$PATH\" TMUX=x TMUX_PANE=%1; ";
+
+fn in_tmux(line: &str) -> Session {
+    let dir = Dir::new();
+    dir.write("bin/tmux", TMUX);
+    Session::with(60, 12, dir, &format!("{IN_TMUX}{line}"))
+}
+
+#[test]
+fn a_popup_where_fzf_tmux_would_split_the_pane() {
+    let mut s = in_tmux("seq 9 | $FZR --height 5 --fzf-tmux -d");
+    s.see("option");
+    let _ = s.finish();
+
+    // As much of the terminal as there is.
+    let mut s = in_tmux("seq 9 | $FZR --fzf-tmux -d 99 -m -- --height 5 --query 7");
+    s.see("1/9 (0)");
+    s.keys("\r");
+    let asked = s.dir.read("asked");
+    assert!(asked.starts_with("display-popup -E -xC -y9999 -w100% -h12 -B "), "{asked}");
+    assert_eq!(s.finish(), (0, "7\n".into()));
+}
+
+/// What the shells run for the settings of fzf-tmux, in the function that
+/// people call in widgets of their own, and in ours.
+#[test]
+fn shells_ask_for_a_popup_in_place_of_fzf_tmux() {
+    // A stand-in for `fzr` notes its arguments. The rest of each function
+    // fails, as there is no line to edit.
+    let shells = [
+        ("bash", "bash --norc -ic", "fzr() { echo \"$@\" >> seen; }", "__fzf_select__; __fzf_comprun cat -m"),
+        ("zsh", "zsh -fic", "fzr() { echo \"$@\" >> seen }", "LBUFFER=; fzf-history-widget; __fzf_comprun cat -m"),
+        ("fish", "fish --no-config -c", "function fzr; echo $argv >> seen; end", "fzf-file-widget; echo a | fzf_complete"),
+    ];
+    let cases = [
+        ("FZF_TMUX=", ""),
+        ("FZF_TMUX=1", "--fzf-tmux -d40% --"),
+        ("FZF_TMUX=1 FZF_TMUX_HEIGHT=9", "--fzf-tmux -d9 --"),
+        ("FZF_TMUX_OPTS='-p 80%,60%'", "--fzf-tmux -p 80%,60% --"),
+    ];
+    for (shell, start, stand_in, ours) in shells {
+        if Command::new(shell).arg("--version").output().is_err() {
+            continue;
+        }
+        for (set, layout) in cases {
+            let line = format!(
+                "mkdir bin; ln -s \"$FZR\" bin/fzr; export PATH=\"$PWD/bin:$PATH\" TMUX_PANE=%1 {set}; \
+                 $FZR --{shell} > init; {start} 'source ./init; {stand_in}; __fzfcmd > command; {ours}'"
+            );
+            let dir = Dir::new();
+            run_in(&dir, &line, b"");
+            assert_eq!(dir.read("command").trim_end(), format!("fzr {layout}").trim_end(), "{shell} {set}");
+            let seen = dir.read("seen").replace("-d ", "-d");
+            let seen: Vec<&str> = seen.lines().collect();
+            assert_eq!(seen.len(), 2, "{shell} {set}: {seen:#?}");
+            assert!(seen[0].starts_with(layout), "widget in {shell} {set}: {seen:#?}");
+            // The completion of fish only looks at $FZF_TMUX, as that of fzf.
+            let layout = if shell == "fish" && !set.contains("FZF_TMUX=1") { "" } else { layout };
+            assert!(seen[1].starts_with(layout), "completion in {shell} {set}: {seen:#?}");
+            assert_eq!(seen[1].contains("--fzf-tmux"), !layout.is_empty(), "completion in {shell} {set}: {seen:#?}");
+        }
+    }
+}

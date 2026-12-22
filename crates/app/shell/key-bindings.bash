@@ -8,6 +8,9 @@
 # - $FZF_CTRL_R_OPTS
 # - $FZF_ALT_C_COMMAND
 # - $FZF_ALT_C_OPTS
+# - $FZF_TMUX
+# - $FZF_TMUX_HEIGHT
+# - $FZF_TMUX_OPTS
 
 if [[ $- =~ i ]]; then
 
@@ -39,10 +42,15 @@ __fzf_exec_awk() {
   LC_ALL=C exec "$__fzf_awk" "$@"
 }
 
+__fzfcmd() {
+  [[ -n ${TMUX_PANE-} ]] && { [[ ${FZF_TMUX:-0} != 0 ]] || [[ -n ${FZF_TMUX_OPTS-} ]]; } &&
+    echo "fzr --fzf-tmux ${FZF_TMUX_OPTS:--d${FZF_TMUX_HEIGHT:-40%}} -- " || echo "fzr"
+}
+
 __fzf_select__() {
   FZR_DEFAULT_COMMAND=${FZF_CTRL_T_COMMAND:-} \
     FZR_DEFAULT_OPTS=$(__fzf_defaults "--reverse --walker=file,dir,follow,hidden --scheme=path" "${FZF_CTRL_T_OPTS-} -m") \
-    FZR_DEFAULT_OPTS_FILE='' fzr "$@" |
+    FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd) "$@" |
     while read -r item; do
       printf '%q ' "$item" # escape special chars
     done
@@ -59,7 +67,7 @@ __fzf_cd__() {
   dir=$(
     FZR_DEFAULT_COMMAND=${FZF_ALT_C_COMMAND:-} \
       FZR_DEFAULT_OPTS=$(__fzf_defaults "--reverse --walker=dir,follow,hidden --scheme=path" "${FZF_ALT_C_OPTS-} +m") \
-      FZR_DEFAULT_OPTS_FILE='' fzr
+      FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd)
   ) && printf 'builtin cd -- %q' "$(builtin unset CDPATH && builtin cd -- "$dir" && builtin pwd)"
 }
 
@@ -87,7 +95,7 @@ if command -v perl > /dev/null; then
       builtin fc -lnr -2147483648 |
         last_hist=$(HISTTIMEFORMAT='' builtin history 1) command perl -n -l0 -e "$script" |
         FZR_DEFAULT_OPTS=$(__fzf_defaults "" "-n2..,.. --scheme=history --bind=ctrl-r:toggle-sort,alt-r:toggle-raw --wrap-sign '"$'\t'"↳ ' --highlight-line --bind 'shift-delete:execute-silent(cat {+f1} >> \"$deletefile\")+exclude-multi' --multi ${FZF_CTRL_R_OPTS-} --read0") \
-        FZR_DEFAULT_OPTS_FILE='' fzr --query "$READLINE_LINE"
+        FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd) --query "$READLINE_LINE"
     )
     __fzf_history_delete "$deletefile"
     command rm -f "$deletefile"
@@ -114,7 +122,7 @@ else # awk - fallback for POSIX systems
       builtin fc -lnr -2147483648 2> /dev/null | # ( $'\t '<lines>$'\n' )* ; <lines> ::= [^\n]* ( $'\n'<lines> )*
         __fzf_exec_awk "$script" |               # ( <counter>$'\t'<lines>$'\000' )*
         FZR_DEFAULT_OPTS=$(__fzf_defaults "" "-n2..,.. --scheme=history --bind=ctrl-r:toggle-sort,alt-r:toggle-raw --wrap-sign '"$'\t'"↳ ' --highlight-line --bind 'shift-delete:execute-silent(cat {+f1} >> \"$deletefile\")+exclude-multi' --multi ${FZF_CTRL_R_OPTS-} --read0") \
-        FZR_DEFAULT_OPTS_FILE='' fzr --query "$READLINE_LINE"
+        FZR_DEFAULT_OPTS_FILE='' $(__fzfcmd) --query "$READLINE_LINE"
     )
     __fzf_history_delete "$deletefile"
     command rm -f "$deletefile"
