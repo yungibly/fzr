@@ -312,6 +312,7 @@ impl Fast {
         };
         let single = p.bytes.len() == 1 && !term.inverse;
         let kernel = |k| Fast::Kernel(Box::new(k));
+        let scan = || Fast::Scan(AsciiTerm::new(term.kind, &p.bytes, term.case_sensitive));
         match term.kind {
             Kind::Fuzzy if algo.v1 => Fast::Single,
             // Searching backwards, fzf does not stop at an occurrence that is
@@ -323,8 +324,10 @@ impl Fast {
             // Exact terms stop in both directions. Forwards, that is the same
             // as for fuzzy ones.
             Kind::Exact if single && algo.forward => kernel(Kernel::new(&p)),
-            Kind::Exact if single && let Some(k) = Kernel::single(&p, Counts::Last) => kernel(k),
-            _ => Fast::Scan(AsciiTerm::new(term.kind, &p.bytes, term.case_sensitive)),
+            Kind::Exact if single => {
+                Kernel::single(&p, Counts::Last).map_or_else(scan, kernel)
+            }
+            _ => scan(),
         }
     }
 }

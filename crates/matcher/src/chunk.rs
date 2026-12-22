@@ -249,29 +249,32 @@ pub fn search(
             w.candidates[i / 64] &= !((chunk.is_dead(i) as u64) << (i % 64));
         }
     }
-    let part = match &query.sets[..] {
-        [set] if let Some(kernel) = set.alone() && view.is_simple(chunk, set.terms[0].term.text.len()) => {
-            // The common case: all of it can be left to the kernel.
-            w.hits.clear();
-            let all = base.is_none() && dead == 0;
-            kernel.run(chunk, (!all).then_some(&w.candidates), &mut w.kernel, &mut w.hits);
-            w.matched.clear();
-            w.matched.resize(words, 0);
-            let (mut at, mut word) = (0, 0);
-            for h in &w.hits {
-                let next = h.item as usize / 64;
-                if next != at {
-                    w.matched[at] = word;
-                    (at, word) = (next, 0);
-                }
-                word |= 1 << (h.item % 64);
+    let alone = match &query.sets[..] {
+        [set] => set.alone().filter(|_| view.is_simple(chunk, set.terms[0].term.text.len())),
+        _ => None,
+    };
+    let part = if let Some(kernel) = alone {
+        // The common case: all of it can be left to the kernel.
+        w.hits.clear();
+        let all = base.is_none() && dead == 0;
+        kernel.run(chunk, (!all).then_some(&w.candidates), &mut w.kernel, &mut w.hits);
+        w.matched.clear();
+        w.matched.resize(words, 0);
+        let (mut at, mut word) = (0, 0);
+        for h in &w.hits {
+            let next = h.item as usize / 64;
+            if next != at {
+                w.matched[at] = word;
+                (at, word) = (next, 0);
             }
-            w.matched[at] = word;
-            let ranked = query.is_ranked();
-            let scores = if ranked { w.hits.iter().map(|h| h.score).collect() } else { Vec::new() };
-            Part::new(&w.matched, scores)
+            word |= 1 << (h.item % 64);
         }
-        _ => search_sets(query, chunk, view, known, w, cancel)?,
+        w.matched[at] = word;
+        let ranked = query.is_ranked();
+        let scores = if ranked { w.hits.iter().map(|h| h.score).collect() } else { Vec::new() };
+        Part::new(&w.matched, scores)
+    } else {
+        search_sets(query, chunk, view, known, w, cancel)?
     };
     if cancel.is_cancelled() {
         return None;
