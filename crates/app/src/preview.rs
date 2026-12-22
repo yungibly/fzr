@@ -6,9 +6,10 @@ use crate::layout::Rect;
 use crate::list::scrollbar;
 use crate::options::{Options, PreviewCommand, PreviewWindow};
 use crate::render::{SPINNER_PACE, spinner};
+use crate::source::budget;
 use crate::text::{clusters, fit, width};
 use crate::theme::{Pair, Palette};
-use fzr_core::{Attr, Color, Style};
+use fzr_core::{Attr, Color, Span, Style};
 use fzr_preview::{Doc, Line, PreviewOptions, Previewer, Request, Theme, ansi_lines};
 use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
@@ -33,6 +34,8 @@ const PACE: Duration = Duration::from_millis(30);
 /// Most end before that, rather than halfway through writing to a cache or
 /// with the index of git locked.
 const GRACE: Duration = Duration::from_millis(500);
+/// Stands below output that takes more memory than there is for it.
+const CUT: &str = "[fzr stops here: the output is too long]";
 /// Clears the screen; programs that redraw themselves use it.
 const CLEAR: &[u8] = b"\x1b[2J";
 
@@ -42,6 +45,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct Output {
     lines: Vec<Line>,
+    /// About the memory that `lines` take.
+    size: usize,
     done: bool,
     /// How often the output has started over.
     cleared: usize,
@@ -59,7 +64,7 @@ struct Run {
 impl Run {
     /// The command starts on a thread of its own: that takes longer than
     /// drawing a frame does.
-    fn start(shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, tabstop: usize, wake: Wake) -> Run {
+    fn start(shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, tabstop: usize, most: usize, wake: Wake) -> Run {
         let run = Run::default();
         let mut command = shell.background(line, env);
         command.stdin(Stdio::null());
@@ -103,9 +108,13 @@ impl Run {
                 if stopped.load(Ordering::Relaxed) {
                     break;
                 }
-                reader.feed(&buffer[..n], false);
+                if reader.feed(&buffer[..n], false) > most {
+                    reader.cut();
+                    break;
+                }
             }
             reader.feed(b"", true);
+            // Whatever goes on writing ends by that, as in front of `head`.
             drop(pipe);
             wait(&child);
             ended.store(true, Ordering::Relaxed);
@@ -134,12 +143,14 @@ struct LineReader<'a> {
 }
 
 impl LineReader<'_> {
-    fn feed(&mut self, data: &[u8], end: bool) {
+    /// Returns about how much memory the output takes by now.
+    fn feed(&mut self, data: &[u8], end: bool) -> usize {
         self.rest.extend_from_slice(data);
         let complete = match memchr::memrchr(b'\n', data) {
             _ if end => self.rest.len(),
             Some(at) => self.rest.len() - data.len() + at + 1,
-            None => return,
+            // It needs more than itself while it grows and is taken apart.
+            None => return self.output.lock().unwrap().size + 4 * self.rest.len(),
         };
         let mut text = &self.rest[..complete];
         let mut clears = 0;
@@ -151,12 +162,24 @@ impl LineReader<'_> {
         let mut output = self.output.lock().unwrap();
         if clears > 0 {
             output.lines.clear();
+            output.size = 0;
             output.cleared += clears;
         }
+        // The list has room for up to twice as many lines, and each piece of
+        // memory comes with some more.
+        let size = |l: &Line| 2 * size_of::<Line>() + 32 + l.text.capacity() + l.spans.capacity() * size_of::<Span>();
+        output.size += lines.iter().map(size).sum::<usize>();
         output.lines.extend(lines);
         output.done = end;
-        drop(output);
         self.rest.drain(..complete);
+        output.size + 4 * self.rest.len()
+    }
+
+    /// Puts a remark after the start of the line under way.
+    fn cut(&mut self) {
+        self.rest.truncate(1 << 20);
+        self.rest.extend_from_slice(if self.rest.is_empty() { b"\x1b[m" } else { b"\x1b[m\n" });
+        self.rest.extend_from_slice(CUT.as_bytes());
     }
 }
 
@@ -198,6 +221,8 @@ pub struct Preview {
     /// The command that was started last, and since when it is no longer wanted.
     running: Option<(Run, Option<Instant>)>,
     grace: Duration,
+    /// Memory for the output of a command.
+    most: usize,
     /// Replaces `body` once there is something to see.
     pending: Option<Pending>,
     /// Number of the line at the top, below the header lines.
@@ -230,6 +255,7 @@ impl Preview {
             body: Body::Empty,
             running: None,
             grace: GRACE,
+            most: budget(),
             pending: None,
             offset: 0,
             follow: None,
@@ -241,8 +267,8 @@ impl Preview {
     /// Runs a command and shows its output when there is some.
     pub fn run(&mut self, shell: &Shell, line: &[u8], env: Vec<(OsString, OsString)>, files: Vec<TempFile>, offset: usize, wake: Wake) {
         self.cancel();
-        let (shell, line, tabstop) = (shell.clone(), line.to_vec(), self.tabstop);
-        let start = Box::new(move || Run::start(&shell, &line, env, files, tabstop, wake));
+        let (shell, line, tabstop, most) = (shell.clone(), line.to_vec(), self.tabstop, self.most);
+        let start = Box::new(move || Run::start(&shell, &line, env, files, tabstop, most, wake));
         self.pending = Some(Pending { since: Instant::now(), offset: Some(offset), next: Next::Start(start) });
         self.start_next();
     }
@@ -814,6 +840,28 @@ mod tests {
         // The second one was no longer wanted when it could have started.
         let written = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written, "1\nend\n3\nend\n");
+    }
+
+    #[test]
+    fn endless_output_does_not_fill_the_memory() {
+        let o = crate::options::tests::opts(&["--preview=x"]);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 60, h: 3 };
+        for (line, last) in [("yes", "y"), ("yes | tr -d '\\n'", "yyyyy"), ("printf '\\033[31m'; yes", "y")] {
+            let mut p = Preview::new(&o);
+            p.most = 1 << 20;
+            let env: Vec<_> = std::env::vars_os().collect();
+            p.run(&Shell::new("sh -c"), line.as_bytes(), env, Vec::new(), 0, Arc::new(|| {}));
+            // The command has ended as well.
+            let ended = |p: &Preview| p.running.as_ref().is_none_or(|(run, _)| run.ended.load(Ordering::Relaxed));
+            settle(&mut p, &w, area, |p| p.pending.is_none() && p.streaming_since().is_none() && ended(p));
+            let Body::Command(run, _) = &p.body else { panic!("a command was run") };
+            let output = run.output.lock().unwrap();
+            let [.., before, remark] = &output.lines[..] else { panic!("too short") };
+            assert!(before.text.starts_with(last), "{line}");
+            assert_eq!((&remark.text[..], remark.spans.len()), (CUT, 0), "{line}");
+            assert!(output.size < 3 << 20, "{line}: {}", output.size);
+        }
     }
 
     #[test]
