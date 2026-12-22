@@ -860,7 +860,8 @@ mod tests {
             let [.., before, remark] = &output.lines[..] else { panic!("too short") };
             assert!(before.text.starts_with(last), "{line}");
             assert_eq!((&remark.text[..], remark.spans.len()), (CUT, 0), "{line}");
-            assert!(output.size < 3 << 20, "{line}: {}", output.size);
+            // One read of the shortest lines can go beyond it by 4 MB.
+            assert!(output.size < 6 << 20, "{line}: {}", output.size);
         }
     }
 
