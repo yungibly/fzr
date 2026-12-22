@@ -19,4 +19,4 @@ pub use key::{Code, Key, Mods};
 pub use line::LineEditor;
 pub use screen::Frame;
 pub use term::{Height, TermOptions, Terminal, Waker};
-pub use tty::open_tty;
+pub use tty::{open_tty, set_tty};

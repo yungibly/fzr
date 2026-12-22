@@ -154,6 +154,14 @@ fn a_popup_where_fzf_tmux_would_split_the_pane() {
     assert_eq!(s.finish(), (0, "7\n".into()));
 }
 
+/// Vim cannot start a program without an input, so its plug-in says that
+/// there is none.
+#[test]
+fn a_popup_that_reads_nothing() {
+    let mut s = in_tmux("echo input | FZR_DEFAULT_COMMAND='echo walked' $FZR --tmux 90%,60% --force-tty-in");
+    s.see("walked");
+}
+
 /// What the shells run for the settings of fzf-tmux, in the function that
 /// people call in widgets of their own, and in ours.
 #[test]
@@ -224,4 +232,18 @@ fn the_mouse_does_nothing_during_wait() {
     s.keys("\x1b[<0;6;8M\x1b[<0;6;8m");
     s.see("clicked");
     s.dir.write("go", "");
+}
+
+/// Programs that ask for the name of the terminal, such as emacsclient, get
+/// one that means something elsewhere.
+#[test]
+fn a_terminal_with_a_name() {
+    for option in ["--no-tty-default", "--tty-default \"$(tty)\"", "--tty-default /dev/null"] {
+        let mut s = Session::start(&format!("tty > name; seq 9 | $FZR {option} --bind 'a:execute:tty > seen'"));
+        s.see("9/9");
+        s.keys("a");
+        let name = s.dir.read("name");
+        s.see_file("seen", &name);
+        assert_ne!(name, "/dev/tty\n");
+    }
 }

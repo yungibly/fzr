@@ -81,6 +81,9 @@ fn main() {
     let popup = popup::like_fzf_tmux(&mut args).unwrap_or_else(|e| fail(&e));
     let mut options = options::parse(&args, stdin_is_tty).unwrap_or_else(|e| fail(&e));
     options.popup = popup.or(options.popup);
+    if let Some(device) = options.tty.take() {
+        fzr_tui::set_tty(device);
+    }
     if let Some(script) = options.script {
         write_out(help::text(script).as_bytes());
         leave(0);

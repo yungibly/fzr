@@ -191,7 +191,7 @@ pub fn run(o: &Options, args: &[OsString], stdin_is_tty: bool) -> io::Result<Out
     let count = args.len().to_string();
     let start = [count.as_bytes()].into_iter().chain(args.iter().map(|a| a.as_bytes())).chain(env.iter().map(|e| &e[..]));
     fs::write(dir.0.join("start"), join(start))?;
-    if !stdin_is_tty {
+    if !stdin_is_tty && !o.force_tty_in {
         let pipe = dir.0.join("input");
         let name = std::ffi::CString::new(pipe.as_os_str().as_bytes())?;
         // SAFETY: `name` is a NUL-terminated string for the duration of the call.

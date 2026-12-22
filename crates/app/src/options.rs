@@ -185,6 +185,11 @@ pub struct Options {
     /// Print something and exit.
     pub script: Option<Script>,
     pub popup: Option<Popup>,
+    /// The finder in the popup reads nothing, even if there is an input. Vim
+    /// cannot start us without one.
+    pub force_tty_in: bool,
+    /// The terminal in place of `/dev/tty`. Empty for the one on stderr.
+    pub tty: Option<PathBuf>,
 
     pub exact: bool,
     pub extended: bool,
@@ -310,6 +315,8 @@ impl Default for Options {
         Options {
             script: None,
             popup: None,
+            force_tty_in: false,
+            tty: None,
             exact: false,
             extended: true,
             case: Case::Smart,
@@ -1181,13 +1188,16 @@ impl Options {
 
             "--ambidouble" => self.ambidouble = true,
             "--no-ambidouble" => self.ambidouble = false,
-            "--listen" | "--listen-unsafe" | "--nushell" | "--man" | "--bench" | "--proxy-script" | "--tty-default"
-            | "--no-tty-default" | "--force-tty-in" | "--profile-cpu" | "--profile-mem" | "--profile-block"
-            | "--profile-mutex" => {
+            "--tty-default" => self.tty = Some(a.required_os("tty device name required")?.into()),
+            "--no-tty-default" => self.tty = Some(PathBuf::new()),
+            "--force-tty-in" => self.force_tty_in = true,
+            "--no-force-tty-in" => self.force_tty_in = false,
+            "--listen" | "--listen-unsafe" | "--nushell" | "--man" | "--bench" | "--proxy-script" | "--profile-cpu"
+            | "--profile-mem" | "--profile-block" | "--profile-mutex" => {
                 a.value = None;
                 return Err(format!("option not supported by fzr: {arg}"));
             }
-            "--no-listen" | "--no-listen-unsafe" | "--no-force-tty-in" => {}
+            "--no-listen" | "--no-listen-unsafe" => {}
 
             _ => return self.apply_short(arg),
         }
