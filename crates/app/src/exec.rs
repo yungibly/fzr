@@ -2,13 +2,16 @@
 //! Ported from fzf's util_unix.go and functions.go.
 use crate::shellwords;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,18 +121,21 @@ impl Drop for TempFile {
 
 impl TempFile {
     pub fn with(content: &[u8]) -> std::io::Result<TempFile> {
-        let mut path = std::env::temp_dir().join("fzr-temp-XXXXXX\0").into_os_string().into_vec();
-        // SAFETY: `path` is a writable NUL-terminated template.
-        let fd = unsafe { libc::mkostemp(path.as_mut_ptr().cast(), libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let name = format!("fzr-temp-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+            let path = std::env::temp_dir().join(name);
+            // Never opens what somebody else has put there.
+            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(mut out) => {
+                    let file = TempFile(path);
+                    out.write_all(content)?;
+                    return Ok(file);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
-        path.pop();
-        let file = TempFile(OsString::from_vec(path).into());
-        // SAFETY: mkostemp returned this descriptor and nothing else owns it.
-        let mut out = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-        out.write_all(content)?;
-        Ok(file)
     }
     pub fn path(&self) -> &[u8] {
         self.0.as_os_str().as_bytes()

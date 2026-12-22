@@ -36,6 +36,7 @@ pub trait Lanes: Copy {
     unsafe fn subs(a: Self::V, b: Self::V) -> Self::V;
     unsafe fn max(a: Self::V, b: Self::V) -> Self::V;
     unsafe fn and_v(a: Self::V, b: Self::V) -> Self::V;
+    unsafe fn or_v(a: Self::V, b: Self::V) -> Self::V;
     /// Entry of a table of 16 for each lane, which must be below 16.
     unsafe fn lookup(table: Self::V, i: Self::V) -> Self::V;
     /// Entry of a table of 64 for each lane, which must be below 64. `n` is
@@ -44,10 +45,11 @@ pub trait Lanes: Copy {
     unsafe fn none() -> Self::M;
     unsafe fn eq(a: Self::V, b: Self::V) -> Self::M;
     unsafe fn ge(a: Self::V, b: Self::V) -> Self::M;
+    unsafe fn gt(a: Self::V, b: Self::V) -> Self::M;
     unsafe fn and(a: Self::M, b: Self::M) -> Self::M;
     unsafe fn or(a: Self::M, b: Self::M) -> Self::M;
     unsafe fn and_not(a: Self::M, b: Self::M) -> Self::M;
-    /// `eq`, `ge` and greater-than where `m` is set.
+    /// `eq`, `ge` and `gt` where `m` is set.
     unsafe fn eq_and(m: Self::M, a: Self::V, b: Self::V) -> Self::M;
     unsafe fn ge_and(m: Self::M, a: Self::V, b: Self::V) -> Self::M;
     unsafe fn gt_and(m: Self::M, a: Self::V, b: Self::V) -> Self::M;
@@ -72,7 +74,7 @@ pub trait Decode<L: Lanes>: Copy {
     /// Whether items carry a second byte per column.
     const PREV: bool;
     /// What `code` makes of the pattern's character in this row, never 0;
-    /// for rows past the end, something that it makes of no character.
+    /// for rows past the end, what it makes of no character.
     fn row(&self, row: usize) -> u8;
     unsafe fn code(&self, cur: L::V) -> L::V;
     unsafe fn bonus(&self, cur: L::V, prev: L::V) -> L::V;
@@ -93,7 +95,8 @@ pub struct Plane {
 pub struct Batch {
     /// Columns of each item.
     pub cols: [u8; 64],
-    /// Low byte of the item's position in the chunk.
+    /// The position that a character would have in `pos` if it were the
+    /// first of its item.
     pub off: [u8; 64],
     pub item: [u32; 64],
     /// Items in the batch.
@@ -235,8 +238,8 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
             let prevs = if D::PREV { transpose::<L>(plane.prev.as_ptr()) } else { curs };
             for x in 0..left {
                 let alive = L::ge(cols, s((16 * pi + x + 1) as u8));
-                let cur = L::keep(alive, curs[x]);
-                let c = d.code(cur);
+                let c = L::keep(alive, d.code(curs[x]));
+                let cur = curs[x];
                 let mut bonus = d.bonus(cur, prevs[x]);
                 let dist = L::sub(poss[x], before);
                 if pi == 0 && x == 0 {
@@ -365,7 +368,7 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
             let curs = transpose::<L>(plane.cur.as_ptr());
             for x in 0..left {
                 let at = 16 * pi + x;
-                let c = d.code(L::keep(L::ge(cols, L::splat(at as u8 + 1)), curs[x]));
+                let c = L::keep(L::ge(cols, L::splat(at as u8 + 1)), d.code(curs[x]));
                 put::<L>(&mut t.code, at, c);
                 n = L::count(n, L::eq(c, L::lookup64(&o.forth, o.rows + 1, n)));
             }
@@ -485,7 +488,6 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
 
         let one = s(1);
         let strong_of = strong_table::<L>(RUN1);
-        let cols = L::load(b.cols.as_ptr());
         let mut before = L::load(b.off.as_ptr());
         for (pi, plane) in b.planes.iter().enumerate() {
             let left = widest.saturating_sub(16 * pi).min(16);
@@ -497,10 +499,9 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
             let prevs = if D::PREV { transpose::<L>(plane.prev.as_ptr()) } else { curs };
             for x in 0..left {
                 let at = 16 * pi + x;
-                let cur = L::keep(L::ge(cols, s(at as u8 + 1)), curs[x]);
-                let mut bonus = d.bonus(cur, prevs[x]);
+                let mut bonus = d.bonus(curs[x], prevs[x]);
                 if at == 0 {
-                    bonus = L::select(L::eq(before, poss[0]), d.bonus_at_start(cur), bonus);
+                    bonus = L::select(L::eq(before, poss[0]), d.bonus_at_start(curs[0]), bonus);
                 }
                 let skipped = L::sub(L::sub(poss[x], before), one);
                 before = poss[x];

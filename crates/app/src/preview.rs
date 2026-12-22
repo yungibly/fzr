@@ -512,7 +512,7 @@ pub fn scroll_offset(spec: &[u8], height: usize) -> usize {
 fn wrap(text: &str, columns: i32, sign: &str, words: bool) -> Vec<Range<usize>> {
     let columns = columns.max(1) as usize;
     if text.len() <= columns {
-        return vec![0..text.len()];
+        return std::iter::once(0..text.len()).collect();
     }
     let rest = columns.saturating_sub(width(sign)).max(1);
     let mut rows = Vec::new();

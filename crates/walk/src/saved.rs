@@ -12,12 +12,12 @@
 //! Numbers are in the machine's byte order; elsewhere the magic number does
 //! not fit. Nothing is used whose hash is wrong. Files are replaced whole, so
 //! readers never see one half written.
+use crate::WalkOptions;
 use crate::hash::{hash, mix};
 use crate::roots::Root;
 use crate::seed::{CHUNK_TEXT, Publisher, Seed, SeedDir, Text};
 use crate::sys;
 use crate::walk::Record;
-use crate::WalkOptions;
 use fzr_core::{Chunk, Pool};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind};
@@ -108,7 +108,8 @@ pub struct Place {
 
 impl Place {
     pub fn new(dir: &Path, opts: &WalkOptions, roots: &[Root]) -> Place {
-        let WalkOptions { roots: _, files, dirs, hidden, follow, ignore_files, skip, cache: _, threads: _ } = opts;
+        let WalkOptions { roots: _, files, dirs, hidden, follow, ignore_files, skip, cache: _, threads: _ } =
+            opts;
         let mut key: Vec<u8> = [files, dirs, hidden, follow, ignore_files].map(|&b| b as u8).into();
         let mut add = |b: &[u8]| {
             key.extend_from_slice(&(b.len() as u64).to_ne_bytes());
@@ -212,7 +213,14 @@ impl Place {
                 continue;
             }
             let len = e.data.len() as u32;
-            blocks.push(Block { offset, hash: e.hash, len, first_item, items: items - first_item, text: e.text });
+            blocks.push(Block {
+                offset,
+                hash: e.hash,
+                len,
+                first_item,
+                items: items - first_item,
+                text: e.text,
+            });
             data.push(e.data);
             offset += len as u64;
         }

@@ -1,0 +1,143 @@
+//! The vector code built once for each instruction set.
+use crate::front::{self, Engine, Front, Scratch, Stream};
+use crate::lanes::*;
+use crate::plan::Plan;
+use fzr_core::Chunk;
+use fzr_core::kernel::Hit;
+
+macro_rules! engine {
+    ($name:ident, $features:literal, $lanes:ty, $codes:ty, $new:expr, $with_signature:path) => {
+        pub struct $name {
+            codes: $codes,
+            order: Order,
+            rows: usize,
+        }
+
+        impl $name {
+            /// None if this cannot handle the pattern.
+            ///
+            /// # Safety
+            /// The CPU must have the features.
+            #[target_feature(enable = $features)]
+            pub unsafe fn new(p: &Plan) -> Option<$name> {
+                let rows = p.pattern.len();
+                if rows == 0 || rows > MAX_ROWS {
+                    return None;
+                }
+                // SAFETY: passed on.
+                let codes: $codes = unsafe { $new(p) }?;
+                Some($name { codes, order: Order::new::<$lanes, _>(&codes, rows), rows })
+            }
+            /// `FuzzyKernel::run`, except that `s.rows` must be prepared.
+            ///
+            /// # Safety
+            /// The CPU must have the features.
+            #[target_feature(enable = $features)]
+            pub unsafe fn run(
+                &self,
+                p: &Plan,
+                chunk: &Chunk,
+                candidates: Option<&[u64]>,
+                s: &mut Scratch,
+                out: &mut Vec<Hit>,
+            ) {
+                // SAFETY: passed on.
+                unsafe { front::run(self, p, chunk, candidates, s, out) }
+            }
+            #[target_feature(enable = $features)]
+            unsafe fn single(&self, b: &Batch, out: &mut [u8; 64]) {
+                unsafe { score_single::<$lanes, _>(&self.codes, b, out) }
+            }
+            #[target_feature(enable = $features)]
+            unsafe fn short<const M: usize>(&self, b: &Batch, out: &mut [u8; 64]) {
+                unsafe { score_short::<$lanes, _, M>(&self.codes, b, out) }
+            }
+            #[target_feature(enable = $features)]
+            unsafe fn match_long(&self, b: &Batch, t: &mut Columns) -> u64 {
+                unsafe { match_long::<$lanes, _>(&self.codes, &self.order, b, t) }
+            }
+            #[target_feature(enable = $features)]
+            unsafe fn long(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
+                unsafe { score_long::<$lanes, _>(&self.codes, &self.order, b, t, out) }
+            }
+        }
+
+        impl Front for $name {
+            #[inline(always)]
+            unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
+                unsafe { self.codes.blocks(text, from, count, s) }
+            }
+            #[inline(always)]
+            unsafe fn block(
+                &self,
+                at: (*const u8, usize),
+                pos: u8,
+                mask: u64,
+                s: &mut Stream,
+                n: usize,
+            ) -> usize {
+                unsafe { self.codes.block(at, pos, mask, s, n) }
+            }
+        }
+
+        impl Engine for $name {
+            const N: usize = <$lanes>::N;
+            #[inline(always)]
+            unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64 {
+                #[allow(unused_unsafe)]
+                unsafe { $with_signature(sigs, sig) }
+            }
+            #[inline(always)]
+            unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> Option<u64> {
+                (self.rows > short()).then(|| unsafe { self.match_long(b, t) })
+            }
+            #[inline(always)]
+            unsafe fn score(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
+                unsafe {
+                    if self.rows > short() {
+                        return self.long(b, t, out);
+                    }
+                    match self.rows {
+                        1 => self.single(b, out),
+                        2 => self.short::<2>(b, out),
+                        3 => self.short::<3>(b, out),
+                        4 => self.short::<4>(b, out),
+                        5 => self.short::<5>(b, out),
+                        _ => self.short::<6>(b, out),
+                    }
+                }
+            }
+        }
+    };
+}
+pub static SHORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
+#[inline(always)]
+fn short() -> usize { SHORT.load(std::sync::atomic::Ordering::Relaxed) }
+
+#[cfg(target_arch = "x86_64")]
+engine!(
+    Avx512,
+    "avx512f,avx512bw,avx512vbmi,avx512vbmi2,avx2,popcnt,lzcnt,bmi1,bmi2",
+    crate::avx512::L64,
+    crate::avx512::Codes,
+    crate::avx512::Codes::new,
+    crate::avx512::with_signature
+);
+#[cfg(target_arch = "x86_64")]
+engine!(
+    Avx2,
+    "avx2,popcnt,lzcnt,bmi1,bmi2",
+    crate::avx2::L32,
+    crate::nibble::Codes<crate::avx2::L32>,
+    crate::nibble::Codes::<crate::avx2::L32>::new,
+    crate::avx2::with_signature
+);
+#[cfg(target_arch = "aarch64")]
+engine!(
+    Neon,
+    "neon",
+    crate::neon::L16,
+    crate::nibble::Codes<crate::neon::L16>,
+    crate::nibble::Codes::<crate::neon::L16>::new,
+    crate::neon::with_signature
+);

@@ -265,9 +265,8 @@ impl Index {
             let n = name.len().min(path.len());
             (&name[..n], name.get(n)) < (path, Some(&b'/'))
         });
-        let below = |&e: &Entry| {
-            self.name_of(e).strip_prefix(path).is_some_and(|rest| rest.starts_with(b"/"))
-        };
+        let below =
+            |&e: &Entry| self.name_of(e).strip_prefix(path).is_some_and(|rest| rest.starts_with(b"/"));
         if entries.get(at).is_some_and(below) { Tracked::Dir } else { Tracked::No }
     }
 

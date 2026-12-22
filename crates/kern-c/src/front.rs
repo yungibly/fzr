@@ -24,30 +24,39 @@ impl Stream {
     /// Makes room for the characters of `blocks` blocks, and all of the junk
     /// that may be written behind them or read by `Scratch::add`.
     fn reserve(&mut self, blocks: usize) {
-        for v in [&mut self.cur, &mut self.prev, &mut self.pos] {
-            v.clear();
-            v.reserve(64 * blocks + 64 + MAX_COLS);
+        let bytes = 64 * blocks + 64 + MAX_COLS;
+        if self.cur.len() < bytes {
+            for v in [&mut self.cur, &mut self.prev, &mut self.pos] {
+                v.resize(bytes, 0);
+            }
+            self.hits.resize(blocks + 1, 0);
+            self.rank.resize(blocks + 1, 0);
         }
-        self.hits.clear();
-        self.hits.reserve(blocks + 1);
-        self.rank.clear();
-        self.rank.reserve(blocks + 1);
     }
 }
 
 pub trait Front {
-    /// Fills `s` from `count` blocks of text, the first at `from`.
+    /// Fills `s` from `count` blocks of text, the first at `from`. Positions
+    /// count from there.
     ///
     /// # Safety
-    /// The blocks must be readable and `s` have room for them.
+    /// The CPU must have what the type needs, the blocks must be readable, and
+    /// `s` have room for them.
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream);
-    /// Appends what `text[at..at + 64]` adds to the stream to `s` at `n`, but
-    /// only the characters selected by `mask`, and returns how many.
+    /// Puts what `text[at..at + 64]` adds to the stream at `n`, but only the
+    /// characters selected by `mask`, and returns how many. Positions count
+    /// from `pos`, a multiple of 64.
     ///
     /// # Safety
-    /// The 64 bytes must be readable, and `s` have room for 64 more.
-    unsafe fn block(&self, text: *const u8, at: usize, mask: u64, s: &mut Stream, n: usize)
-    -> usize;
+    /// As above.
+    unsafe fn block(
+        &self,
+        at: (*const u8, usize),
+        pos: u8,
+        mask: u64,
+        s: &mut Stream,
+        n: usize,
+    ) -> usize;
 }
 
 /// What the vector code of one CPU and pattern provides.
@@ -194,6 +203,26 @@ pub unsafe fn run<E: Engine>(
     s.out.emit(out);
 }
 
+/// `FuzzyKernel::run` without vector code.
+pub fn run_scalar(
+    p: &Plan,
+    chunk: &Chunk,
+    candidates: Option<&[u64]>,
+    s: &mut Scratch,
+    out: &mut Vec<Hit>,
+) {
+    for (g, sigs) in chunk.meta().sig.chunks(64).enumerate() {
+        let has = |bits, (i, sig): (usize, &u64)| bits | ((sig & p.sig == p.sig) as u64) << i;
+        let bits = sigs.iter().enumerate().fold(0, has);
+        for i in ones(wanted(chunk, candidates, g, bits)) {
+            let item = 64 * g + i;
+            if let Some(score) = s.rows.score(p, chunk.text(item)) {
+                out.push(Hit { item: item as u32, score });
+            }
+        }
+    }
+}
+
 impl Scratch {
     /// Sorts the items set in `bits`, counted from item `base`, into batches.
     ///
@@ -229,34 +258,33 @@ impl Scratch {
                 let before = s.off as usize - from + 63;
                 let (a, b) = (rank(before), rank(before + s.len as usize));
                 // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, s, a as usize, (b - a) as usize) };
+                unsafe { self.add(job, base + i, (before as u8).wrapping_sub(63), a as usize, (b - a) as usize) };
             }
         } else {
             self.stream.reserve(bits.count_ones() as usize * MAX_LEN.div_ceil(64));
             let (mut n, mut ends) = (0, [0; 65]);
             for (k, i) in ones(bits).enumerate() {
                 let s = item(i);
-                let mut left = s.len as usize;
-                let mut at = s.off as usize;
-                while left > 0 {
-                    let mask = !0 >> (64 - left.min(64));
+                let mut done = 0;
+                while done < s.len as usize {
+                    let mask = !0 >> 64usize.saturating_sub(s.len as usize - done);
+                    let at = (text, s.off as usize + done);
                     // SAFETY: the block starts inside of the item, behind
                     // which `PAD` bytes are readable.
-                    n += unsafe { job.e.block(text, at, mask, &mut self.stream, n) };
-                    left = left.saturating_sub(64);
-                    at += 64;
+                    n += unsafe { job.e.block(at, done as u8, mask, &mut self.stream, n) };
+                    done += 64;
                 }
                 ends[k + 1] = n;
             }
             for (k, i) in ones(bits).enumerate() {
                 // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, item(i), ends[k], ends[k + 1] - ends[k]) };
+                unsafe { self.add(job, base + i, 0, ends[k], ends[k + 1] - ends[k]) };
             }
         }
     }
 
     /// Puts an item with `n` characters from `start` on in the stream into a
-    /// batch.
+    /// batch. A first character would have the position `off`.
     ///
     /// # Safety
     /// That part of the stream must have been written, and have been
@@ -266,7 +294,7 @@ impl Scratch {
         &mut self,
         job: &Job<E>,
         id: usize,
-        item: ItemSpan,
+        off: u8,
         start: usize,
         n: usize,
     ) {
@@ -311,7 +339,7 @@ impl Scratch {
         // SAFETY: `lane < E::N <= 64`.
         unsafe {
             *b.cols.get_unchecked_mut(lane) = n as u8;
-            *b.off.get_unchecked_mut(lane) = item.off as u8;
+            *b.off.get_unchecked_mut(lane) = off;
             *b.item.get_unchecked_mut(lane) = id as u32;
         }
         b.fill += 1;

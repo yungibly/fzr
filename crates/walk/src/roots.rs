@@ -213,7 +213,8 @@ impl Root {
         if repo.index_stamp.size < min_bytes.max(1) {
             return None;
         }
-        let seed = Seed::from_index(repo.index(publish.pool)?, &self.real[repo.top..], &self.print, filter, publish);
+        let seed =
+            Seed::from_index(repo.index(publish.pool)?, &self.real[repo.top..], &self.print, filter, publish);
         (!seed.dirs.is_empty()).then_some(seed)
     }
 }

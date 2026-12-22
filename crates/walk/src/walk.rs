@@ -91,9 +91,16 @@ pub struct Run {
 }
 
 enum Task {
-    New { scope: Arc<Scope>, path: Box<[u8]>, node: u32 },
+    New {
+        scope: Arc<Scope>,
+        path: Box<[u8]>,
+        node: u32,
+    },
     /// Directories of the seed.
-    Known { scope: Arc<Scope>, dirs: Range<u32> },
+    Known {
+        scope: Arc<Scope>,
+        dirs: Range<u32>,
+    },
 }
 
 #[derive(Default)]
@@ -135,7 +142,14 @@ impl Queue {
 
     /// Hands in the tasks found while working on the last batch, if `held`
     /// says there was one, and takes the next batch.
-    fn turn(&self, new: &mut Vec<Task>, held: &mut bool, batch: &mut Vec<Task>, workers: usize, wait: Duration) -> Turn {
+    fn turn(
+        &self,
+        new: &mut Vec<Task>,
+        held: &mut bool,
+        batch: &mut Vec<Task>,
+        workers: usize,
+        wait: Duration,
+    ) -> Turn {
         let mut s = self.state.lock().unwrap();
         s.tasks.extend(new.drain(..));
         s.busy -= std::mem::take(held) as usize;
@@ -192,7 +206,10 @@ impl<'a> Walk<'a> {
             });
         }
         Walk {
-            queue: Queue { state: Mutex::new(QueueState { tasks, ..Default::default() }), ..Default::default() },
+            queue: Queue {
+                state: Mutex::new(QueueState { tasks, ..Default::default() }),
+                ..Default::default()
+            },
             next_node: AtomicU32::new(known.max(input.roots.len()) as u32),
             indexes: input.seed.indexes.iter().map(|&[name, stamp]| (name, stamp)).collect(),
             input,
@@ -502,7 +519,14 @@ impl<'a> Worker<'a> {
         rules.map(|r| Scope::new(scope.root, r))
     }
 
-    fn read(&mut self, buf: &mut Entries, scope: &Arc<Scope>, path: &[u8], known: Option<&SeedDir>, node: u32) {
+    fn read(
+        &mut self,
+        buf: &mut Entries,
+        scope: &Arc<Scope>,
+        path: &[u8],
+        known: Option<&SeedDir>,
+        node: u32,
+    ) {
         let walk = self.walk;
         let root = &walk.input.roots[scope.root];
         let rel = &path[root.print.len()..];
@@ -535,7 +559,11 @@ impl<'a> Worker<'a> {
         let flags = if scope.rules.excluded { EXCLUDED } else { 0 };
         let mut done = ReadDir { node, path: None, key: 0, tracked: 0, flags, runs: 0..0, children: 0..0 };
         let (base, at) = locate(root, rel, &mut self.path);
-        if let Ok(mut dir) = Dir::open(base, at, walk.input.opts.follow) {
+        let opened = match at.to_bytes() {
+            b"." => Dir::duplicate(base),
+            _ => Dir::open(base, at, walk.input.opts.follow),
+        };
+        if let Ok(mut dir) = opened {
             // Taken before reading: later changes then show.
             let racy_from = walk.input.racy_from;
             let stamp = racy_from.and_then(|t| Some((sys::fd_stamp(dir.as_fd()).ok()?, t)));
@@ -674,7 +702,10 @@ impl<'a> Worker<'a> {
     }
 
     /// The index, the directory's path in it, and its entries there.
-    fn tracked_here<'h>(&'h self, here: &'h mut Here) -> Option<(&'h crate::index::Index, &'h [u8], Range<usize>)> {
+    fn tracked_here<'h>(
+        &'h self,
+        here: &'h mut Here,
+    ) -> Option<(&'h crate::index::Index, &'h [u8], Range<usize>)> {
         let repo = here.scope.rules.repo.as_ref()?;
         let index = repo.index(self.walk.input.publish.pool)?;
         let below = &self.abs[repo.top..];
@@ -689,7 +720,9 @@ impl<'a> Worker<'a> {
             for (end, _) in rel.iter().enumerate().filter(|(_, b)| **b == b'/') {
                 let (base, path) = locate(here.root, &rel[..end + 1], &mut self.path);
                 let id = match sys::stat_at(base, path, true) {
-                    Err(Errno::NAMETOOLONG) => Dir::open(base, path, true).and_then(|d| sys::fd_stamp(d.as_fd())),
+                    Err(Errno::NAMETOOLONG) => {
+                        Dir::open(base, path, true).and_then(|d| sys::fd_stamp(d.as_fd()))
+                    }
                     st => st.map(|st| Stamp::new(&st)),
                 };
                 ids.extend(id.map(|s| s.id()));
@@ -711,7 +744,8 @@ impl<'a> Worker<'a> {
     fn item(&mut self, here: &mut Here, name: &[u8]) {
         if here.known.is_some() {
             let old = &self.old;
-            let is = |i: usize| old.get(i).is_some_and(|&(c, at)| &c.text(at as usize)[here.path.len()..] == name);
+            let is =
+                |i: usize| old.get(i).is_some_and(|&(c, at)| &c.text(at as usize)[here.path.len()..] == name);
             if let Some(i) = self.names.find(name, is) {
                 self.seen[i] = true;
                 return;

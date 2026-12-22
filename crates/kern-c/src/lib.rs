@@ -1,121 +1,170 @@
 //! See DESIGN.md.
 #[cfg(target_arch = "x86_64")]
+mod avx2;
+#[cfg(target_arch = "x86_64")]
 mod avx512;
+mod engine;
 mod front;
 mod lanes;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+mod nibble;
 mod plan;
 mod sparse;
 
-use front::{Scratch as Work, Stream};
 use fzr_core::Chunk;
 use fzr_core::kernel::*;
-use lanes::*;
 use plan::Plan;
+pub use engine::SHORT;
 
-pub struct Kernel {
-    plan: Plan,
-    t: Option<E512>,
+/// The versions of the vector code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isa {
+    /// With the VBMI and VBMI2 extensions.
+    Avx512,
+    Avx2,
+    Neon,
+    Scalar,
 }
 
-struct E512 { c: avx512::Codes, o: Order, rows: usize }
-
-impl front::Front for E512 {
-    #[inline(always)]
-    unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
-        unsafe { self.c.blocks(text, from, count, s) }
-    }
-    #[inline(always)]
-    unsafe fn block(&self, t: *const u8, at: usize, mask: u64, s: &mut Stream, n: usize) -> usize {
-        unsafe { self.c.block(t, at, mask, s, n) }
-    }
-}
-pub static SHORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
-impl front::Engine for E512 {
-    const N: usize = 64;
-    #[inline(always)]
-    unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64 {
-        unsafe { avx512::with_signature(sigs, sig) }
-    }
-    #[inline(always)]
-    unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> Option<u64> {
-        if self.rows <= SHORT.load(std::sync::atomic::Ordering::Relaxed) { return None }
-        Some(unsafe { matching(&self.c, &self.o, b, t) })
-    }
-    #[inline(always)]
-    unsafe fn score(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
-        unsafe {
-            if self.rows > SHORT.load(std::sync::atomic::Ordering::Relaxed) { return long(&self.c, &self.o, b, t, out); }
-            match self.rows {
-                1 => single(&self.c, b, out),
-                2 => multi::<2>(&self.c, b, out),
-                3 => multi::<3>(&self.c, b, out),
-                4 => multi::<4>(&self.c, b, out),
-                5 => multi::<5>(&self.c, b, out),
-                6 => multi::<6>(&self.c, b, out),
-                _ => unreachable!(),
+impl Isa {
+    /// Those this CPU can run, fastest first.
+    pub fn available() -> Vec<Isa> {
+        let mut v = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let common = is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("popcnt")
+                && is_x86_feature_detected!("lzcnt")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2");
+            if common
+                && is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vbmi")
+                && is_x86_feature_detected!("avx512vbmi2")
+            {
+                v.push(Isa::Avx512);
+            }
+            if common {
+                v.push(Isa::Avx2);
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        v.push(Isa::Neon);
+        v.push(Isa::Scalar);
+        v
     }
 }
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt,bmi1,bmi2,lzcnt")]
-unsafe fn single(d: &avx512::Codes, b: &lanes::Batch, out: &mut [u8; 64]) {
-    unsafe { lanes::score_single::<avx512::L64, _>(d, b, out) }
+
+/// A pattern made ready for scoring.
+pub struct Kernel {
+    plan: Plan,
+    engine: Option<Engine>,
 }
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt,bmi1,bmi2,lzcnt")]
-unsafe fn multi<const M: usize>(d: &avx512::Codes, b: &lanes::Batch, out: &mut [u8; 64]) {
-    unsafe { lanes::score_short::<avx512::L64, _, M>(d, b, out) }
-}
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt,bmi1,bmi2,lzcnt")]
-unsafe fn matching(d: &avx512::Codes, o: &Order, b: &lanes::Batch, t: &mut Columns) -> u64 {
-    unsafe { lanes::match_long::<avx512::L64, _>(d, o, b, t) }
-}
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt,bmi1,bmi2,lzcnt")]
-unsafe fn long(d: &avx512::Codes, o: &Order, b: &lanes::Batch, t: &mut Columns, out: &mut [u8; 64]) {
-    unsafe { lanes::score_long::<avx512::L64, _>(d, o, b, t, out) }
+/// The CPU has what the variant needs; `Kernel::with_isa` made sure.
+enum Engine {
+    #[cfg(target_arch = "x86_64")]
+    Avx512(Box<engine::Avx512>),
+    #[cfg(target_arch = "x86_64")]
+    Avx2(Box<engine::Avx2>),
+    #[cfg(target_arch = "aarch64")]
+    Neon(Box<engine::Neon>),
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt,bmi1,bmi2,lzcnt")]
-unsafe fn run512(k: &E512, p: &Plan, c: &Chunk, cand: Option<&[u64]>, s: &mut Work, out: &mut Vec<Hit>) {
-    unsafe { front::run(k, p, c, cand, s, out) }
-}
-
+/// Buffers for `Kernel::run`.
 #[derive(Default)]
-pub struct Scratch(Work);
+pub struct Scratch(front::Scratch);
+
+impl Kernel {
+    /// Uses `isa` where a pattern allows it, and scalar code elsewhere.
+    ///
+    /// # Panics
+    /// If the CPU does not have it.
+    pub fn with_isa(p: &FuzzyPattern, isa: Isa) -> Kernel {
+        assert!(Isa::available().contains(&isa), "{isa:?} is not available");
+        let plan = Plan::new(p);
+        // SAFETY: the CPU can run it, as checked above.
+        let engine = unsafe {
+            match isa {
+                #[cfg(target_arch = "x86_64")]
+                Isa::Avx512 => engine::Avx512::new(&plan).map(|e| Engine::Avx512(Box::new(e))),
+                #[cfg(target_arch = "x86_64")]
+                Isa::Avx2 => engine::Avx2::new(&plan).map(|e| Engine::Avx2(Box::new(e))),
+                #[cfg(target_arch = "aarch64")]
+                Isa::Neon => engine::Neon::new(&plan).map(|e| Engine::Neon(Box::new(e))),
+                _ => None,
+            }
+        };
+        Kernel { plan, engine }
+    }
+}
 
 impl FuzzyKernel for Kernel {
     type Scratch = Scratch;
     fn new(p: &FuzzyPattern) -> Self {
-        let plan = Plan::new(p);
-        let ok = plan.distinct.len() <= plan::MAX_CODES && plan.pattern.len() <= lanes::MAX_ROWS;
-        let t = ok.then(|| unsafe { let c = avx512::codes(&plan); E512 { o: Order::new::<avx512::L64, _>(&c, plan.pattern.len()), c, rows: plan.pattern.len() }});
-        Kernel { plan, t }
+        Kernel::with_isa(p, Isa::available()[0])
+    }
+    fn run(
+        &self,
+        chunk: &Chunk,
+        candidates: Option<&[u64]>,
+        scratch: &mut Scratch,
+        out: &mut Vec<Hit>,
+    ) {
+        let (p, s) = (&self.plan, &mut scratch.0);
+        s.rows.prepare(p);
+        // SAFETY: the CPU has what the engine needs, see `Engine`.
+        unsafe {
+            match &self.engine {
+                #[cfg(target_arch = "x86_64")]
+                Some(Engine::Avx512(e)) => e.run(p, chunk, candidates, s, out),
+                #[cfg(target_arch = "x86_64")]
+                Some(Engine::Avx2(e)) => e.run(p, chunk, candidates, s, out),
+                #[cfg(target_arch = "aarch64")]
+                Some(Engine::Neon(e)) => e.run(p, chunk, candidates, s, out),
+                None => front::run_scalar(p, chunk, candidates, s, out),
+            }
+        }
+    }
+}
+
+/// `Kernel` with a fixed choice from `Isa::available`, for tests and timings.
+#[doc(hidden)]
+pub struct Forced<const CHOICE: usize>(Kernel);
+impl<const CHOICE: usize> FuzzyKernel for Forced<CHOICE> {
+    type Scratch = Scratch;
+    fn new(p: &FuzzyPattern) -> Self {
+        Forced(Kernel::with_isa(p, Isa::available()[CHOICE]))
     }
     fn run(&self, c: &Chunk, cand: Option<&[u64]>, s: &mut Scratch, out: &mut Vec<Hit>) {
-        s.0.rows.prepare(&self.plan);
-        if let Some(t) = &self.t {
-            unsafe { run512(t, &self.plan, c, cand, &mut s.0, out) };
-            return;
-        }
-        for i in 0..c.len() {
-            let has = |b: &[u64]| b[i / 64] >> (i % 64) & 1 == 1;
-            if has(&c.meta().non_ascii) || c.is_dead(i) || cand.is_some_and(|b| !has(b)) {
-                continue;
-            }
-            if let Some(score) = s.0.rows.score(&self.plan, c.text(i)) {
-                out.push(Hit { item: i as u32, score });
-            }
-        }
+        self.0.run(c, cand, s, out)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use fzr_core::kernel_harness::verify;
+    fn verify_choice(choice: usize, seed: u64, rounds: usize) {
+        if choice < Isa::available().len() {
+            match choice {
+                0 => verify::<Forced<0>>(seed, rounds),
+                1 => verify::<Forced<1>>(seed, rounds),
+                _ => verify::<Forced<2>>(seed, rounds),
+            }
+        }
+    }
     #[test]
-    fn verify() {
-        for s in [4, 1] {
+    fn verify_all() {
+        let rounds = std::env::var("R").map_or(1000, |r| r.parse().unwrap());
+        for s in [4, 1, 6] {
             super::SHORT.store(s, std::sync::atomic::Ordering::Relaxed);
-            for seed in 1..8 {
-                fzr_core::kernel_harness::verify::<super::Kernel>(seed, 1000);
+            for c in 0..3 {
+                for seed in 1..4 {
+                    println!("{s} {c} {seed}");
+                    verify_choice(c, seed, rounds);
+                }
             }
         }
     }

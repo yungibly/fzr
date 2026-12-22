@@ -1,6 +1,6 @@
 //! Times searches over a file of lines.
 //!
-//!     bench FILE [queries|options|typing|growing]
+//!     bench FILE [queries|options|typing|growing|cancelling]
 //!     bench FILE -q QUERY...
 //!
 //! `THREADS` in the environment sets the number of threads.
@@ -8,7 +8,7 @@ use fzr_core::{Cancel, ChunkBuilder, Pool, Snapshot, Store};
 use fzr_matcher::fields::parse_ranges;
 use fzr_matcher::{Criterion, Delimiter, Options, Scheme, Searcher};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
@@ -37,6 +37,43 @@ fn report(name: &str, opts: &Options, items: &Snapshot, pool: &Arc<Pool>, query:
         ms(t)
     });
     println!("{name:<44}{:>9}{search:>10.2}{sort:>10.2}", found.unwrap().len());
+}
+
+/// How long a search goes on after it was cancelled, at moments spread evenly
+/// over the time it takes.
+fn cancelling(opts: &Options, items: &Snapshot, pool: &Arc<Pool>, query: &str) {
+    let search = |s: &mut Searcher| s.search(items, query, &Cancel::new()).unwrap().len();
+    let mut found = 0;
+    let all = best_of(3, || {
+        let t = Instant::now();
+        found = search(&mut Searcher::new(opts.clone(), pool.clone()));
+        ms(t)
+    });
+    let mut late = Vec::new();
+    for i in 0..100 {
+        let mut s = Searcher::new(opts.clone(), pool.clone());
+        let cancel = Cancel::new();
+        std::thread::scope(|scope| {
+            let stopped = scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs_f64(all / 1e3 * i as f64 / 100.0));
+                cancel.cancel();
+                Instant::now()
+            });
+            let results = s.search(items, query, &cancel);
+            let end = Instant::now();
+            let stopped = stopped.join().unwrap();
+            if results.is_none() {
+                late.push(end.saturating_duration_since(stopped).as_secs_f64() * 1e3);
+            }
+        });
+        assert_eq!(search(&mut s), found, "wrong results after a cancelled search");
+    }
+    late.sort_by(f64::total_cmp);
+    let n = late.len();
+    println!(
+        "{:<8}{query:<22}{all:>8.1} ms; cancelled {n} times, late by {:.2} ms (median), {:.2} ms (90%), {:.2} ms (most)",
+        format!("{:?}", opts.scheme), late[n / 2], late[n * 9 / 10], late[n - 1]
+    );
 }
 
 fn main() {
@@ -111,6 +148,12 @@ fn main() {
                     }
                     println!("typing {full:?} {:?}:{line}", opts.scheme);
                 }
+            }
+        }
+        "cancelling" => {
+            for q in ["a", "src", "webkitlayouttest", "'test", "src test"] {
+                cancelling(&opts, &items, &pool, q);
+                cancelling(&path, &items, &pool, q);
             }
         }
         // The same query while the list grows by one chunk at a time.

@@ -70,8 +70,32 @@ impl Tree {
 }
 
 const NAMES: &[&str] = &[
-    "a", "b", "ab", "abc", "foo", "foo.o", "bar.c", "x.tar.gz", ".hid", "build", "doc", "a b", "end ", "#x", "!y",
-    "[z]", "st*r", "q?", "back\\slash", "-", "a-b", "Up", "tab\tbed", "\u{e9}t\u{e9}", "~", "7",
+    "a",
+    "b",
+    "ab",
+    "abc",
+    "foo",
+    "foo.o",
+    "bar.c",
+    "x.tar.gz",
+    ".hid",
+    "build",
+    "doc",
+    "a b",
+    "end ",
+    "#x",
+    "!y",
+    "[z]",
+    "st*r",
+    "q?",
+    "back\\slash",
+    "-",
+    "a-b",
+    "Up",
+    "tab\tbed",
+    "\u{e9}t\u{e9}",
+    "~",
+    "7",
 ];
 
 /// A pattern of arbitrary words.
@@ -85,9 +109,25 @@ fn random_pattern(rng: &mut Rng) -> String {
             3 => format!("{}*", name.chars().next().unwrap()),
             4 => "*.o".into(),
             5 => "?".into(),
-            6 => rng.pick(&["[a-c]*", "[!a]*", "[^f]oo", "*[]z]*", "[[:space:][:digit:]]", "[a", "[a-"]).to_string(),
-            7 => rng.pick(&["[]-a]", "[\\]]", "[[:upper:]]*", "[z-a]", "[--0]", "[[:nope:]]", "***", "a**", "**b"]).to_string(),
-            8 => rng.pick(&["\\", "\\a", "\\*", "a\\ b", "st\\*r", "\\[z]", "f*.[co]", "*a*b*", "?*?"]).to_string(),
+            6 => rng
+                .pick(&["[a-c]*", "[!a]*", "[^f]oo", "*[]z]*", "[[:space:][:digit:]]", "[a", "[a-"])
+                .to_string(),
+            7 => rng
+                .pick(&[
+                    "[]-a]",
+                    "[\\]]",
+                    "[[:upper:]]*",
+                    "[z-a]",
+                    "[--0]",
+                    "[[:nope:]]",
+                    "***",
+                    "a**",
+                    "**b",
+                ])
+                .to_string(),
+            8 => rng
+                .pick(&["\\", "\\a", "\\*", "a\\ b", "st\\*r", "\\[z]", "f*.[co]", "*a*b*", "?*?"])
+                .to_string(),
             _ => name.into(),
         }
     };
@@ -346,8 +386,25 @@ fn index_formats() {
         ("sha1", &[&["update-index", "--index-version", "4"]]),
         ("sha256", &[&["update-index", "--index-version", "4"]]),
         ("sha1", &[&["update-index", "--split-index"]]),
-        ("sha1", &[&["config", "splitIndex.maxPercentChange", "100"], &["update-index", "--split-index"], &["rm", "-q", "--cached", "d/1.o"], &["add", "-f", "d/late.o"], &["add", "-f", "0.o"], &["update-index", "--chmod=+x", "d/7.o"]]),
-        ("sha256", &[&["config", "splitIndex.maxPercentChange", "100"], &["update-index", "--split-index"], &["add", "-f", "d/late.o"]]),
+        (
+            "sha1",
+            &[
+                &["config", "splitIndex.maxPercentChange", "100"],
+                &["update-index", "--split-index"],
+                &["rm", "-q", "--cached", "d/1.o"],
+                &["add", "-f", "d/late.o"],
+                &["add", "-f", "0.o"],
+                &["update-index", "--chmod=+x", "d/7.o"],
+            ],
+        ),
+        (
+            "sha256",
+            &[
+                &["config", "splitIndex.maxPercentChange", "100"],
+                &["update-index", "--split-index"],
+                &["add", "-f", "d/late.o"],
+            ],
+        ),
     ];
     for (n, (format, commands)) in forms.iter().enumerate() {
         let t = tree("index");
@@ -415,7 +472,10 @@ fn work_trees_and_submodules_have_a_git_file() {
     t.git("main", &["commit", "-qm", "x"]);
     t.dir.file("t/main/.git/info/exclude", "*.o\nshared\n");
     t.git("main", &["worktree", "add", "-q", "../linked"]);
-    t.git("main", &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "-f", "../main", "sub.o"]);
+    t.git(
+        "main",
+        &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "-f", "../main", "sub.o"],
+    );
     for dir in ["main", "linked", "main/sub.o"] {
         t.dir.file(&format!("t/{dir}/other.o"), "");
         t.dir.file(&format!("t/{dir}/shared"), "");

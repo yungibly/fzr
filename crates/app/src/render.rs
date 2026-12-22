@@ -852,7 +852,7 @@ impl State {
             label = "".into();
             if let Some(c) = o.jump_labels.chars().nth(n) {
                 stripe = if p.alt_bg.color.is_none() {
-                    (n % 2 == 0).then_some(Tint { color: p.current.bg, attr: 0 })
+                    n.is_multiple_of(2).then_some(Tint { color: p.current.bg, attr: 0 })
                 } else {
                     (n % 2 == 1).then_some(p.alt_bg)
                 };

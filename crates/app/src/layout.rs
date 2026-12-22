@@ -239,7 +239,7 @@ impl Spec<'_> {
     /// Margin and padding as top, right, bottom, left, shrunk if necessary.
     fn spacing(&self) -> ([i32; 4], [i32; 4]) {
         let cells = |i: usize, s: Size| {
-            let base = if i % 2 == 0 { self.height } else { self.width };
+            let base = if i.is_multiple_of(2) { self.height } else { self.width };
             if s.percent { (base as f64 * s.value * 0.01) as i32 } else { s.value as i32 }
         };
         let b = self.border;

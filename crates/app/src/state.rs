@@ -783,10 +783,11 @@ impl State {
         }
     }
     pub fn window_mut(&mut self) -> &mut PreviewWindow {
-        if self.areas.alternative && self.preview.window.alternative.is_some() {
-            return self.preview.window.alternative.as_mut().expect("just checked");
+        let PreviewWindow { alternative, .. } = &self.preview.window;
+        if !self.areas.alternative || alternative.is_none() {
+            return &mut self.preview.window;
         }
-        &mut self.preview.window
+        self.preview.window.alternative.as_mut().unwrap()
     }
 
     /// Whether a preview command should run: its window is visible, or is

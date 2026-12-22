@@ -89,13 +89,7 @@ impl Seed {
     /// The tree of files that git tracks below `dir` (a path relative to the
     /// work tree, ending in a slash or empty), printed with `print` in its
     /// place. Publishes the files.
-    pub fn from_index(
-        index: &Index,
-        dir: &[u8],
-        print: &[u8],
-        filter: &Filter,
-        publish: &Publisher,
-    ) -> Seed {
+    pub fn from_index(index: &Index, dir: &[u8], print: &[u8], filter: &Filter, publish: &Publisher) -> Seed {
         /// A directory in the order in which the index mentions them.
         struct Node {
             /// Its path is the start of this entry's name.
@@ -250,7 +244,8 @@ impl Publisher<'_> {
             waiting: Vec<Option<Option<Text>>>,
             done: Vec<Option<Arc<Chunk>>>,
         }
-        let state = Mutex::new(State { waiting: (0..n).map(|_| None).collect(), done: Vec::with_capacity(n) });
+        let state =
+            Mutex::new(State { waiting: (0..n).map(|_| None).collect(), done: Vec::with_capacity(n) });
         self.pool.run(n, |_, i| {
             let text = make(i);
             let mut guard = state.lock().unwrap();

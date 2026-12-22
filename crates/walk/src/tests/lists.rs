@@ -19,7 +19,9 @@ fn opts(walker: &str, skip: &str, roots: &[&Path]) -> WalkOptions {
 
 fn sample(name: &str) -> Tree {
     let t = tree(name);
-    for f in ["top", ".dot", "a/one", "a/.two", "a/b/three", ".h/four", "x/a/b/five", "xa/b/six", ".git/seven"] {
+    for f in
+        ["top", ".dot", "a/one", "a/.two", "a/b/three", ".h/four", "x/a/b/five", "xa/b/six", ".git/seven"]
+    {
         t.dir.file(&format!("t/{f}"), "");
     }
     t.dir.dir("t/empty");
@@ -35,7 +37,8 @@ fn sample(name: &str) -> Tree {
 fn plain() {
     let t = sample("plain");
     let list = |walker, skip| listed(&opts(walker, skip, &[&t.root]), &t.setup);
-    let files = [".dot", "a/.two", "a/b/three", "a/one", "broken", "file-link", "top", "x/a/b/five", "xa/b/six"];
+    let files =
+        [".dot", "a/.two", "a/b/three", "a/one", "broken", "file-link", "top", "x/a/b/five", "xa/b/six"];
     let mut want = files.to_vec();
     assert_eq!(list("file", ".git"), want);
     want.extend([".git/seven", ".h/four"]);
@@ -44,8 +47,24 @@ fn plain() {
     assert_eq!(
         list("file,dir", ".git"),
         [
-            "", ".dot", "a/", "a/.two", "a/b/", "a/b/three", "a/one", "broken", "empty/", "file-link", "top", "x/",
-            "x/a/", "x/a/b/", "x/a/b/five", "xa/", "xa/b/", "xa/b/six"
+            "",
+            ".dot",
+            "a/",
+            "a/.two",
+            "a/b/",
+            "a/b/three",
+            "a/one",
+            "broken",
+            "empty/",
+            "file-link",
+            "top",
+            "x/",
+            "x/a/",
+            "x/a/b/",
+            "x/a/b/five",
+            "xa/",
+            "xa/b/",
+            "xa/b/six"
         ]
     );
     assert_eq!(list("dir", "a,xa"), ["", "empty/", "x/"]);
@@ -66,8 +85,19 @@ fn following_links() {
     assert_eq!(
         list("file,follow,hidden"),
         [
-            ".dot", ".h/four", "a/.two", "a/b/three", "a/one", "broken", "file-link", "link/.two", "link/b/three",
-            "link/one", "top", "x/a/b/five", "xa/b/six"
+            ".dot",
+            ".h/four",
+            "a/.two",
+            "a/b/three",
+            "a/one",
+            "broken",
+            "file-link",
+            "link/.two",
+            "link/b/three",
+            "link/one",
+            "top",
+            "x/a/b/five",
+            "xa/b/six"
         ]
     );
     // Links that lead back to a directory above them are listed, but not
@@ -113,6 +143,10 @@ fn unreadable_directories_count_as_empty() {
     let t = sample("unreadable");
     let closed = t.root.join("a");
     let set_mode = |m| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(m)).unwrap();
+    // Names can be read, but nothing about them.
+    set_mode(0o444);
+    let names = listed(&opts("file,dir", ".git", &[&closed]), &t.setup);
+    assert!(["", ".two", "b/", "one"].iter().all(|n| names.contains(&n.to_string())), "{names:?}");
     set_mode(0);
     // Root may read it all the same.
     let readable = std::fs::read_dir(&closed).is_ok();

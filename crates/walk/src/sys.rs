@@ -168,7 +168,14 @@ pub fn has_reliable_times(fd: BorrowedFd) -> bool {
     {
         // ext, xfs, btrfs, tmpfs, overlayfs, zfs, f2fs, bcachefs.
         const LOCAL: [u32; 8] = [
-            0xef53, 0x5846_5342, 0x9123_683e, 0x0102_1994, 0x794c_7630, 0x2fc1_2fc1, 0xf2f5_2010, 0xca45_1a4e,
+            0xef53,
+            0x5846_5342,
+            0x9123_683e,
+            0x0102_1994,
+            0x794c_7630,
+            0x2fc1_2fc1,
+            0xf2f5_2010,
+            0xca45_1a4e,
         ];
         LOCAL.contains(&(fs.f_type as u32))
     }
@@ -189,6 +196,11 @@ impl AsFd for Dir {
 }
 
 impl Dir {
+    /// The same directory again, for reading it once. Opening `.` instead
+    /// would need permission to search it, not only to read it.
+    pub fn duplicate(dir: BorrowedFd) -> Result<Dir, Errno> {
+        reader::Handle::new(rustix::io::fcntl_dupfd_cloexec(dir, 0)?).map(Dir)
+    }
     /// Opens the directory at `path`, which may have any length.
     pub fn open(base: BorrowedFd, path: &CStr, follow: bool) -> Result<Dir, Errno> {
         match Dir::open_short(base, path, follow) {

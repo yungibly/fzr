@@ -246,7 +246,8 @@ fn edit(t: &Tree, rng: &mut Rng) {
     let file = if files.is_empty() { new.clone() } else { rng.pick(&files).clone() };
     let within = dir.strip_prefix("t").unwrap().to_str().unwrap().to_owned();
     let rules = |rng: &mut Rng| {
-        let line = |rng: &mut Rng| *rng.pick(&["*.o", "a", "/b", "!e.o", "sub/", "c/d", "!a", "*", "!*/", "g"]);
+        let line =
+            |rng: &mut Rng| *rng.pick(&["*.o", "a", "/b", "!e.o", "sub/", "c/d", "!a", "*", "!*/", "g"]);
         format!("{}\n{}\n", line(rng), line(rng))
     };
     match rng.below(24) {
@@ -331,7 +332,10 @@ fn random_edits_between_runs() {
                 // What stayed the same is known to be the same.
                 let (again, stats) = run(&opts, &t.caching());
                 assert_eq!(again, got, "seed {seed}, step {step}, {opts:?}, {stats:?}");
-                assert!(stats.dirs_read <= dirs_with_links(&t.root), "seed {seed}, step {step}, {opts:?}, {stats:?}");
+                assert!(
+                    stats.dirs_read <= dirs_with_links(&t.root),
+                    "seed {seed}, step {step}, {opts:?}, {stats:?}"
+                );
             }
             (0..rng.below(4)).for_each(|_| edit(&t, &mut rng));
         }
