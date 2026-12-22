@@ -238,7 +238,7 @@ impl Simd for Neon {
         r
     }
     #[inline(always)]
-    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> V {
+    unsafe fn row(text: *const u8, rows: &[u32], i: usize) -> V {
         unsafe { vld1q_u8(text.add(rows[i] as usize)) }
     }
     #[inline(always)]

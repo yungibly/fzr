@@ -145,12 +145,12 @@ fn item_lengths_and_places() {
         0, 1, 2, 3, 15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129, 191, 192, 193, 253, 254, 255,
         256, 257, 700,
     ];
-    let mut r = Rng(7);
+    let mut r = Rng(var("FZR_SEED", 7) as u64);
     for round in 0..var("FZR_ROUNDS", 500) {
         let alphabet: &[u8] = [&b"ab"[..], b"abB/ x", b"ab/_-xyzABZ01 "][r.below(3)];
         let mut text = Vec::new();
         let mut items = Vec::new();
-        for _ in 0..r.below(300) {
+        for _ in 0..1 + r.below(300) {
             for _ in 0..[0, 1, 1, 70][r.below(4)] * r.below(2) {
                 text.push(b"\nab\xff"[r.below(4)]);
             }

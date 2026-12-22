@@ -202,7 +202,7 @@ impl Simd for Portable {
     #[inline(always)]
     unsafe fn prefetch(_: *const u8) {}
     #[inline(always)]
-    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> A {
+    unsafe fn row(text: *const u8, rows: &[u32], i: usize) -> A {
         A(unsafe { text.add(rows[i] as usize).cast::<[u8; N]>().read() })
     }
     #[inline(always)]

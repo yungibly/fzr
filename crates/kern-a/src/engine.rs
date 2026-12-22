@@ -239,20 +239,25 @@ impl Input<'_> {
         // more than PAD are read into the padding that follows the text;
         // beyond that, reads are moved to where they stay inside of it.
         unsafe {
-            let (g, first) = (&*self.group, self.first + way * S::LANES);
+            let g = &*self.group;
+            let first = if S::WAYS == 1 { 0 } else { self.first + way * S::LANES };
+            let (off, len) = (&g.off[first..][..S::LANES], &g.len[first..][..S::LANES]);
             if at + BLOCK <= g.shortest {
-                return S::transpose(self.text.as_ptr().add(at), &g.off, first);
+                return S::transpose(self.text.as_ptr().add(at), off);
             }
             let mut cols = if at + BLOCK <= g.shortest + fzr_core::PAD {
-                S::transpose(self.text.as_ptr().add(at), &g.off, first)
+                S::transpose(self.text.as_ptr().add(at), off)
             } else {
                 let last = self.text.len() - BLOCK;
-                let off = g.off.map(|o| (o as usize + at).min(last) as u32);
-                S::transpose(self.text.as_ptr(), &off, first)
+                let mut moved = [0; MAX_LANES];
+                for (to, &o) in moved.iter_mut().zip(off) {
+                    *to = (o as usize + at).min(last) as u32;
+                }
+                S::transpose(self.text.as_ptr(), &moved)
             };
             let mut left = Line([0; 64]);
             for l in 0..S::LANES {
-                left.0[l] = g.len[first + l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
+                left.0[l] = len[l].saturating_sub(at as u32).min(BLOCK as u32) as u8;
             }
             let left = S::load(left.0.as_ptr());
             for (c, col) in cols.iter_mut().enumerate() {

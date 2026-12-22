@@ -499,8 +499,7 @@ impl<const M: usize> Scorer<'_, M> {
     unsafe fn columns(&self, g: &Group, at: usize) -> ([__m512i; BLOCK], __m512i) {
         // SAFETY: the caller's promises to `score`.
         unsafe {
-            let rows = g.row.first_chunk().unwrap_unchecked();
-            let mut codes = Avx512::transpose(self.codes.add(at), rows, 0);
+            let mut codes = Avx512::transpose(self.codes.add(at), &g.row);
             if at == 0 {
                 // Whether the lane has the pattern's first character does not
                 // change, and the index does not matter if it has another.
@@ -566,8 +565,7 @@ impl<const M: usize> Scorer<'_, M> {
             let longest = g.longest();
             for at in (0..longest).step_by(BLOCK) {
                 let (codes, left) = self.columns(g, at);
-                let rows_at = g.row.first_chunk().unwrap_unchecked();
-                let positions = Avx512::transpose(self.positions.add(at), rows_at, 0);
+                let positions = Avx512::transpose(self.positions.add(at), &g.row);
                 for c in 0..BLOCK.min(longest - at) {
                     // The text left out since the column before.
                     let left_out = Avx512::sub(Avx512::sub(positions[c], last), one);

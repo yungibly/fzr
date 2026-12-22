@@ -206,7 +206,7 @@ impl Simd for Avx512 {
         }
     }
     #[inline(always)]
-    unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m512i {
+    unsafe fn row(text: *const u8, rows: &[u32], i: usize) -> __m512i {
         unsafe {
             let z = _mm512_castsi128_si512(row_128(text, rows, i));
             let z = _mm512_inserti32x4::<1>(z, row_128(text, rows, i + 16));
@@ -475,7 +475,7 @@ macro_rules! no_mask_registers {
                 }
             }
             #[inline(always)]
-            unsafe fn row(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> $v {
+            unsafe fn row(text: *const u8, rows: &[u32], i: usize) -> $v {
                 unsafe { $row(text, rows, i) }
             }
             #[inline(always)]
@@ -487,12 +487,12 @@ macro_rules! no_mask_registers {
 }
 
 #[inline(always)]
-unsafe fn row_128(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m128i {
+unsafe fn row_128(text: *const u8, rows: &[u32], i: usize) -> __m128i {
     // SAFETY: `Simd::row` demands 16 readable bytes here.
     unsafe { _mm_loadu_si128(text.add(rows[i] as usize).cast()) }
 }
 #[inline(always)]
-unsafe fn row_256(text: *const u8, rows: &[u32; MAX_LANES], i: usize) -> __m256i {
+unsafe fn row_256(text: *const u8, rows: &[u32], i: usize) -> __m256i {
     // SAFETY: as for `row_128`; the CPU has AVX2.
     unsafe {
         let low = _mm256_castsi128_si256(row_128(text, rows, i));
