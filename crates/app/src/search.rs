@@ -96,6 +96,9 @@ pub struct Found {
     pub header: Arc<Vec<HeaderLine>>,
     /// Number of items, without header lines.
     pub count: usize,
+    /// How many of these the source has taken back: files that a saved list
+    /// still had, or lines that have changed.
+    pub withdrawn: usize,
     /// All items were there.
     pub complete: bool,
     pub limited: bool,
@@ -236,6 +239,8 @@ struct Worker {
     /// where kills had to be undone.
     shown: Snapshot,
     replaced: Vec<Arc<Chunk>>,
+    /// Items that `replaced` was made to bring back.
+    revived: HashSet<u32>,
     header_lines: u32,
     /// Items below this index are dead because they are header lines or fell
     /// off the end of `--tail`.
@@ -270,6 +275,7 @@ impl Worker {
             derived: None,
             shown: Snapshot::default(),
             replaced: Vec::new(),
+            revived: HashSet::new(),
             header_lines: 0,
             skipped: 0,
             excluded: 0,
@@ -287,9 +293,11 @@ impl Worker {
 
     /// Forgets what was derived from the raw items.
     fn start_over(&mut self) {
-        self.derived = self.view.as_ref().map(|v| Derived::new((**v).clone()));
+        let first = self.raw.chunks.first().map_or(0, |c| c.base());
+        self.derived = self.view.as_ref().map(|v| Derived::new((**v).clone(), first));
         self.shown = Snapshot::default();
         self.replaced.clear();
+        self.revived.clear();
         self.skipped = 0;
         self.excluded = 0;
         self.missing.clear();
@@ -327,6 +335,9 @@ impl Worker {
             }
         }
         load.store.refresh(&mut self.raw);
+        if r.tail > 0 && self.header.len() >= self.header_lines.min(MAX_HEADER) as usize {
+            self.trim(&load.store, self.raw.total.saturating_sub(r.tail));
+        }
         self.follow();
         self.kill(r, load.id);
 
@@ -339,6 +350,8 @@ impl Worker {
         }
         let dead: usize = self.shown.chunks.iter().map(|c| c.dead_count()).sum();
         let len: usize = self.shown.chunks.iter().map(|c| c.len()).sum();
+        let start = self.shown.chunks.first().map_or(self.shown.total, |c| c.base());
+        let ours = self.skipped.saturating_sub(start) as usize + self.missing.len();
         let raw = self.view.is_some().then(|| self.raw.clone());
         Some(Found {
             request: number,
@@ -352,6 +365,7 @@ impl Worker {
             all,
             header: self.header.clone(),
             count: len - dead + self.missing.len(),
+            withdrawn: dead.saturating_sub(ours),
             complete,
             limited: load.limited(),
             error: load.error().map(str::to_owned),
@@ -380,6 +394,12 @@ impl Worker {
         }
         self.shown = base;
         for (chunk, new) in self.shown.chunks.iter_mut().zip(&self.replaced) {
+            // The copy has to lose what has been taken back since.
+            for i in (0..chunk.len()).filter(|&i| chunk.is_dead(i)) {
+                if !self.revived.contains(&(chunk.base() + i as u32)) {
+                    new.kill(i);
+                }
+            }
             *chunk = new.clone();
         }
     }
@@ -388,15 +408,23 @@ impl Worker {
     /// those the user excluded.
     fn kill(&mut self, r: &Request, load: u64) {
         let total = self.shown.total;
+        // Not zero if others have been trimmed.
+        let start = |s: &Snapshot| s.chunks.first().map_or(total, |c| c.base());
         let header = self.header_lines.min(total);
         if self.header.len() < header.min(MAX_HEADER) as usize {
             let line = |i: u32| {
                 let (chunk, n) = self.shown.locate(i);
                 (chunk.text(n).to_vec(), chunk.colors(n).to_vec())
             };
-            self.header = Arc::new((0..header.min(MAX_HEADER)).map(line).collect());
+            self.header = Arc::new((start(&self.shown)..total).take(header.min(MAX_HEADER) as usize).map(line).collect());
         }
         let first = if r.tail > 0 { header.max(total.saturating_sub(r.tail)) } else { header };
+        if r.tail > 0 {
+            // The searcher does not have to know them, and marking each item
+            // takes longer than some programs need to print it.
+            let gone = self.shown.chunks.partition_point(|c| c.base() + c.len() as u32 <= first);
+            self.shown.chunks.drain(..gone);
+        }
         if first > self.skipped {
             for chunk in &self.shown.chunks {
                 let end = chunk.base() + chunk.len() as u32;
@@ -410,7 +438,8 @@ impl Worker {
             self.skipped = first;
         }
         if r.excluded.0 == load {
-            for &index in r.excluded.1.iter().skip(self.excluded).filter(|&&i| i < total) {
+            let start = start(&self.shown);
+            for &index in r.excluded.1.iter().skip(self.excluded).filter(|&&i| (start..total).contains(&i)) {
                 let (chunk, i) = self.shown.locate(index);
                 if !chunk.is_dead(i) {
                     chunk.kill(i);
@@ -420,18 +449,27 @@ impl Worker {
             self.excluded = r.excluded.1.len();
         }
         self.missing.retain(|i| *i >= first);
-        if r.tail > 0 {
-            // The searcher does not have to know them.
-            let gone = self.shown.chunks.partition_point(|c| c.base() + c.len() as u32 <= first);
-            self.shown.chunks.drain(..gone);
+    }
+
+    /// Frees the chunks that hold only items before the index `first`, which
+    /// no request can bring back.
+    fn trim(&mut self, store: &Store, first: u32) {
+        let first = self.derived.as_ref().map_or(first, |d| first.min(d.needs()));
+        let gone = self.raw.chunks.partition_point(|c| c.base() + c.len() as u32 <= first);
+        store.trim(first);
+        self.raw.chunks.drain(..gone);
+        if let Some(d) = &self.derived {
+            d.trim(first);
         }
+        self.mirrored.drain(..gone.min(self.mirrored.len()));
+        self.replaced.drain(..gone.min(self.replaced.len()));
     }
 
     /// Replaces the chunks with the first `covered` items by copies in which
     /// nothing is dead that `kill` would not kill again.
     fn revive(&mut self, covered: u32, r: &Request, load: u64) {
         self.follow();
-        let store = Store::new();
+        let store = Store::starting_at(self.shown.chunks.first().map_or(0, |c| c.base()));
         for chunk in self.shown.chunks.iter().take_while(|c| c.base() < covered) {
             let mut b = ChunkBuilder::with_capacity(chunk.raw().len(), chunk.len());
             for i in 0..chunk.len() {
@@ -440,20 +478,19 @@ impl Worker {
             store.push(b);
         }
         let new = store.snapshot().chunks;
-        if self.derived.is_none() {
-            // The walker's removals have to survive.
-            let excluded: &[u32] = if r.excluded.0 == load { &r.excluded.1[..self.excluded] } else { &[] };
-            let excluded: HashSet<u32> = excluded.iter().copied().collect();
-            for (old, new) in self.shown.chunks.iter().zip(&new) {
-                for i in (0..old.len()).filter(|&i| old.is_dead(i)) {
-                    let index = old.base() + i as u32;
-                    if index >= self.skipped && !excluded.contains(&index) {
-                        new.kill(i);
-                    }
+        // The walker's removals have to survive.
+        let excluded: &[u32] = if r.excluded.0 == load { &r.excluded.1[..self.excluded] } else { &[] };
+        let excluded: HashSet<u32> = excluded.iter().copied().collect();
+        for (old, new) in self.shown.chunks.iter().zip(&new) {
+            for i in (0..old.len()).filter(|&i| old.is_dead(i)) {
+                let index = old.base() + i as u32;
+                if index >= self.skipped && !excluded.contains(&index) {
+                    new.kill(i);
+                } else {
+                    self.revived.insert(index);
                 }
             }
         }
-        self.mirrored.iter_mut().take(new.len()).for_each(|n| *n = 0);
         self.replaced = new;
         self.skipped = 0;
         self.excluded = 0;
@@ -462,21 +499,21 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::exec::Shell;
     use crate::source::{Input, Job, Reading};
     use fzr_matcher::fields::{Delimiter, Template};
     use std::sync::mpsc::{Receiver, channel};
 
-    struct Bench {
+    pub struct Bench {
         search: Search,
         found: Receiver<Found>,
         reading: Reading,
     }
 
     impl Bench {
-        fn new() -> Bench {
+        pub fn new() -> Bench {
             let pool = Pool::new(2);
             let (send, found) = channel();
             let search = Search::start(pool.clone(), Box::new(move |f| send.send(f).unwrap()));
@@ -486,7 +523,7 @@ mod tests {
             let job = Input::Command(Job::new(command.into()));
             Load::start(job, sync, &self.reading, Arc::new(self.search.notify()))
         }
-        fn request(&self, command: &str) -> Request {
+        pub fn request(&self, command: &str) -> Request {
             Request {
                 load: self.load(command, false),
                 query: String::new(),
@@ -499,7 +536,7 @@ mod tests {
             }
         }
         /// The final results of the request.
-        fn ask(&self, r: &Request) -> Found {
+        pub fn ask(&self, r: &Request) -> Found {
             let number = self.search.submit(r.clone());
             loop {
                 let f = self.found.recv_timeout(Duration::from_secs(10)).expect("no results");
@@ -534,6 +571,28 @@ mod tests {
         assert_eq!((f.count, f.header.len()), (6, 0), "excluded items still count");
     }
 
+    /// Files that are gone must not come back with the header lines.
+    #[test]
+    fn withdrawn_items_stay_away_when_the_header_shrinks() {
+        let template = Some(Template::parse("{1}").unwrap());
+        let view = Some(Arc::new(View { template, delimiter: Delimiter::Awk, ansi: false }));
+        for view in [None, view] {
+            let b = Bench::new();
+            let mut r = b.request("seq 7");
+            (r.view, r.header_lines) = (view, 2);
+            r.excluded = (r.load.id, Arc::new(vec![6]));
+            b.ask(&r);
+            let withdraw = |i: usize| r.load.store.snapshot().chunks[0].kill(i);
+            withdraw(3);
+            assert_eq!(texts(&b.ask(&r)), ["3", "5", "6"]);
+            r.header_lines = 0;
+            assert_eq!(texts(&b.ask(&r)), ["1", "2", "3", "5", "6"]);
+            withdraw(4);
+            let f = b.ask(&r);
+            assert_eq!((texts(&f), f.withdrawn), (["1", "2", "3", "6"].map(String::from).to_vec(), 2));
+        }
+    }
+
     #[test]
     fn a_view_changes_what_is_searched() {
         let b = Bench::new();
@@ -564,6 +623,33 @@ mod tests {
         assert_eq!((texts(&f), f.count), (vec!["99998".to_owned(), "99999".into(), "100000".into()], 3));
         assert_eq!(f.header[0].0, b"1");
         assert_eq!(f.matches.get(0), Some(99997), "items keep their indexes");
+    }
+
+    /// An endless producer must not fill the memory.
+    #[test]
+    fn items_before_the_tail_are_freed() {
+        let b = Bench::new();
+        let mut r = b.request("seq 200000");
+        r.tail = 3;
+        let f = b.ask(&r);
+        let last = ["199998", "199999", "200000"];
+        assert_eq!((texts(&f), f.items.shown.total), (last.map(String::from).to_vec(), 200_000));
+        let kept = r.load.store.snapshot();
+        assert!(kept.chunks[0].base() > 100_000 && kept.chunks.len() <= f.items.shown.chunks.len(), "all is still there");
+
+        // Whatever makes the thread start over finds only the rest.
+        r.excluded = (r.load.id, Arc::new(vec![5, 199_998]));
+        assert_eq!(texts(&b.ask(&r)), ["199998", "200000"]);
+        let template = Some(Template::parse("<{1}>{n}").unwrap());
+        r.view = Some(Arc::new(View { template, delimiter: Delimiter::Awk, ansi: false }));
+        let f = b.ask(&r);
+        assert_eq!(texts(&f), ["<199998>199997", "<200000>199999"]);
+        assert_eq!(&*f.items.output(199_999), b"200000");
+        for (lines, left) in [(2, 2), (199_999, 1), (200_000, 0), (0, 2)] {
+            r.header_lines = lines;
+            let f = b.ask(&r);
+            assert_eq!((texts(&f).len(), f.header.is_empty()), (left, lines == 0));
+        }
     }
 
     #[test]

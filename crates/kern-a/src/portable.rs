@@ -33,7 +33,8 @@ fn join(v: [u16; N]) -> [A; 2] {
 // demands. No instruction set is assumed.
 impl Simd for Portable {
     const LANES: usize = N;
-    const WAYS: usize = 1;
+    // No faster than 1 here, but it lets every machine test that code.
+    const WAYS: usize = 4;
     const ROWS: usize = 2;
     type V = A;
     type M = A;

@@ -48,7 +48,8 @@ impl Items {
 pub struct Derived {
     view: View,
     store: Arc<Store>,
-    done: usize,
+    /// Number of raw items that have been taken over.
+    done: u32,
     /// Colour at the end of the last line.
     state: Style,
 }
@@ -57,14 +58,26 @@ pub struct Derived {
 const BATCH: usize = 64;
 
 impl Derived {
-    pub fn new(view: View) -> Derived {
-        Derived { view, store: Store::new(), done: 0, state: Style::default() }
+    /// For items from the index `first` on.
+    pub fn new(view: View, first: u32) -> Derived {
+        Derived { view, store: Store::starting_at(first), done: first, state: Style::default() }
     }
 
-    /// Adds the chunks of `raw` that are new since the last call.
+    /// Raw items from this index on are yet to be looked at.
+    pub fn needs(&self) -> u32 {
+        // Colours can go on from any line to the next.
+        if self.view.ansi { self.done } else { u32::MAX }
+    }
+
+    /// Adds the chunks of `raw` that are new since the last call. Those that
+    /// have been trimmed in the meantime are left out.
     pub fn follow(&mut self, raw: &Snapshot, pool: &Pool) {
-        let new = &raw.chunks[self.done..];
-        self.done = raw.chunks.len();
+        let first = raw.chunks.first().map_or(0, |c| c.base());
+        if first > self.done {
+            (self.store, self.done) = (Store::starting_at(first), first);
+        }
+        let new = &raw.chunks[raw.chunks.partition_point(|c| c.base() < self.done)..];
+        self.done = raw.total;
         if self.view.ansi {
             // Colours can go on in the next line.
             for chunk in new {
@@ -85,6 +98,11 @@ impl Derived {
 
     pub fn snapshot(&self) -> Snapshot {
         self.store.snapshot()
+    }
+
+    /// As [`Store::trim`].
+    pub fn trim(&self, first: u32) {
+        self.store.trim(first);
     }
 }
 
@@ -186,7 +204,7 @@ mod tests {
     fn items(view: View, lines: &[&str]) -> Items {
         let store = Store::new();
         let pool = Pool::new(2);
-        let mut derived = Derived::new(view.clone());
+        let mut derived = Derived::new(view.clone(), 0);
         // Several chunks, taken in two steps.
         for part in lines.chunks(2) {
             let mut b = ChunkBuilder::new();
@@ -217,7 +235,7 @@ mod tests {
             b.push(format!("x {i}").as_bytes());
             store.push(b);
         }
-        let mut derived = Derived::new(view("2", false));
+        let mut derived = Derived::new(view("2", false), 0);
         derived.follow(&store.snapshot(), &pool);
         let shown = derived.snapshot();
         assert_eq!(shown.total, 200);

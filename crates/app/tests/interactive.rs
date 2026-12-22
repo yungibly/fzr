@@ -60,10 +60,12 @@ fn typing_ahead_of_the_search() {
     if is_fzf() {
         return;
     }
-    let mut s = Session::start("seq 500000 | $FZR");
-    s.see("500000/500000");
-    s.keys("499999\r");
-    ends(s, 0, "499999\n");
+    for bind in ["enter:accept", "enter:transform:echo accept"] {
+        let mut s = Session::start(&format!("seq 500000 | $FZR --bind '{bind}'"));
+        s.see("500000/500000");
+        s.keys("499999\r");
+        ends(s, 0, "499999\n");
+    }
 }
 
 #[test]
@@ -153,6 +155,17 @@ fn actions_in_a_row() {
     ends(s, 0, "x{q}\nx{q}\n4\n");
 }
 
+/// The list has become shorter than the cursor was far up.
+#[test]
+fn accept_after_the_list_has_shrunk() {
+    for accept in ["ctrl-a:change-query(99)+wait+accept", "ctrl-a:change-query(99),result-final:transform:[ $FZF_QUERY ] && echo accept"] {
+        let mut s = Session::start(&format!("seq 100 | $FZR --no-unicode --bind 'load:pos(50),{accept}'"));
+        s.see("> 50");
+        s.keys(CTRL_A);
+        ends(s, 0, "99\n");
+    }
+}
+
 #[test]
 fn jump_labels() {
     let mut s = Session::start("seq 100 | $FZR --bind ctrl-a:jump-accept --no-unicode --no-info --no-scrollbar");
@@ -198,6 +211,24 @@ fn reload_replaces_the_items() {
     ends(s, 0, "last\n");
 }
 
+/// A command that is only just being started ends with the finder, too.
+#[test]
+fn leave_while_a_command_starts() {
+    // The shell takes a while to be found.
+    let path = "PATH=$(printf '/none%.0s:' $(seq 10000))$PATH";
+    let finder = "$FZR --with-shell 'sh -c' --prompt \"$i> \" --bind 'change:reload(sleep 0.5; echo > late)'";
+    let runs = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let list = runs.join(" ");
+    let mut s = Session::start(&format!("for i in {list}; do echo 1 | {path} {finder}; done; sleep 1; test ! -e late"));
+    for (ms, run) in runs.iter().enumerate() {
+        s.until("next one", |s| s.shows(&format!("{run}>")) && s.shows("1/1"));
+        s.keys("x");
+        std::thread::sleep(Duration::from_millis(ms as u64));
+        s.keys("\x03");
+    }
+    ends(s, 0, "");
+}
+
 #[test]
 fn other_programs() {
     let line = "seq 9 | $FZR -m --bind 'ctrl-a:execute(echo hello {}; read line < /dev/tty; echo \"$line\" {} > read),\
@@ -216,6 +247,25 @@ fn other_programs() {
     s.see("(2)");
     s.keys(CTRL_B);
     ends(s, 0, "2 1  1\n");
+}
+
+/// ctrl-c ends a command that everything waits for. fzf waits for its output.
+#[test]
+fn interrupted_commands() {
+    if is_fzf() {
+        return;
+    }
+    // The shell is not the only one to have the output open.
+    let bind = "ctrl-a:transform-query(echo > started; sleep 60 | cat; echo late),ctrl-b:transform-query(echo abc)";
+    let mut s = Session::start(&format!("seq 100 | $FZR --bind '{bind}'"));
+    s.see("100/100");
+    s.keys(CTRL_A);
+    s.see_file("started", "\n");
+    s.keys("\x03");
+    s.keys(CTRL_B);
+    s.see("> abc");
+    s.keys(ESC);
+    ends(s, 130, "");
 }
 
 #[test]
@@ -416,6 +466,22 @@ fn contents_of_files() {
     s.keys(" two");
     s.see("1/1");
     s.keys(ENTER);
+    ends(s, 0, "src/lib.rs:2:1:needle two\n");
+}
+
+/// Enter waits for the contents to be searched, too.
+#[test]
+fn typing_ahead_of_a_content_search() {
+    if is_fzf() {
+        return;
+    }
+    let dir = tree();
+    // Enough to be busy for a moment.
+    let line = "all work and no play makes a dull boy\n".repeat(200);
+    (0..200).for_each(|i| dir.write(&format!("work/{i}"), &line));
+    let mut s = Session::with(100, 12, dir, "$FZR --grep");
+    s.see("0/0");
+    s.keys(&format!("needle two{ENTER}"));
     ends(s, 0, "src/lib.rs:2:1:needle two\n");
 }
 
