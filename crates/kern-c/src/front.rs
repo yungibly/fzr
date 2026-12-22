@@ -54,15 +54,14 @@ pub trait Front {
     /// `s` have room for them.
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream);
     /// Puts what `text[from..from + len]` adds to the stream at `n`, and
-    /// returns how many characters. The rest is as above.
-    ///
-    /// # Safety
-    /// As above for all blocks begun.
+    /// returns how many characters. Reads `blocks` blocks, or more if there
+    /// are more. The rest is as above.
     unsafe fn item(
         &self,
         text: *const u8,
         from: usize,
         len: usize,
+        blocks: usize,
         s: &mut Stream,
         n: usize,
     ) -> usize;
@@ -72,11 +71,10 @@ pub trait Front {
 /// so only up to the end of a page.
 pub const AHEAD: usize = 4096;
 
-/// The characters of an item that a block has, given how many bytes of the
-/// item start with it.
+/// The first `n` of 64 bits, or all of them.
 #[inline(always)]
-pub fn mask(left: usize) -> u64 {
-    !0 >> 64usize.saturating_sub(left)
+pub fn mask(n: usize) -> u64 {
+    1u64.checked_shl(n as u32).unwrap_or(0).wrapping_sub(1)
 }
 
 /// What the vector code of one CPU and pattern provides.
@@ -128,7 +126,7 @@ struct Scores {
 }
 impl Default for Scratch {
     fn default() -> Self {
-        let batches = || WIDTHS.map(|w| Batch::new(w as usize));
+        let batches = || WIDTHS.map(|_| Batch::new());
         Scratch {
             stream: Stream::default(),
             batches: batches(),
@@ -171,6 +169,20 @@ fn wanted(chunk: &Chunk, candidates: Option<&[u64]>, g: usize, mut bits: u64) ->
         }
     }
     bits
+}
+
+/// Position of the last bit set.
+#[inline(always)]
+fn last_of(bits: u64) -> usize {
+    63 - bits.leading_zeros() as usize
+}
+
+/// How many times `size` is enough for most of `count` things that take `sum`
+/// together. Doing always that much is faster than a loop that ends early, as
+/// the CPU guesses its end wrong for every other item.
+#[inline(always)]
+fn typical(sum: usize, count: usize, size: usize) -> usize {
+    (sum + sum / 4) / (count * size) + 1
 }
 
 /// How many of a group's items must be wanted for its text to be reduced as a
@@ -256,7 +268,7 @@ impl Scratch {
         }
         // SAFETY: the item exists.
         let item = |i: usize| unsafe { *job.items.get_unchecked(base + i) };
-        let last = item(63 - bits.leading_zeros() as usize);
+        let last = item(last_of(bits));
         let text = job.text.as_ptr();
         let mut from = item(bits.trailing_zeros() as usize).off as usize;
         let to = (last.off + last.len) as usize;
@@ -275,37 +287,55 @@ impl Scratch {
                 let b = *first.add(q / 64);
                 b.rank as usize + (b.hits << (63 - q % 64)).count_ones() as usize
             };
+            let all = rank(63 + to - from);
+            let parts = typical(all, last_of(bits) + 1, ROW).min(MAX_COLS / ROW);
+            // The end of the item before, and how much comes before that.
+            let (mut end, mut done) = (usize::MAX, 0);
             for i in ones(bits) {
                 let s = item(i);
-                let before = s.off as usize - from + 63;
-                let (a, b) = (rank(before), rank(before + s.len as usize));
+                let (off, len) = (s.off as usize, s.len as usize);
+                let before = off - from + 63;
+                // Items mostly follow each other, with one byte in between at
+                // most. SAFETY: `end` is then the end of an item.
+                let next = off == end
+                    || off == end.wrapping_add(1)
+                        && job.p.code[unsafe { *job.text.get_unchecked(end) } as usize] == 0;
+                let a = if next { done } else { rank(before) };
+                (end, done) = (off + len, rank(before + len));
+                let at = (before as u8).wrapping_sub(63);
                 // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, (before as u8).wrapping_sub(63), a, b - a) };
+                unsafe { self.add(job, base + i, at, a, done - a, parts) };
             }
         } else {
-            self.stream.reserve(bits.count_ones() as usize * MAX_LEN.div_ceil(64));
+            let count = bits.count_ones() as usize;
+            self.stream.reserve(count * MAX_LEN.div_ceil(64));
+            let blocks = typical(to - from, last_of(bits) + 1, 64).min(MAX_LEN / 64);
             let (mut n, mut ends) = (0, [0; 65]);
             for (k, i) in ones(bits).enumerate() {
                 let s = item(i);
                 let (from, len) = (s.off as usize, s.len as usize);
-                // SAFETY: the blocks start inside of the item, behind which
-                // `PAD` bytes are readable.
-                n += unsafe { job.e.item(text, from, len, &mut self.stream, n) };
+                let blocks = if from + 64 * blocks <= job.text.len() { blocks } else { 1 };
+                // SAFETY: `text` ends with `PAD` readable bytes, so blocks that
+                // start inside of the item may be read. So may the others, as
+                // just checked.
+                n += unsafe { job.e.item(text, from, len, blocks, &mut self.stream, n) };
                 ends[k + 1] = n;
             }
+            let parts = typical(n, count, ROW).min(MAX_COLS / ROW);
             for (k, i) in ones(bits).enumerate() {
                 // SAFETY: that part of the stream has been written.
-                unsafe { self.add(job, base + i, 0, ends[k], ends[k + 1] - ends[k]) };
+                unsafe { self.add(job, base + i, 0, ends[k], ends[k + 1] - ends[k], parts) };
             }
         }
     }
 
     /// Puts an item with `n` characters from `start` on in the stream into a
-    /// batch. A first character would have the position `off`.
+    /// batch. A first character would have the position `off`. Copies at least
+    /// `parts` times `ROW` characters.
     ///
     /// # Safety
     /// That part of the stream must have been written, and have been
-    /// allocated by `Stream::reserve`.
+    /// allocated by `Stream::reserve`. A batch must have room for `parts`.
     #[inline(always)]
     unsafe fn add<E: Engine>(
         &mut self,
@@ -314,6 +344,7 @@ impl Scratch {
         off: u8,
         start: usize,
         n: usize,
+        parts: usize,
     ) {
         if n < job.p.pattern.len() {
             return;
@@ -346,7 +377,7 @@ impl Scratch {
                     copy(st.prev.as_ptr().add(from), b.prev.as_mut_ptr().add(to));
                 }
                 part += 1;
-                if ROW * part >= n {
+                if ROW * part >= n && part >= parts {
                     break;
                 }
             }

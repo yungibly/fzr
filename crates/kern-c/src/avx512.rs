@@ -313,6 +313,7 @@ impl Front for Codes {
         text: *const u8,
         from: usize,
         len: usize,
+        blocks: usize,
         s: &mut Stream,
         n: usize,
     ) -> usize {
@@ -321,9 +322,9 @@ impl Front for Codes {
             let mut pos = _mm512_setzero_si512();
             let mut last = pos;
             let mut done = 0;
-            while done < len {
+            while done < len || done < 64 * blocks {
                 let v = _mm512_loadu_si512(text.add(from + done).cast());
-                let hits = self.append(v, &mut last, pos, Some(mask(len - done)), s, n + added);
+                let hits = self.append(v, &mut last, pos, Some(mask(len.saturating_sub(done))), s, n + added);
                 added += hits.count_ones() as usize;
                 pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
                 done += 64;

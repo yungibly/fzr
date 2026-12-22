@@ -1,7 +1,9 @@
 //! A [`FuzzyKernel`] that visits only the positions where pattern characters
 //! occur.
 mod bits;
+mod cell;
 mod lanes;
+mod long;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod plan;
@@ -87,6 +89,7 @@ pub struct Scratch {
     single: single::Buffers,
     lanes: lanes::Buffers,
     sparse: sparse::Buffers,
+    long_buffers: long::Buffers,
 }
 
 impl Kernel {
@@ -207,7 +210,12 @@ impl Kernel {
         unsafe { out.set_len(n) };
         if !s.long.is_empty() {
             for &i in &s.long {
-                if let Some(score) = reference_score(&self.plan.pattern, chunk.text(i as usize)) {
+                let span = items[i as usize];
+                // SAFETY: as above.
+                let score = unsafe {
+                    long::score::<S>(&self.plan, &text[span.off as usize..], span.len as usize, &mut s.long_buffers)
+                };
+                if let Some(score) = score {
                     out.push(Hit { item: i, score });
                 }
             }

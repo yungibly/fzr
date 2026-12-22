@@ -3,9 +3,9 @@
 //!
 //! fzf's matrix has a row per pattern character and a column per position. A
 //! cell's score only depends on its row's occurrences, so this visits just
-//! those. Between them the score falls by one per position, so it is kept as
-//! `score + position`, which stays put.
+//! those.
 use crate::bits::Bits;
+use crate::cell::{self, Cell, Gap};
 use crate::plan::Plan;
 use crate::simd::Simd;
 use fzr_core::ItemSpan;
@@ -215,17 +215,6 @@ fn perfect<B: Bits>(m: usize, all: B, at: impl Fn(usize) -> B, bonus: &Bonus<B>)
     (on != B::NONE && beaten == B::NONE).then_some(score)
 }
 
-/// What a row leaves behind at a position where its character occurs, for
-/// the next row to pick up right after it (upper half) or later on (lower).
-/// Each half has the score plus the position, and the bonus of the run that
-/// ends there, 0 if none does.
-type Cell = u64;
-
-#[inline(always)]
-fn cell(near: i32, run: i32, far: i32) -> Cell {
-    far as u64 | ((near + 2) as u64) << 32 | (run as u64) << 48
-}
-
 /// Scores the last row. `rows` must be sets that `score` narrowed down.
 #[inline(always)]
 unsafe fn matrix<B: Bits>(rows: &[B], cells: &mut [Vec<Cell>; 2], bonus: impl Fn(u32) -> i32) -> u16 {
@@ -236,33 +225,18 @@ unsafe fn matrix<B: Bits>(rows: &[B], cells: &mut [Vec<Cell>; 2], bonus: impl Fn
         for i in 1..rows.len() {
             let before = *rows.get_unchecked(i - 1);
             let mut row = *rows.get_unchecked(i);
-            let mut gap = i32::MIN / 2;
+            let mut gap = Gap::NONE;
             while row != B::NONE {
                 let j = row.lowest();
                 let k = (before & (row.through_lowest() >> 1)).highest();
                 row = row.without_lowest();
-                let from = if i == 1 {
-                    // The first row takes every occurrence, however good an
-                    // earlier one was.
-                    let b = bonus(k);
-                    let sum = 15 + 2 * b + k as i32;
-                    cell(sum, b.max(4), sum)
-                } else {
-                    *last.get_unchecked(k as usize)
-                };
-                let from = from >> if k + 1 == j { 32 } else { 0 };
-                let (sum, run) = ((from & 0xffff) as i32, (from >> 16 & 0xffff) as i32);
-                let b = bonus(j);
-                let score = (sum - j as i32).max(0) + 16 + b.max(run);
+                let from = if i == 1 { cell::first(k, bonus(k)) } else { *last.get_unchecked(k as usize) };
+                let (score, run) = cell::step(from, k, j, bonus(j));
                 if i == rows.len() - 1 {
                     best = best.max(score);
-                    continue;
+                } else {
+                    *next.get_unchecked_mut(j as usize) = gap.close(score, run, j);
                 }
-                let run = if run > 0 && b < 8 { run } else { run.max(b).max(4) };
-                let sum = score - 1 + j as i32;
-                let take = sum + 2 >= gap;
-                *next.get_unchecked_mut(j as usize) = if take { cell(sum, run, sum) } else { cell(gap - 2, 0, gap) };
-                gap = if take { sum } else { gap };
             }
             std::mem::swap(&mut last, &mut next);
         }

@@ -73,10 +73,11 @@ macro_rules! engine {
                 text: *const u8,
                 from: usize,
                 len: usize,
+                blocks: usize,
                 s: &mut Stream,
                 n: usize,
             ) -> usize {
-                unsafe { self.codes.item(text, from, len, s, n) }
+                unsafe { self.codes.item(text, from, len, blocks, s, n) }
             }
         }
 

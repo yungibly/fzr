@@ -127,9 +127,8 @@ pub struct Batch {
 }
 
 impl Batch {
-    /// For items of up to `cols` columns.
-    pub fn new(cols: usize) -> Batch {
-        let rows = 64 * cols.div_ceil(ROW);
+    pub fn new() -> Batch {
+        let rows = 64 * MAX_COLS.div_ceil(ROW);
         let row = Row { cur: [0; ROW], pos: [0; ROW] };
         Batch {
             fill: 0,
@@ -138,7 +137,7 @@ impl Batch {
             prev: vec![[0; ROW]; rows],
         }
     }
-    /// Appends a lane of another batch of the same size.
+    /// Appends a lane of another batch.
     #[inline(always)]
     pub fn push_lane(&mut self, from: &Batch, lane: usize) {
         for i in 0..from.tags[lane].cols().div_ceil(ROW) {
@@ -163,11 +162,13 @@ impl<L: Lanes> Widths<L> {
     #[inline(always)]
     unsafe fn new(b: &Batch) -> Self {
         let (mut cols, mut off) = ([0u8; 64], [0u8; 64]);
-        for i in 0..64 {
+        for i in 0..L::N {
             cols[i] = (b.tags[i].0 >> 32) as u8;
             off[i] = (b.tags[i].0 >> 40) as u8;
         }
-        cols[b.fill..].fill(0);
+        if b.fill < L::N {
+            cols[b.fill..].fill(0);
+        }
         let (mut least, mut most) = (255, 0);
         for &c in &cols[..L::N] {
             least = c.min(least);
@@ -308,6 +309,53 @@ unsafe fn strong_table<L: Lanes>(run: u8) -> L::V {
     unsafe { L::load(t.as_ptr()) }
 }
 
+/// What `score_short` knows of the rows before a column.
+struct State<L: Lanes, const M: usize> {
+    gap: [L::V; M],
+    first: [L::V; M],
+    /// Whether the row's match is in the previous column.
+    ran: [L::M; M],
+    /// The row's code once the row before has matched, else `PAST_END`.
+    want: [L::V; M],
+    best: L::V,
+}
+/// What `score_short` knows of a column.
+struct Now<L: Lanes> {
+    code: L::V,
+    /// Distance to the column before, and that less 1.
+    dist: L::V,
+    skipped: L::V,
+    /// What a match gains, not counting the bonus of the run it may continue.
+    alone: L::V,
+    in_run: L::V,
+    /// `first` of a new run, and the least it is for one that goes on.
+    start: L::V,
+    strong: L::V,
+}
+
+impl<L: Lanes, const M: usize> State<L, M> {
+    /// Any row but the first.
+    #[inline(always)]
+    unsafe fn row(&mut self, i: usize, codes: &[L::V; M], t: &Now<L>) {
+        unsafe {
+            let next = L::eq_and(self.ran[i - 1], t.dist, L::splat(1));
+            let diag = L::subs(self.gap[i - 1], t.skipped);
+            let score = L::add(diag, L::max_or(next, t.in_run, self.first[i - 1], t.alone));
+            let hit = L::eq(t.code, self.want[i]);
+            if i == M - 1 {
+                self.best = L::max_or(hit, self.best, score, self.best);
+                return;
+            }
+            let own = L::subs(self.gap[i], t.dist);
+            let take = L::ge_and(hit, score, own);
+            self.gap[i] = L::sub_or(take, score, L::splat(2), own);
+            self.first[i] = L::max_or(next, self.first[i - 1], t.strong, t.start);
+            self.ran[i] = take;
+            self.want[i + 1] = L::select(take, codes[i + 1], self.want[i + 1]);
+        }
+    }
+}
+
 /// Scores patterns of `M >= 2` characters, all rows at once for one column
 /// after the other. Fastest if the state of all rows fits into registers.
 /// Writes the best score of each lane, or 0.
@@ -317,67 +365,68 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
     b: &Batch,
     out: &mut [u8; 64],
 ) {
-    const { assert!(M >= 2 && M <= FULL_ROWS) };
+    const { assert!(M >= 2 && M <= 6) };
     unsafe {
         let w = Widths::<L>::new(b);
-        let mut code = [L::splat(0); M];
+        let mut codes = [L::splat(0); M];
         for i in 0..M {
-            code[i] = L::splat(d.row(i));
+            codes[i] = L::splat(d.row(i));
         }
-        let (one, two) = (L::splat(1), L::splat(2));
         let strong_of = strong_table::<L>(RUN);
-        let mut gap = [L::splat(0); M];
-        let mut first = [L::splat(0); M];
-        // Whether the row's match is in the previous column.
-        let mut ran = [L::none(); M];
-        // Whether the row has matched somewhere.
-        let mut open = [L::none(); M];
-        let mut best = L::splat(0);
+        let mut s = State::<L, M> {
+            gap: [L::splat(0); M],
+            first: [L::splat(0); M],
+            ran: [L::none(); M],
+            want: [L::splat(d.row(M)); M],
+            best: L::splat(0),
+        };
         let mut before = w.off;
         for part in 0..w.most.div_ceil(16) {
             let n = (w.most - 16 * part).min(16);
-            let t = Columns16::<L>::new::<D>(b, part, n);
+            let c = Columns16::<L>::new::<D>(b, part, n);
             for x in 0..n {
-                let c = w.within(16 * part + x, d.code(t.cur[x]));
-                let mut bonus = d.bonus(t.cur[x], t.prev[x]);
-                let dist = L::sub(t.pos[x], before);
+                let mut bonus = d.bonus(c.cur[x], c.prev[x]);
                 if part + x == 0 {
-                    let start = L::eq(before, t.pos[0]);
-                    bonus = L::select(start, d.bonus_at_start(t.cur[0]), bonus);
+                    let start = L::eq(before, c.pos[0]);
+                    bonus = L::select(start, d.bonus_at_start(c.cur[0]), bonus);
                 }
-                before = t.pos[x];
-                let skipped = L::sub(dist, one);
-                let near = L::eq(dist, one);
-                let b16 = L::add(bonus, L::splat(RUN - 2));
-                let b18 = L::add(bonus, L::splat(RUN));
-                let start = L::max(b18, L::splat(RUN + CONSECUTIVE));
-                let strong = L::lookup(strong_of, bonus);
-                for i in (1..M).rev() {
-                    let next = L::and(ran[i - 1], near);
-                    let diag = L::subs(gap[i - 1], skipped);
-                    let gain = L::max_or(next, b18, first[i - 1], b16);
-                    let hit = L::eq_and(open[i - 1], c, code[i]);
-                    let score = L::add(diag, gain);
-                    if i == M - 1 {
-                        best = L::max_or(hit, best, score, best);
-                        continue;
-                    }
-                    let own = L::subs(gap[i], dist);
-                    let take = L::ge_and(hit, score, own);
-                    gap[i] = L::sub_or(take, score, two, own);
-                    ran[i] = take;
-                    open[i] = L::or(open[i], take);
-                    first[i] = L::max_or(next, first[i - 1], strong, start);
+                let dist = L::sub(c.pos[x], before);
+                before = c.pos[x];
+                let in_run = L::add(bonus, L::splat(RUN));
+                let t = Now::<L> {
+                    code: w.within(16 * part + x, d.code(c.cur[x])),
+                    dist,
+                    skipped: L::sub(dist, L::splat(1)),
+                    alone: L::add(bonus, L::splat(RUN - 2)),
+                    in_run,
+                    start: L::max(in_run, L::splat(RUN + CONSECUTIVE)),
+                    strong: L::lookup(strong_of, bonus),
+                };
+                // From the last on, as each needs what the one before it was
+                // in the previous column. Not a loop: with constant indices
+                // the arrays live in registers.
+                if M > 5 {
+                    s.row(5, &codes, &t);
                 }
-                let hit = L::eq(c, code[0]);
+                if M > 4 {
+                    s.row(4, &codes, &t);
+                }
+                if M > 3 {
+                    s.row(3, &codes, &t);
+                }
+                if M > 2 {
+                    s.row(2, &codes, &t);
+                }
+                s.row(1, &codes, &t);
+                let hit = L::eq(t.code, codes[0]);
                 let twice = L::add(L::add(bonus, bonus), L::splat(RUN - 4));
-                gap[0] = L::select(hit, twice, L::subs(gap[0], dist));
-                ran[0] = hit;
-                open[0] = L::or(open[0], hit);
-                first[0] = start;
+                s.gap[0] = L::select(hit, twice, L::subs(s.gap[0], dist));
+                s.first[0] = t.start;
+                s.ran[0] = hit;
+                s.want[1] = L::select(hit, codes[1], s.want[1]);
             }
         }
-        L::store(out.as_mut_ptr(), best);
+        L::store(out.as_mut_ptr(), s.best);
     }
 }
 

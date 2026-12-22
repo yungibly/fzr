@@ -296,14 +296,15 @@ impl<L: Bytes> Front for Codes<L> {
         text: *const u8,
         from: usize,
         len: usize,
+        blocks: usize,
         s: &mut Stream,
         n: usize,
     ) -> usize {
         unsafe {
             let (mut added, mut done) = (0, 0);
-            while done < len {
+            while done < len || done < 64 * blocks {
                 let p = text.add(from + done);
-                let mask = mask(len - done);
+                let mask = mask(len.saturating_sub(done));
                 let hits = self.append(p, done == 0, done as u8, mask, s, n + added);
                 added += hits.count_ones() as usize;
                 done += 64;

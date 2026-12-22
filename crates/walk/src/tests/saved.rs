@@ -286,11 +286,14 @@ fn edit(t: &Tree, rng: &mut Rng) {
     }
 }
 
-fn dirs_with_links(dir: &Path) -> usize {
-    let entries: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
-    let is_link = |e: &fs::DirEntry| e.file_type().unwrap().is_symlink();
-    let dirs = entries.iter().filter(|e| e.file_type().unwrap().is_dir());
-    entries.iter().any(is_link) as usize + dirs.map(|e| dirs_with_links(&e.path())).sum::<usize>()
+/// How many of the directories that are entered hold links.
+fn dirs_with_links(opts: &WalkOptions, setup: &Setup) -> usize {
+    let opts = WalkOptions { files: false, dirs: true, cache: false, ..opts.clone() };
+    let has_link = |dir: &String| {
+        let entries = fs::read_dir(dir).unwrap().flatten();
+        entries.into_iter().any(|e| e.file_type().unwrap().is_symlink())
+    };
+    run(&opts, setup).0.into_iter().filter(has_link).count()
 }
 
 #[test]
@@ -335,10 +338,8 @@ fn random_edits_between_runs() {
                 // What stayed the same is known to be the same.
                 let (again, stats) = run(&opts, &t.caching());
                 assert_eq!(again, got, "seed {seed}, step {step}, {opts:?}, {stats:?}");
-                assert!(
-                    stats.dirs_read <= dirs_with_links(&t.root),
-                    "seed {seed}, step {step}, {opts:?}, {stats:?}"
-                );
+                let links = dirs_with_links(&opts, &t.fresh());
+                assert_eq!(stats.dirs_read, links, "seed {seed}, step {step}, {opts:?}, {stats:?}");
             }
             (0..rng.below(4)).for_each(|_| edit(&t, &mut rng));
         }

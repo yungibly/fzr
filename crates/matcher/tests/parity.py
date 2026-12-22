@@ -27,7 +27,8 @@ LATIN = """café Café CAFÉ naïve Ångström über Über ÜBER straße STRASSE
 CJK = """日本語 日本 東京都 京都 ひらがな カタカナ ｶﾀｶﾅ がぎぐ 中文 文件 文件夹 한글 한국어 파일 데이터 漢字
 資料 ドキュメント 写真 音楽 𠮷野家 １２３ 。 、 「引用」 ー""".split()
 MARKS = """e\u0301 o\u0308 n\u0303 a\u0328\u0301 a\u0301\u0328 \u0301 क्षि நி 👨\u200D👩\u200D👧 👍🏽 🇫🇷 ☃ — “q” … \u200B
-\u0363 x\u0363 \uFFFD \u0130 \u1E9E \u01C5 \u037E \u2126""".split()
+\u0363 x\u0363 \uFFFD \u0130 \u1E9E \u01C5 \u037E \u2126 กำ น้ำ ຳ \u200D \u200D👩 日\u200D本 🇫🇷🇩🇪🇯 ❤\uFE0F
+\u1112\u1161\u11AB 가\u11A8 \u0600١ foo\\bar dir\\""".split()
 SPACES = [" ", "  ", "\t", "\u00A0", "\u3000", "\u2003", "\u0085", "\x0b", "\x0c", "\r", "\u1680", "   \t "]
 JUNK = [b"\xff", b"\xe2\x82", b"\xc0\xaf", b"\xed\xa0\x80", b"\xf0\x9f\x98", b"\x80", b"\xc3", b"\xf4\x90\x80\x80"]
 
@@ -86,7 +87,7 @@ def corpora(r, paths, scale):
         "marks": many(800, mixed(MARKS + LATIN + WORDS[:9], ["", "", "/", " "])),
         "junk": many(800, junk),
         "spaces": many(800, spaced),
-        "dense": many(1500, dense("abAB1/_- .,", 24)),
+        "dense": many(1500, dense("abAB1/_- .,\\", 24)),
         "few": many(1500, dense("ab /", 9)),
         "table": many(1200, table),
         "tiny": many(3, spaced),

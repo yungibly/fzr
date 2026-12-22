@@ -465,20 +465,21 @@ impl State {
         let x = draw_text(&mut part.win, 0, y, w, 0, &prompt.text, 0..end, &runs, p.prompt, self.o.tabstop);
 
         let [before, following] = &self.query_view;
-        let mut after = x;
+        let info;
         let mut cursor = x;
         if self.line.is_empty() {
             let (n, _) = fit(&self.o.ghost, self.query_room());
-            after = part.win.put(x, y, &self.o.ghost[..n], p.ghost.style());
+            part.win.put(x, y, &self.o.ghost[..n], p.ghost.style());
+            info = x + (width(&self.o.ghost) as i32).max(1);
         } else {
             let mut pair = if self.paused { p.disabled } else { p.input };
             if !self.paused && (self.following.blocked || self.waits_visibly()) {
                 pair = pair.with_attr(Attr::DIM.0);
             }
             cursor = part.win.put(x, y, before, pair.style());
-            after = part.win.put(cursor, y, following, pair.style()).max(after);
+            info = part.win.put(cursor, y, following, pair.style()).max(x) + 1;
         }
-        self.draw_info(&mut part, after + 1, now);
+        self.draw_info(&mut part, info, now);
         if !self.following.blocked && !self.waits_visibly() && w > 0 {
             let r = part.win.rect;
             canvas.cursor(Some(((r.x + cursor.min(w - 1)) as u16, (r.y + y) as u16)));
@@ -529,7 +530,7 @@ impl State {
         (pictures[n as usize % pictures.len()].to_owned(), columns as i32)
     }
 
-    fn draw_info(&self, part: &mut Part, after_query: i32, now: Instant) {
+    fn draw_info(&self, part: &mut Part, inline_x: i32, now: Instant) {
         let p = &self.palette;
         let w = part.win.rect.w;
         if w <= 1 {
@@ -609,15 +610,15 @@ impl State {
             }
             InfoStyle::Inline => {
                 let prefix = &self.o.info_prefix;
-                let (n, _) = fit(prefix, (w - after_query).max(0) as usize);
+                let (n, _) = fit(prefix, (w - inline_x).max(0) as usize);
                 let pair = if self.spins() { p.spinner } else { p.prompt };
-                (x, row) = (part.put(after_query, 0, &prefix[..n], pair.style()), 0);
+                (x, row) = (part.put(inline_x, 0, &prefix[..n], pair.style()), 0);
             }
             InfoStyle::InlineRight => {
                 let prefix = &self.o.info_prefix;
                 row = 0;
                 if prefix.is_empty() {
-                    x = after_query.max(w - columns - spinner_room - 1);
+                    x = inline_x.max(w - columns - spinner_room - 1);
                     if spinner > 0 && x + spinner <= w {
                         if self.spins() {
                             part.put(x, 0, &picture, spin);
@@ -626,7 +627,7 @@ impl State {
                         x += (x < w - 1) as i32;
                     }
                 } else {
-                    x = after_query.max(w - columns - width(prefix) as i32 - 1);
+                    x = inline_x.max(w - columns - width(prefix) as i32 - 1);
                     let (n, _) = fit(prefix, (w - x).max(0) as usize);
                     let pair = if self.spins() { p.spinner } else { p.prompt };
                     x = part.put(x, 0, &prefix[..n], pair.style());

@@ -1,8 +1,9 @@
-// Writes src/unicode_data.rs from Go's unicode package and fzf's table of
-// Latin letters, so that characters are classified exactly as fzf does.
+// Writes src/unicode_data.rs from Go's unicode package, the uniseg package and
+// fzf's table of Latin letters, so that characters are treated exactly as fzf
+// does. In fzf's source, for its version of uniseg:
 //
-//	go build -o /tmp/unicode_data unicode_data.go
-//	/tmp/unicode_data FZF/src/algo/normalize.go > ../../src/unicode_data.rs
+//	go build -o /tmp/unicode_data MATCHER/tests/tools/unicode_data.go
+//	/tmp/unicode_data src/algo/normalize.go > MATCHER/src/unicode_data.rs
 package main
 
 import (
@@ -12,12 +13,13 @@ import (
 	"sort"
 	"strconv"
 	"unicode"
+
+	"github.com/rivo/uniseg"
 )
 
 const (
 	hasLower      = 8
 	hasNormalized = 16
-	joinsPrevious = 32
 )
 
 func class(c rune) int {
@@ -38,10 +40,25 @@ func class(c rune) int {
 
 func lower(c rune) rune { return unicode.To(unicode.LowerCase, c) }
 
-// joins reports whether c is drawn as part of the character before it.
-func joins(c rune) bool {
-	return unicode.In(c, unicode.M, unicode.Other_Grapheme_Extend) || c == 0x200D ||
-		c >= 0x1F3FB && c <= 0x1F3FF
+// kind is how c forms clusters with its neighbours, found by trying.
+func kind(c rune) int {
+	const woman, joiner = "\U0001F469", "\u200D"
+	joined := func(s string) bool { return uniseg.GraphemeClusterCount(s) == 1 }
+	s := string(c)
+	switch {
+	case joined("a" + s):
+		if joined(woman + s + joiner + woman) {
+			return 1
+		}
+		return 2
+	case joined(woman + joiner + s):
+		return 3
+	case joined(s + "a"):
+		return 4
+	case !joined(s + "\u0301"):
+		return 5
+	}
+	return 0
 }
 
 func readNormalized(path string) map[rune]rune {
@@ -87,7 +104,9 @@ func main() {
 
 	fmt.Println("\n/// `start << 8 | info`: every character from `start` to the next entry has this")
 	fmt.Println("/// `info`, which is its class plus 8 if it has a lowercase form in [`LOWER`]")
-	fmt.Println("/// and 16 if it has an entry in [`NORMALIZED`]; 32 marks combining characters.")
+	fmt.Println("/// and 16 if it has an entry in [`NORMALIZED`], plus 32 times the way it forms")
+	fmt.Println("/// clusters: 1 extends the one before, 2 likewise but not as part of an emoji, 3")
+	fmt.Println("/// is a pictograph, 4 belongs to the next character, 5 stands alone.")
 	fmt.Println("#[rustfmt::skip]\npub static INFO: &[u32] = &[")
 	l, prev := list{}, -1
 	for c := rune(0x80); c <= unicode.MaxRune; c++ {
@@ -98,9 +117,7 @@ func main() {
 		if _, ok := normalized[c]; ok {
 			info |= hasNormalized
 		}
-		if joins(c) {
-			info |= joinsPrevious
-		}
+		info |= kind(c) << 5
 		if info != prev {
 			l.add(fmt.Sprintf("0x%x", int(c)<<8|info))
 			prev = info

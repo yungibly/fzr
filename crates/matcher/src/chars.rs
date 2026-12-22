@@ -7,7 +7,6 @@ use fzr_core::kernel::{UPPER, WHITE};
 
 const HAS_LOWER: u8 = 8;
 const HAS_NORMALIZED: u8 = 16;
-const JOINS: u8 = 32;
 const REPLACEMENT: u32 = 0xFFFD;
 
 /// `INFO` spread out for the basic plane.
@@ -163,32 +162,78 @@ pub fn to_valid(text: &[u8]) -> std::borrow::Cow<'_, str> {
     s.into()
 }
 
-/// How many characters are drawn together with the first one of `text`, itself
-/// included: combining marks, emoji sequences and decomposed Hangul.
-pub fn cluster_len(text: &[u32]) -> usize {
-    let jamo = |c: u32| match c {
-        0x1100..=0x115F | 0xA960..=0xA97C => 1,
-        0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => 2,
-        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => 3,
-        _ => 0,
-    };
-    let regional = |c: u32| (0x1F1E6..=0x1F1FF).contains(&c);
-    let mut n = 1;
-    if text.len() > 1 && regional(text[0]) && regional(text[1]) {
-        n = 2;
+/// What matters about a character when text is divided into grapheme clusters.
+#[derive(Clone, Copy, PartialEq)]
+enum Cluster {
+    Other,
+    Extend,
+    Spacing,
+    Pictograph,
+    Prepend,
+    Control,
+    Joiner,
+    Flag,
+    /// Hangul: leading consonant, vowel or syllable without a final consonant,
+    /// final consonant or syllable with one.
+    L,
+    V { syllable: bool },
+    T { syllable: bool },
+}
+
+impl Cluster {
+    fn of(c: u32) -> Cluster {
+        use Cluster::*;
+        match c {
+            0..32 | 127 => Control,
+            0x200D => Joiner,
+            0x1F1E6..=0x1F1FF => Flag,
+            0x1100..=0x115F | 0xA960..=0xA97C => L,
+            0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => V { syllable: false },
+            0x11A8..=0x11FF | 0xD7CB..=0xD7FB => T { syllable: false },
+            0xAC00..=0xD7A3 if (c - 0xAC00).is_multiple_of(28) => V { syllable: true },
+            0xAC00..=0xD7A3 => T { syllable: true },
+            _ => match info(c) >> 5 {
+                1 => Extend,
+                2 => Spacing,
+                3 => Pictograph,
+                4 => Prepend,
+                5 => Control,
+                _ => Other,
+            },
+        }
     }
-    while n < text.len() {
-        let (prev, c) = (text[n - 1], text[n]);
-        let joined = match (jamo(prev), jamo(c)) {
-            (1, 1..=2) | (2, 2..=3) | (3, 3) => true,
-            _ => c >= 128 && info(c) & JOINS != 0 || prev == 0x200D && class(c) != WHITE && c >= 128,
+}
+
+/// How many characters are drawn together with the first one of `text`, itself
+/// included: the length of the first extended grapheme cluster.
+pub fn cluster_len(text: &[u32]) -> usize {
+    use Cluster::*;
+    let mut last = Cluster::of(text[0]);
+    // Whether a pictograph after a joiner continues the emoji before it.
+    let mut emoji = false;
+    for (n, &c) in text.iter().enumerate().skip(1) {
+        let this = Cluster::of(c);
+        let joined = match (last, this) {
+            (Control, _) | (_, Control) => text[n - 1] == 13 && c == 10,
+            (_, Extend | Joiner | Spacing) | (Prepend, _) => true,
+            (Joiner, Pictograph) => emoji,
+            (Flag, Flag) => true,
+            (L, L | V { .. } | T { syllable: true }) => true,
+            (V { .. }, V { syllable: false } | T { syllable: false }) => true,
+            (T { .. }, T { syllable: false }) => true,
+            _ => false,
         };
         if !joined {
-            break;
+            return n;
         }
-        n += 1;
+        emoji = this == Joiner && last == Pictograph;
+        last = match (last, this) {
+            (Pictograph, Extend) => Pictograph,
+            (Flag, Flag) => Other,
+            _ => this,
+        };
     }
-    n
+    text.len()
 }
 
 #[cfg(test)]
@@ -252,7 +297,9 @@ mod tests {
     fn clusters() {
         let len = |s: &str| cluster_len(&s.chars().map(|c| c as u32).collect::<Vec<_>>());
         for (s, n) in [("ab", 1), ("e\u{301}x", 2), ("한글", 1), ("\u{1112}\u{1161}\u{11ab}\u{1100}", 3),
-                       ("👨\u{200D}👩\u{200D}👧x", 5), ("🇫🇷🇩🇪", 2), ("👍🏽 ", 2)] {
+                       ("👨\u{200D}👩\u{200D}👧x", 5), ("🇫🇷🇩🇪", 2), ("👍🏽 ", 2), ("\u{200D}👩", 1),
+                       ("日\u{200D}👩", 2), ("👍🏽\u{200D}👩", 4), ("กำ", 2), ("가\u{11a8}가", 2),
+                       ("\u{600}12", 2), ("\t\u{301}", 1), ("\r\n", 2)] {
             assert_eq!(len(s), n, "{s}");
         }
     }
