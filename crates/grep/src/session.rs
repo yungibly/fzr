@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::files::{Context, Loaded, Names, Slot};
 use crate::items::{Batch, Done, Output};
 use crate::lines::{Hit, Line, Scan};
-use crate::memo::{Bases, Entry, Memo};
+use crate::memo::{Bases, Entry, Found, Memo};
 use crate::query::{Cache, Plan, Relation};
 use crate::text::Unit;
 use crate::{GrepError, GrepOptions, GrepStats};
@@ -375,8 +375,7 @@ struct Search<'a> {
     out: Output<'a>,
     /// By worker number.
     workers: Vec<Mutex<Worker>>,
-    /// Matching lines by unit id.
-    found: Mutex<Vec<(usize, Box<[Hit]>)>>,
+    found: Mutex<Found>,
 }
 
 #[derive(Default)]
@@ -472,7 +471,7 @@ impl Search<'_> {
         units.retain(|(_, _, u)| {
             let nothing = matches!(self.bases.lines(u.id), Some((_, [])));
             if nothing {
-                self.found.lock().unwrap().push((u.id, Box::default()));
+                self.found.lock().unwrap().add(u.id, Vec::new());
             }
             !nothing
         });
@@ -534,7 +533,7 @@ impl Search<'_> {
             Some(lines) => scan.among(lines, each),
             None => scan.all(&ranges, each),
         }
-        self.found.lock().unwrap().push((unit.id, hits.into()));
+        self.found.lock().unwrap().add(unit.id, hits);
         Done { unit: unit.id, items: batch.take(piece), piece_of }
     }
 
