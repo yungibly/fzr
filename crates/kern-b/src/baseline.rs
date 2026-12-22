@@ -1,5 +1,5 @@
 //! Plain Rust, and on x86-64 what every such CPU has.
-use crate::simd::{Aligned, HIGH, Sets, Simd};
+use crate::simd::{Aligned, Sets, Simd};
 
 #[derive(Clone, Copy)]
 pub struct Baseline;
@@ -62,12 +62,14 @@ impl Simd for Baseline {
     }
     #[inline(always)]
     unsafe fn within<const K: usize>(p: *const u8, sets: &Sets<K>) -> [u64; K] {
-        let mut out = [0; K];
+        let mut flags = [0; 64];
         for i in 0..64 {
-            let b = unsafe { *p.add(i) } as usize;
-            for (out, low) in out.iter_mut().zip(&sets.low) {
-                *out |= ((low.0[b & 15] & HIGH.0[b >> 4] != 0) as u64) << i;
-            }
+            flags[i] = sets.flags.0[unsafe { *p.add(i) } as usize & 127];
+        }
+        let mut out = [0; K];
+        for k in 0..K {
+            // SAFETY: `flags` is a block of its own.
+            out[k] = unsafe { block!(flags.as_ptr(), |v| each!(|i| all_if(v[i] << k & 128 != 0))) };
         }
         out
     }

@@ -127,7 +127,9 @@ impl<L: Lanes> Single<L> {
             pair: [table::<L>(&low), table::<L>(&high)],
             sets: bits,
             all_strong: weak().next().is_none(),
-            after: std::array::from_fn(|b| if b < 256 { score(bonus(class(b as u8), c)) } else { 0 }),
+            after: std::array::from_fn(
+                |b| if b < 256 { score(bonus(class(b as u8), c)) } else { 0 },
+            ),
             at_start: score(bonus(initial, c)),
             weak: [0, score(least), score(better)],
         })

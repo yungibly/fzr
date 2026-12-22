@@ -33,8 +33,6 @@ pub static PLACES: ([u64; 256], [u8; 256]) = {
 
 /// A few sets of ASCII characters, to look bytes up in all of them at once.
 /// Bytes from 128 on may count as any other.
-// `flags` is for AVX-512 alone.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub struct Sets<const K: usize> {
     /// `low[k][b & 15] & HIGH[b >> 4]` is not 0 if `b` is in set `k`.

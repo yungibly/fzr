@@ -9,6 +9,7 @@
 use crate::layout::{Items, Layout};
 use crate::plan::Plan;
 use crate::simd::{Aligned, Sets, Simd, repeat};
+use std::hint::select_unpredictable;
 use std::ops::Range;
 
 /// Longest pattern handled here, and most different characters in it.
@@ -271,7 +272,8 @@ pub unsafe fn add<S: Simd>(t: &Tables, items: Items, id: u32, buf: &mut Buffers)
             let ends = S::find(q, t.edges[1].0, t.edges[1].1) & there;
             last = if ends != 0 { w * 64 + 63 - ends.leading_zeros() as usize } else { last };
         }
-        // `gather` needs a byte before each block.
+        // `gather` needs a byte before each block. If the item's first one
+        // is an event, it is not what is in the text.
         let head;
         let start = if span.off > 0 {
             p
@@ -283,7 +285,12 @@ pub unsafe fn add<S: Simd>(t: &Tables, items: Items, id: u32, buf: &mut Buffers)
         for w in 0..=last / 64 {
             let set = sets[w] & if w == last / 64 { !0 >> (63 - last % 64) } else { !0 };
             let q = if w == 0 { start } else { p.add(w * 64) };
-            buf.n = S::gather(q, set, w as u8 * 64, out, buf.n);
+            let n = buf.n;
+            buf.n = S::gather(q, set, w as u8 * 64, out, n);
+            if w == 0 {
+                let before = out.before.add(n);
+                *before = select_unpredictable(set & 1 == 1, t.initial, *before);
+            }
         }
     }
 }
@@ -305,7 +312,6 @@ pub unsafe fn finish<S: Simd>(
         unsafe { distances(buf) };
         for &e in &buf.first {
             buf.dist[e as usize] = START;
-            buf.before[e as usize] = t.initial;
         }
         // SAFETY: the same.
         unsafe { S::encode(t, buf.n, out) };
