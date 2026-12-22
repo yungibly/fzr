@@ -369,7 +369,7 @@ impl Preview {
     }
 
     /// Scrolls to a line. Returns whether that changed anything.
-    pub fn scroll_to(&mut self, to: i64, w: &PreviewWindow, height: i32) -> bool {
+    pub fn scroll_to(&mut self, to: i64, w: &PreviewWindow, area: Rect, sign: &str) -> bool {
         if !self.scrollable.get() {
             return false;
         }
@@ -382,7 +382,7 @@ impl Preview {
         let changed = to != self.offset as i64;
         self.offset = to as usize;
         if changed && self.follow.is_some() {
-            self.follow = Some(to >= total - (height as i64 - first));
+            self.follow = Some(self.offset >= self.end(w, area, sign));
         }
         changed
     }
@@ -678,9 +678,9 @@ mod tests {
         p.run(&sh, b"echo head; seq 10 13; echo aaaaaaaaaaaabbbb >&2", env, Vec::new(), 1, Arc::new(|| {}));
         settle(&mut p, &w, area, |p| p.total() == 6 && p.pending.is_none());
         assert_eq!(show(&p, &w, 12, 4), ["head     2/6", "10", "11", "12"]);
-        p.scroll_to(p.offset as i64 + 3, &w, 4);
+        p.scroll_to(p.offset as i64 + 3, &w, area, "> ");
         assert_eq!(show(&p, &w, 12, 4), ["head     5/6", "13", "aaaaaaaaaaaa", "> bbbb"]);
-        p.scroll_to(-100, &w, 4);
+        p.scroll_to(-100, &w, area, "> ");
         assert_eq!(p.offset, 1, "header lines stay");
     }
 
@@ -717,6 +717,23 @@ mod tests {
         settle(&mut p, &w, area, |p| p.streaming_since().is_none());
         assert_eq!(show(&p, &w, 10, 3)[0], "1      1/9");
         assert_eq!(p.deadline(), None);
+    }
+
+    #[test]
+    fn scrolling_away_from_the_end_of_a_wrapped_line() {
+        let o = crate::options::tests::opts(&["--preview=x", "--preview-window=follow,wrap"]);
+        let mut p = Preview::new(&o);
+        let w = o.preview_window.clone();
+        let area = Rect { x: 0, y: 0, w: 10, h: 3 };
+        let env: Vec<_> = std::env::vars_os().collect();
+        p.run(&Shell::new("sh -c"), b"seq 2; seq 50 | tr -d '\\n'", env, Vec::new(), 0, Arc::new(|| {}));
+        settle(&mut p, &w, area, |p| p.total() == 3 && p.pending.is_none());
+        assert!(show(&p, &w, 10, 3)[0].ends_with("3/3"));
+        for to in [1, 0, 1, 2] {
+            p.scroll_to(to, &w, area, "> ");
+            p.poll(&w, area, "> ");
+            assert_eq!((p.offset, p.follow), (to as usize, Some(to == 2)));
+        }
     }
 
     #[test]

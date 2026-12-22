@@ -292,7 +292,8 @@ impl App {
         let y = (y - area.y - headers - length / 2).clamp(0, height - length);
         let total = self.s.preview.total() as i32 - headers;
         let offset = headers + (y as f64 * (total - height) as f64 / (height - length) as f64).ceil() as i32;
-        self.s.preview.scroll_to(offset as i64, &window, area.h);
+        let sign = self.s.preview_sign().to_owned();
+        self.s.preview.scroll_to(offset as i64, &window, area, &sign);
     }
 
     fn resize_preview(&mut self, x: i32, y: i32, of_list: bool) {
