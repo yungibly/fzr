@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 fzr-core.workspace = true
+memchr.workspace = true
+regex = "1.12"
+unicode-normalization = "0.1.24"

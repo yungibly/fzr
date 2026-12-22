@@ -1,0 +1,72 @@
+src	core	index
+
+tests::v1
+fooBar  baz  net  index  net  lib
+
+asm-generic,a,a,parseJSON,linux,foo_bar,FooBarBaz
+core	1	lib	HTTPServer	string.h	Cargo.toml
+api:utils:net
+foo  fooBar  config
+drivers
+
+main  README.md  fooBar
+
+
+
+foo	Cargo.toml	straße	LICENSE	net	core
+tests  utils  c  core
+Über util foo include v2.10 Über Ångström
+
+v1 : c : config
+kernel::util::22
+linux index node_modules
+  tests  .git  util  tests  mod.rs
+foo::README.md::main::café::c::linux
+
+22	index
+a  util  __init__.py  src  utils  fooBar  utils
+__init__.py:über:Über:string.h
+c,config,v2.10,333
+docs:über
+ÜBER::333
+HTTPServer	kernel	tests	c	CAFÉ
+c::utils::fooBar::baz::b::naïve::
+naïve baz FooBarBaz
+linux:include
+1:index:CAFÉ:a:22
+straße
+node_modules : c : Ångström : tests : Ångström : util : include
+docs : 1
+util:node_modules
+core:utils:core:Über:main:Cargo.toml
+linux:docs:README.md:Über:baz:ÜBER:Cargo.toml
+
+b	core	straße	Café	utils
+README.md:test:drivers:linux
+straße  node_modules  drivers  22  drivers  drivers
+lib:index:über:Über::v2.10
+
+foo  Makefile  Cargo.toml  kernel  Café
+bar CAFÉ kernel bar
+README.md	linux	asm-generic	lib	bar
+café:util:naïve:test
+main	core	kernel
+baz,kernel,parseJSON,src,ÜBER,mod.rs,ÜBER
+Cargo.toml,net,asm-generic
+x86_64
+__init__.py v2.10 
+LICENSE,lib,foo
+b
+.git,string.h,Über,linux
+linux:Ångström
+util	include	c	FooBarBaz
+lib:include:v2.10:.git
+Makefile::Ångström::Cargo.toml::index::api::net::docs
+src kernel LICENSE
+.git:v1
+22,Cargo.toml,config,fooBar,node_modules,1,.git
+café	core	asm-generic	FooBarBaz
+fooBar FooBarBaz parseJSON
+Café : café : linux : Makefile : HTTPServer : config : node_modules
+Cargo.toml::README.md::x86_64::c::index
+
