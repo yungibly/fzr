@@ -5,7 +5,7 @@
 //! the rest are tried one by one.
 use crate::git::Repo;
 use crate::glob::Glob;
-use crate::hash::{hash, mix};
+use crate::hash::{Key, hash, mix};
 use std::sync::Arc;
 
 /// The rules of one ignore file.
@@ -54,11 +54,14 @@ impl<'a> Subject<'a> {
     /// `path` is absolute; its last `name_len` bytes are the name.
     pub fn new(path: &'a [u8], name_len: usize, is_dir: bool) -> Subject<'a> {
         let name = &path[path.len() - name_len..];
-        Subject { path, name, is_dir, name_hash: hash(name), ext_hash: ext(name).map(hash) }
+        let key = Key::secret();
+        Subject { path, name, is_dir, name_hash: key.hash(name), ext_hash: ext(name).map(|e| key.hash(e)) }
     }
 }
 
-/// Rule numbers by key; numbers under one key are found last rule first.
+/// Rule numbers by key, a hash with [`Key::secret`]: with any other, a file
+/// could hold patterns that all end up in the same place. Numbers under one
+/// key are found last rule first.
 #[derive(Default)]
 struct Table {
     /// Open addressing, a power of two long: key, and 1 + the index of its
@@ -125,12 +128,13 @@ impl RuleSet {
             }
         }
         let (mut names, mut exts, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        let key = Key::secret();
         for (i, r) in rules.iter().enumerate() {
             let i = i as u32;
             match &r.test {
-                Test::Name(n) => names.push((hash(n), i)),
-                Test::Path(p) => names.push((hash(p.rsplit(|&b| b == b'/').next().unwrap()), i)),
-                Test::Suffix(s) if ext(s).is_some() => exts.push((hash(ext(s).unwrap()), i)),
+                Test::Name(n) => names.push((key.hash(n), i)),
+                Test::Path(p) => names.push((key.hash(p.rsplit(|&b| b == b'/').next().unwrap()), i)),
+                Test::Suffix(s) if ext(s).is_some() => exts.push((key.hash(ext(s).unwrap()), i)),
                 _ => others.push(i),
             }
         }
@@ -329,6 +333,7 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::made_up_names;
 
     fn check(rules: &str, path: &str) -> Option<bool> {
         let set = RuleSet::parse(rules.as_bytes(), 1, false);
@@ -385,5 +390,25 @@ mod tests {
         assert!(hit("Foo", "foo") && hit("*.O", "x.o") && hit("F?o", "foo") && hit("/D/F*", "d/f"));
         assert!(hit("[A-F]oo", "foo") && !hit("[F]oo", "foo"));
         assert!(!hit("\\Foo", "foo") && !hit("*\\O", "foo") && hit("\\fOO", "foo"));
+    }
+
+    /// Patterns for which a known hash is the same would share one slot, and
+    /// be compared with every name for which it is the same too.
+    #[test]
+    fn made_up_names_do_not_collide() {
+        for names in made_up_names(1000) {
+            if names[0].iter().any(|&b| is_special(b)) {
+                continue;
+            }
+            for star in [&b""[..], b"*"] {
+                let text: Vec<u8> = names.iter().flat_map(|n| [star, n, b"\n"].concat()).collect();
+                let set = RuleSet::parse(&text, 1, false);
+                let table = if star.is_empty() { &set.by_name } else { &set.by_ext };
+                let used = table.slots.iter().filter(|s| s.1 != 0).count();
+                assert_eq!(used, names.len(), "{:?}", names[0]);
+                let path = [b"/", &names[7][..]].concat();
+                assert_eq!(set.check(&Subject::new(&path, names[7].len(), false)), Some(true));
+            }
+        }
     }
 }
