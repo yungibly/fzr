@@ -31,6 +31,8 @@ run in-process.
   `__fzfcmd` prints `fzr --fzf-tmux LAYOUT --`; what stands between the two is
   read as fzf-tmux would read it.
 - Previews show control characters, such as `^@` for NUL. fzf leaves them out.
+- The list stays as it is until a `reload` has items to show, even if the query
+  is edited in the meantime. fzf empties it then.
 
 ## Crates
 
