@@ -5,6 +5,9 @@ use fzr_core::kernel_harness::verify;
 use fzr_core::{Chunk, ChunkBuilder, ItemSpan, Store};
 use std::sync::Arc;
 
+/// Without optimisation, the full set takes minutes.
+const THOROUGH: bool = !cfg!(debug_assertions);
+
 macro_rules! isa_tests {
     ($($module:ident $isa:expr;)*) => {$(mod $module {
         use super::*;
@@ -22,7 +25,8 @@ macro_rules! isa_tests {
         fn random_items() {
             if $isa.available() {
                 // FZR_VERIFY=ROUNDS raises the number of rounds per seed.
-                let rounds = std::env::var("FZR_VERIFY").map_or(400, |r| r.parse().unwrap());
+                let rounds = if THOROUGH { 400 } else { 40 };
+                let rounds = std::env::var("FZR_VERIFY").map_or(rounds, |r| r.parse().unwrap());
                 (1..=8).for_each(|seed| verify::<Forced>(seed * 7919, rounds));
             }
         }
@@ -113,7 +117,7 @@ fn check_distances(isa: Isa) {
 
 /// Patterns up to and beyond the longest that the vector code takes.
 fn check_pattern_lengths(isa: Isa) {
-    for m in 1..=140 {
+    for m in (1..=140).step_by(if THOROUGH { 1 } else { 9 }) {
         let p: Vec<u8> = (0..m).map(|i| b'a' + (i * i % 23) as u8).collect();
         let spread = |by: &[u8]| p.iter().flat_map(|&c| [&[c], by].concat()).collect::<Vec<u8>>();
         let mut items = vec![

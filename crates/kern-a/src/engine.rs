@@ -226,9 +226,6 @@ impl Input<'_> {
         for l in g.n..self.first + lanes {
             (g.off[l], g.len[l]) = (g.off[g.n - 1], g.len[g.n - 1]);
         }
-        debug_assert!(
-            g.len[..g.n].iter().all(|&l| { (g.shortest..=g.longest).contains(&(l as usize)) })
-        );
     }
 
     /// Transposes the 16 columns from `at`. Those past an item's end are 255.
@@ -242,11 +239,11 @@ impl Input<'_> {
             let g = &*self.group;
             let first = if S::WAYS == 1 { 0 } else { self.first + way * S::LANES };
             let (off, len) = (&g.off[first..][..S::LANES], &g.len[first..][..S::LANES]);
-            debug_assert!(
-                off.iter()
-                    .zip(len)
-                    .all(|(o, l)| (o + l) as usize + fzr_core::PAD <= self.text.len())
-            );
+            // What keeps the reads below in bounds, for spare lanes too.
+            debug_assert!(off.iter().zip(len).all(|(&o, &l)| {
+                (g.shortest..=g.longest).contains(&(l as usize))
+                    && (o + l) as usize + fzr_core::PAD <= self.text.len()
+            }));
             if at + BLOCK <= g.shortest {
                 return S::transpose(self.text.as_ptr().add(at), off);
             }
