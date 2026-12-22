@@ -32,6 +32,7 @@ const TESTS: &[(&str, fn())] = &[
     ("another_program_gets_the_terminal", another_program_gets_the_terminal),
     ("stop_and_continue", stop_and_continue),
     ("continue_without_a_stop", continue_without_a_stop),
+    ("continued_without_a_reason", continued_without_a_reason),
     ("restored_however_it_ends", restored_however_it_ends),
     ("signals_end_the_event_loop", signals_end_the_event_loop),
     ("paste_mode_is_left_as_found", paste_mode_is_left_as_found),
@@ -449,6 +450,25 @@ fn continue_without_a_stop() {
         s.finish("exit 0");
         assert!(s.lines.contains(&"query b".to_owned()));
         assert!(!s.term.modes.contains(&2004), "{mode}");
+    }
+}
+
+/// Shells do that while they start a pipeline and when a part of it ends.
+/// There must be no second area, with a rest of the first above it.
+fn continued_without_a_reason() {
+    for (mode, stopped) in [("6", None), ("late 6", Some("[stopped]"))] {
+        let mut s = start(mode);
+        s.until_drawn();
+        s.signal(libc::SIGCONT);
+        s.until_line("resize 80x6");
+        s.type_keys("a");
+        s.until("the key", |s| s.term.text().contains(&"> a".to_owned()));
+        let before = ["one", "two", "$ app"].into_iter().chain(stopped);
+        let area = ["> a", "80x6", "item 0", "item 1", "item 2", "bottom"];
+        assert_eq!(s.term.text(), before.clone().chain(area).collect::<Vec<_>>());
+        s.type_keys("\r");
+        s.finish("exit 0");
+        assert_eq!(s.term.text(), before.chain(["$"]).collect::<Vec<_>>());
     }
 }
 

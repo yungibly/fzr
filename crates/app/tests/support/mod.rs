@@ -260,6 +260,8 @@ impl Session {
             }
             assert!(Instant::now() < end, "it goes on\nscreen: {:#?}", self.term.text());
         }
+        // On a busy machine, the last of what it wrote may take a while.
+        self.until("the modes from before", |s| s.term.modes == [7, 25].into() && !s.term.alternate());
         while self.pump(Duration::from_millis(20)) {}
         let now = mode(&self.slave);
         let before = &self.before;

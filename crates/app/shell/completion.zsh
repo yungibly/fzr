@@ -158,9 +158,8 @@ __fzf_generic_path_completion() {
       [ -z "$dir" ] && dir='.'
       [ "$dir" != "/" ] && dir="${dir/%\//}"
       matches=$(
-        export FZR_DEFAULT_OPTS
         FZR_DEFAULT_OPTS=$(__fzf_defaults "--reverse --scheme=path" "${FZF_COMPLETION_OPTS-}")
-        export FZR_DEFAULT_COMMAND= FZR_DEFAULT_OPTS_FILE=
+        export FZR_DEFAULT_OPTS FZR_DEFAULT_COMMAND= FZR_DEFAULT_OPTS_FILE=
         if [[ $compgen =~ dir ]]; then
           rest=${FZF_COMPLETION_DIR_OPTS-}
         else

@@ -409,6 +409,8 @@ pub fn parse_masked(
                 }
                 _ => {}
             }
+            // Unlike "put", which stands for the key, "put()" has nothing to add.
+            let kind = if kind == Kind::Put && arg.is_empty() { Kind::Ignore } else { kind };
             actions.push(Action::with(kind, arg.to_owned()));
         } else if i == 0 && lower.is_empty() {
             actions = previous.clone();
