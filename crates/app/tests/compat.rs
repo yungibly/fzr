@@ -210,3 +210,18 @@ fn the_last_action_before_a_click_is_one_of_the_mouse() {
         s.see_file("actions", seen);
     }
 }
+
+/// Like the keys, while the finder waits for something.
+#[test]
+fn the_mouse_does_nothing_during_wait() {
+    let mut s = Session::start(&format!(
+        "(seq 9; {WAIT}) | $FZR --bind 'a:wait,b:transform-header:echo item $FZF_POS' --bind 'left-click:change-header:clicked'"
+    ));
+    s.see("9/9");
+    // ctrl-g ends the waiting.
+    s.keys("a\x1b[<0;6;5M\x1b[<0;6;5m\x07b");
+    s.see("item 1");
+    s.keys("\x1b[<0;6;8M\x1b[<0;6;8m");
+    s.see("clicked");
+    s.dir.write("go", "");
+}

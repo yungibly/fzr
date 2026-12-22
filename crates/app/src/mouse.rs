@@ -41,6 +41,9 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, m: tui::Mouse) {
+        if self.s.waiting.since.is_some() || self.s.following.blocked {
+            return;
+        }
         self.mouse.passed_on = false;
         self.follow(m);
         // To press the button is an action of its own to what is bound to a
