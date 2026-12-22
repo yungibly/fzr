@@ -221,6 +221,9 @@ fn utf16_files_keep_to_the_budget() {
         .chain([("small", 1, 7)])
         .map(|(name, at, i)| format!("{name}:{at}:{}:{}", line(i).find('n').unwrap() + 1, line(i)))
         .collect();
+    // Files written just now are read twice. Without their text in memory,
+    // their items then move to the end for one search.
+    std::thread::sleep(Duration::from_millis(30));
     for budget in [PLENTY, 1 << 20, 0] {
         let s = t.session(budget);
         for q in ["needle", "needl", "needle"] {

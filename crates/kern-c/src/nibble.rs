@@ -296,7 +296,7 @@ impl<L: Bytes> Front for Codes<L> {
     #[inline(always)]
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
         unsafe {
-            let mut n = 0;
+            let mut n = s.len;
             for b in 0..count {
                 let p = text.add(from + 64 * b);
                 L::prefetch(p.wrapping_add(AHEAD));
@@ -310,6 +310,7 @@ impl<L: Bytes> Front for Codes<L> {
                 n += hits.count_ones() as usize;
             }
             s.blocks.as_mut_ptr().add(count).write(Block { hits: 0, rank: n as u64 });
+            s.len = n;
         }
     }
     #[inline(always)]
@@ -320,26 +321,24 @@ impl<L: Bytes> Front for Codes<L> {
         len: usize,
         blocks: usize,
         s: &mut Stream,
-        n: usize,
-    ) -> usize {
+    ) {
         unsafe {
             let (p, first) = (text.add(from), mask(len));
             // What comes before the item does not matter; it is only read if
             // that is allowed.
             let hits = if from == 0 {
-                self.append::<true>(p, 0, first, s, n)
+                self.append::<true>(p, 0, first, s, s.len)
             } else {
-                self.append::<false>(p, 0, first, s, n)
+                self.append::<false>(p, 0, first, s, s.len)
             };
-            let mut added = hits.count_ones() as usize;
+            s.len += hits.count_ones() as usize;
             let mut done = 64;
             while done < len || done < 64 * blocks {
                 let mask = mask(len.saturating_sub(done));
-                let hits = self.append::<false>(p.add(done), done as u8, mask, s, n + added);
-                added += hits.count_ones() as usize;
+                let hits = self.append::<false>(p.add(done), done as u8, mask, s, s.len);
+                s.len += hits.count_ones() as usize;
                 done += 64;
             }
-            added
         }
     }
 }

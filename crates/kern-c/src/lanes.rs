@@ -30,9 +30,9 @@ pub trait Lanes: Copy {
     unsafe fn splat(b: u8) -> Self::V;
     unsafe fn load(p: *const u8) -> Self::V;
     unsafe fn store(p: *mut u8, v: Self::V);
-    /// Loads 16 bytes from every 16th of `N` lanes, the first at `p`; lanes are
-    /// `stride` bytes apart.
-    unsafe fn load_parts(p: *const u8, stride: usize) -> Self::V;
+    /// Loads 16 bytes from each of `base + SCALE * at[i]` for every 16th `i`
+    /// below `N`.
+    unsafe fn load_parts<const SCALE: usize>(base: *const u8, at: *const u32) -> Self::V;
     unsafe fn add(a: Self::V, b: Self::V) -> Self::V;
     unsafe fn sub(a: Self::V, b: Self::V) -> Self::V;
     /// `a - b`, or zero if that is negative.
@@ -85,74 +85,44 @@ pub trait Decode<L: Lanes>: Copy {
     unsafe fn bonus_at_start(&self, cur: L::V) -> L::V;
 }
 
-/// Columns per `Row`.
-pub const ROW: usize = 32;
-
-/// 32 characters of an item. Together in a cache line, as storing to many
-/// lines per item is what would limit the filling of batches.
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-pub struct Row {
-    /// One byte per character, or two for the first half.
-    pub cur: [u8; ROW],
-    pub pos: [u8; ROW],
-}
-
 /// What a batch knows of an item, in one word: its index in the chunk, its
 /// number of columns, and the position that a character would have if it were
 /// the item's first.
 #[derive(Clone, Copy, Default)]
 pub struct Tag(u64);
 impl Tag {
+    /// Uses only the lower byte of `cols` and `off`.
     #[inline(always)]
-    pub fn new(item: usize, cols: usize, off: u8) -> Tag {
-        Tag(item as u64 | (cols as u64) << 32 | (off as u64) << 40)
+    pub fn new(item: usize, cols: usize, off: usize) -> Tag {
+        Tag(item as u64 + (((cols + (off << 8)) as u64) << 32))
     }
     #[inline(always)]
     pub fn item(self) -> usize {
         self.0 as u32 as usize
     }
-    #[inline(always)]
-    pub fn cols(self) -> usize {
-        (self.0 >> 32) as u8 as usize
-    }
 }
 
-/// Items to score together.
-#[repr(C, align(64))]
+/// Items to score together. Their columns stay where the text was reduced.
 pub struct Batch {
     pub fill: usize,
     pub tags: [Tag; 64],
-    /// The first 32 columns of all lanes, then the next 32, and so on.
-    pub rows: [Row; 64 * MAX_PARTS],
-    /// If characters take two bytes, those of the second half of each of
-    /// `rows`.
-    pub more: [[u8; ROW]; 64 * MAX_PARTS],
+    /// Which character of the stream each item starts with. Any 128 from there
+    /// on can be read.
+    pub starts: [u32; 64],
 }
-/// `Row`s per item.
-pub const MAX_PARTS: usize = MAX_COLS / ROW;
-
 impl Batch {
     pub fn new() -> Batch {
-        Batch {
-            fill: 0,
-            tags: [Tag::default(); 64],
-            rows: [Row { cur: [0; ROW], pos: [0; ROW] }; 64 * MAX_PARTS],
-            more: [[0; ROW]; 64 * MAX_PARTS],
-        }
+        Batch { fill: 0, tags: [Tag::default(); 64], starts: [0; 64] }
     }
-    /// Appends a lane of another batch.
-    #[inline(always)]
-    pub fn push_lane<const PAIRS: bool>(&mut self, from: &Batch, lane: usize) {
-        for i in 0..from.tags[lane].cols().div_ceil(ROW) {
-            self.rows[64 * i + self.fill] = from.rows[64 * i + lane];
-            if PAIRS {
-                self.more[64 * i + self.fill] = from.more[64 * i + lane];
-            }
-        }
-        self.tags[self.fill] = from.tags[lane];
-        self.fill += 1;
-    }
+}
+
+/// Characters of items one after the other, reduced to those in the pattern.
+#[derive(Clone, Copy)]
+pub struct Text {
+    /// One or two bytes for each, see `Decode::PAIRS`.
+    pub cur: *const u8,
+    /// The lower byte of each one's position.
+    pub pos: *const u8,
 }
 
 /// The widths of a batch's items.
@@ -238,14 +208,17 @@ impl Bias {
 const RUN: u8 = SCORE_MATCH as u8 + 2;
 const CONSECUTIVE: u8 = BONUS_CONSECUTIVE as u8;
 
-/// One vector for each of 16 columns, from lanes `stride` bytes apart; the
-/// second 8 are junk if not `ALL`.
+/// One vector for each of 16 columns, the first at `base + SCALE * at[i]` for
+/// lane `i`; the second 8 are junk if not `ALL`.
 #[inline(always)]
-unsafe fn transpose<L: Lanes, const ALL: bool>(p: *const u8, stride: usize) -> [L::V; 16] {
+unsafe fn transpose<L: Lanes, const SCALE: usize, const ALL: bool>(
+    base: *const u8,
+    at: &[u32; 64],
+) -> [L::V; 16] {
     unsafe {
         let mut v = [L::splat(0); 16];
         for i in 0..16 {
-            v[i] = L::load_parts(p.add(i * stride), stride);
+            v[i] = L::load_parts::<SCALE>(base, at.as_ptr().add(i));
         }
         // Four perfect shuffles of 256 bytes move the byte at (r, c) to (c, r).
         for _ in 0..4 {
@@ -274,40 +247,38 @@ struct Columns16<L: Lanes> {
 impl<L: Lanes> Columns16<L> {
     /// Those from `16 * part` on, of which `n` are of interest.
     #[inline(always)]
-    unsafe fn new<D: Decode<L>>(b: &Batch, part: usize, n: usize) -> Self {
+    unsafe fn new<D: Decode<L>>(t: Text, b: &Batch, part: usize, n: usize) -> Self {
         unsafe {
             if n <= 8 {
-                Self::load::<D, false>(b, part)
+                Self::load::<D, false>(t, b, part)
             } else {
-                Self::load::<D, true>(b, part)
+                Self::load::<D, true>(t, b, part)
             }
         }
     }
     #[inline(always)]
-    unsafe fn load<D: Decode<L>, const ALL: bool>(b: &Batch, part: usize) -> Self {
+    unsafe fn load<D: Decode<L>, const ALL: bool>(t: Text, b: &Batch, part: usize) -> Self {
         unsafe {
-            let pos = b.rows.as_ptr().add(part / 2 * 64).cast::<u8>().add(ROW + part % 2 * 16);
-            let pos = transpose::<L, ALL>(pos, 64);
-            let (prev, cur) = Self::chars::<D, ALL>(b, part);
+            let pos = transpose::<L, 1, ALL>(t.pos.add(16 * part), &b.starts);
+            let (prev, cur) = Self::chars::<D, ALL>(t, b, part);
             Columns16 { cur, pos, prev }
         }
     }
     /// Only `prev` and `cur`.
     #[inline(always)]
     unsafe fn chars<D: Decode<L>, const ALL: bool>(
+        t: Text,
         b: &Batch,
         part: usize,
     ) -> ([L::V; 16], [L::V; 16]) {
         unsafe {
-            let rows = b.rows.as_ptr().add(part / 2 * 64).cast::<u8>();
             if !D::PAIRS {
-                let cur = transpose::<L, ALL>(rows.add(part % 2 * 16), 64);
+                let cur = transpose::<L, 1, ALL>(t.cur.add(16 * part), &b.starts);
                 return (cur, cur);
             }
-            let more = b.more.as_ptr().add(part / 2 * 64).cast::<u8>();
-            let (from, stride) = if part % 2 == 0 { (rows, 64) } else { (more, ROW) };
-            let low = transpose::<L, true>(from, stride);
-            let high = if ALL { transpose::<L, true>(from.add(16), stride) } else { low };
+            let from = t.cur.add(32 * part);
+            let low = transpose::<L, 2, true>(from, &b.starts);
+            let high = if ALL { transpose::<L, 2, true>(from.add(16), &b.starts) } else { low };
             let (mut prev, mut cur) = (low, low);
             for x in 0..8 {
                 (prev[x], cur[x]) = (low[2 * x], low[2 * x + 1]);
@@ -318,12 +289,12 @@ impl<L: Lanes> Columns16<L> {
     }
     /// Only `cur`.
     #[inline(always)]
-    unsafe fn cur<D: Decode<L>>(b: &Batch, part: usize, n: usize) -> [L::V; 16] {
+    unsafe fn cur<D: Decode<L>>(t: Text, b: &Batch, part: usize, n: usize) -> [L::V; 16] {
         unsafe {
             if n <= 8 {
-                Self::chars::<D, false>(b, part).1
+                Self::chars::<D, false>(t, b, part).1
             } else {
-                Self::chars::<D, true>(b, part).1
+                Self::chars::<D, true>(t, b, part).1
             }
         }
     }
@@ -390,6 +361,7 @@ impl<L: Lanes, const M: usize> State<L, M> {
 #[inline(always)]
 pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
     d: &D,
+    text: Text,
     b: &Batch,
     out: &mut [u8; 64],
 ) {
@@ -411,7 +383,7 @@ pub unsafe fn score_short<L: Lanes, D: Decode<L>, const M: usize>(
         let mut before = w.off;
         for part in 0..w.most.div_ceil(16) {
             let n = (w.most - 16 * part).min(16);
-            let c = Columns16::<L>::new::<D>(b, part, n);
+            let c = Columns16::<L>::new::<D>(text, b, part, n);
             for x in 0..n {
                 let mut bonus = d.bonus(c.cur[x], c.prev[x]);
                 if part + x == 0 {
@@ -535,6 +507,7 @@ unsafe fn put<L: Lanes>(c: &mut Column, x: usize, v: L::V) {
 pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
     d: &D,
     o: &Order,
+    text: Text,
     b: &Batch,
     t: &mut Columns,
 ) -> u64 {
@@ -544,7 +517,7 @@ pub unsafe fn match_long<L: Lanes, D: Decode<L>>(
         let mut done = L::splat(0);
         for part in 0..w.most.div_ceil(16) {
             let n = (w.most - 16 * part).min(16);
-            let cur = Columns16::<L>::cur::<D>(b, part, n);
+            let cur = Columns16::<L>::cur::<D>(text, b, part, n);
             for x in 0..n {
                 let at = 16 * part + x;
                 let c = w.within(at, d.code(cur[x]));
@@ -638,6 +611,7 @@ unsafe fn row<L: Lanes, const BASED: bool, const NEXT_BASED: bool>(
 pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
     d: &D,
     o: &Order,
+    text: Text,
     b: &Batch,
     t: &mut Columns,
     out: &mut [u8; 64],
@@ -668,7 +642,7 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
         let mut before = w.off;
         for part in 0..w.most.div_ceil(16) {
             let n = (w.most - 16 * part).min(16);
-            let c = Columns16::<L>::new::<D>(b, part, n);
+            let c = Columns16::<L>::new::<D>(text, b, part, n);
             for x in 0..n {
                 let at = 16 * part + x;
                 let mut bonus = d.bonus(c.cur[x], c.prev[x]);
@@ -730,13 +704,18 @@ pub unsafe fn score_long<L: Lanes, D: Decode<L>>(
 /// Scores patterns of one character: the first match with a bonus of 8 or
 /// more, or else the best one. Writes 0 for lanes that do not match.
 #[inline(always)]
-pub unsafe fn score_single<L: Lanes, D: Decode<L>>(d: &D, b: &Batch, out: &mut [u8; 64]) {
+pub unsafe fn score_single<L: Lanes, D: Decode<L>>(
+    d: &D,
+    text: Text,
+    b: &Batch,
+    out: &mut [u8; 64],
+) {
     unsafe {
         let w = Widths::<L>::new(b);
         let mut best = L::splat(0);
         for part in 0..w.most.div_ceil(16) {
             let n = (w.most - 16 * part).min(16);
-            let c = Columns16::<L>::new::<D>(b, part, n);
+            let c = Columns16::<L>::new::<D>(text, b, part, n);
             for x in 0..n {
                 let mut bonus = d.bonus(c.cur[x], c.prev[x]);
                 if part + x == 0 {

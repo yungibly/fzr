@@ -1,4 +1,5 @@
-//! Items too long for the other modules, and fzf's V1 algorithm.
+//! Items or patterns too long for the other modules, one item at a time, and
+//! fzf's V1 algorithm.
 use crate::cell::{self, Cell, Gap};
 use crate::plan::Plan;
 use crate::simd::Simd;
@@ -32,9 +33,8 @@ pub unsafe fn score<S: Simd>(plan: &Plan, text: &[u8], len: usize, buf: &mut Buf
     buf.rows.clear();
     let mut done = 0;
     for b in 0..blocks {
-        buf.sets.resize((b + 1) * chars, 0);
         // SAFETY: the block starts within the item.
-        unsafe { S::find(text.as_ptr().add(b * 64), &plan.chars, plan.letters, buf.sets.as_mut_ptr().add(b * chars), 1) };
+        unsafe { find::<S>(plan, text.as_ptr().add(b * 64), &mut buf.sets) };
         let sets = &mut buf.sets[b * chars..];
         if b + 1 == blocks {
             sets.iter_mut().for_each(|s| *s &= last_block);
@@ -60,10 +60,9 @@ pub unsafe fn score<S: Simd>(plan: &Plan, text: &[u8], len: usize, buf: &mut Buf
         return Some(greedy(plan, text, buf.rows[m - 1].0 as usize + 1));
     }
     let seen = buf.sets.len() / chars;
-    buf.sets.resize(blocks * chars, 0);
     for b in seen..blocks {
         // SAFETY: as above.
-        unsafe { S::find(text.as_ptr().add(b * 64), &plan.chars, plan.letters, buf.sets.as_mut_ptr().add(b * chars), 1) };
+        unsafe { find::<S>(plan, text.as_ptr().add(b * 64), &mut buf.sets) };
     }
     buf.sets[(blocks - 1) * chars..].iter_mut().for_each(|s| *s &= last_block);
     let set = |i: usize, b: usize| buf.sets[b * chars + plan.rows[i] as usize];
@@ -81,7 +80,6 @@ pub unsafe fn score<S: Simd>(plan: &Plan, text: &[u8], len: usize, buf: &mut Buf
         rest = (1 << j) - 1;
     }
 
-    // As in `sparse::matrix`.
     let bonus = |j: u32| {
         let before = if j == 0 { plan.initial8 } else { plan.class8[text[j as usize - 1] as usize] };
         let class = plan.pattern.tables.class[text[j as usize] as usize];
@@ -137,6 +135,15 @@ pub unsafe fn score<S: Simd>(plan: &Plan, text: &[u8], len: usize, buf: &mut Buf
         std::mem::swap(&mut last, &mut next);
     }
     Some(best as u16)
+}
+
+/// Appends the sets of one block.
+#[inline(always)]
+unsafe fn find<S: Simd>(plan: &Plan, p: *const u8, sets: &mut Vec<u64>) {
+    for &c in &plan.chars {
+        // SAFETY: the caller promises support for `S` and 64 bytes at `p`.
+        sets.push(unsafe { S::find(p, c, plan.folds(c)) });
+    }
 }
 
 /// fzf's FuzzyMatchV1: the last part of the leftmost match, which ends at

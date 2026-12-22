@@ -23,8 +23,8 @@ impl Lanes for L16 {
         unsafe { vst1q_u8(p, v) }
     }
     #[inline(always)]
-    unsafe fn load_parts(p: *const u8, _: usize) -> uint8x16_t {
-        unsafe { vld1q_u8(p) }
+    unsafe fn load_parts<const SCALE: usize>(base: *const u8, at: *const u32) -> uint8x16_t {
+        unsafe { vld1q_u8(base.add(SCALE * *at as usize)) }
     }
     #[inline(always)]
     unsafe fn add(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {

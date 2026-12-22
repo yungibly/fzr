@@ -23,11 +23,12 @@ impl Lanes for L32 {
         unsafe { _mm256_storeu_si256(p.cast(), v) }
     }
     #[inline(always)]
-    unsafe fn load_parts(p: *const u8, stride: usize) -> __m256i {
+    unsafe fn load_parts<const SCALE: usize>(base: *const u8, at: *const u32) -> __m256i {
         unsafe {
-            let low = _mm256_castsi128_si256(_mm_loadu_si128(p.cast()));
-            let high = _mm_loadu_si128(p.add(16 * stride).cast());
-            _mm256_inserti128_si256::<1>(low, high)
+            let low = base.add(SCALE * *at as usize).cast();
+            let high = base.add(SCALE * *at.add(16) as usize).cast();
+            let low = _mm256_castsi128_si256(_mm_loadu_si128(low));
+            _mm256_inserti128_si256::<1>(low, _mm_loadu_si128(high))
         }
     }
     #[inline(always)]

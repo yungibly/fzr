@@ -1,6 +1,5 @@
-use crate::lanes::{Aligned, Out, Tables};
-use crate::plan::{Plan, Splat};
-use crate::simd::{BATCH, Classes, Levels, Simd};
+use crate::lanes::{Out, Tables};
+use crate::simd::{Aligned, HIGH, Sets, Simd, Tile};
 use fzr_core::kernel::Hit;
 use std::arch::x86_64::*;
 use std::mem::offset_of;
@@ -13,40 +12,31 @@ pub struct Avx512;
 // pointers for what is read and written. A `Splat` and tables are aligned.
 impl Simd for Avx512 {
     #[inline(always)]
-    unsafe fn find(p: *const u8, chars: &[Splat], letters: usize, out: *mut u64, stride: usize) {
-        // SAFETY: the caller promises the CPU features, 64 readable bytes at
-        // `p` and room at `out`; a `Splat` is an aligned vector.
+    unsafe fn find(p: *const u8, c: u8, letter: bool) -> u64 {
         unsafe {
-            let t = _mm512_loadu_si512(p.cast());
-            let folded = _mm512_or_si512(t, _mm512_set1_epi8(0x20));
-            for (c, char) in chars.iter().enumerate() {
-                let t = if c < letters { folded } else { t };
-                *out.add(c * stride) = _mm512_cmpeq_epi8_mask(t, _mm512_load_si512(char.0.as_ptr().cast()));
-            }
+            let v = Self::load(p);
+            let v = if letter { Self::or(v, Self::splat(0x20)) } else { v };
+            _mm512_cmpeq_epi8_mask(v, Self::splat(c))
         }
     }
     #[inline(always)]
-    unsafe fn levels(p: *const u8, plan: &Plan, first: bool) -> Levels {
-        // SAFETY: the caller promises the CPU features and readable bytes; the
-        // byte before an item is masked out of the load, so it is not read.
+    unsafe fn within<const K: usize>(p: *const u8, sets: &Sets<K>) -> [u64; K] {
+        let mut out = [0; K];
         unsafe {
-            let class = |v| {
-                _mm512_permutex2var_epi8(
-                    _mm512_loadu_si512(plan.class8.as_ptr().cast()),
-                    v,
-                    _mm512_loadu_si512(plan.class8.as_ptr().add(64).cast()),
-                )
-            };
-            let cur = class(_mm512_loadu_si512(p.cast()));
-            let before = _mm512_maskz_loadu_epi8(!(first as u64), p.wrapping_sub(1).cast());
-            let initial = _mm512_set1_epi8(plan.initial8 as i8);
-            let prev = _mm512_mask_mov_epi8(class(before), first as u64, initial);
-            // prev | cur >> 3 & 7
-            let pair = _mm512_ternarylogic_epi32::<0xF8>(prev, _mm512_srli_epi16::<3>(cur), _mm512_set1_epi8(7));
-            let bonus = _mm512_permutexvar_epi8(pair, _mm512_loadu_si512(plan.pair.as_ptr().cast()));
-            let level = |n| _mm512_cmpge_epu8_mask(bonus, _mm512_set1_epi8(n));
-            Levels { at_least: [level(7), level(8), level(9), level(10)] }
+            let flags = Self::look_up128(&sets.flags, Self::load(p));
+            out[0] = _mm512_movepi8_mask(flags);
+            if K > 1 {
+                out[1] = _mm512_movepi8_mask(_mm512_add_epi8(flags, flags));
+            }
+            if K > 2 {
+                out[2] = _mm512_movepi8_mask(_mm512_slli_epi16::<2>(flags));
+            }
+            if K > 3 {
+                const { assert!(K <= 4) };
+                out[3] = _mm512_movepi8_mask(_mm512_slli_epi16::<3>(flags));
+            }
         }
+        out
     }
     #[inline(always)]
     fn prefetch(p: *const u8) {
@@ -68,48 +58,37 @@ impl Simd for Avx512 {
         set
     }
     #[inline(always)]
-    unsafe fn follow<const W: usize>(rows: &[u8], sets: &[[u64; BATCH]], lens: &[u64; BATCH]) -> u32 {
-        // SAFETY: the caller promises the CPU features and valid rows.
-        unsafe {
-            let ones = _mm512_set1_epi64(-1);
-            let len = _mm512_loadu_si512(lens.as_ptr().cast());
-            let first = |len| _mm512_andnot_si512(_mm512_sllv_epi64(ones, len), ones);
-            // rest & !(at ^ (at - 1))
-            let cut = |rest, at| _mm512_ternarylogic_epi64::<0x82>(at, _mm512_add_epi64(at, ones), rest);
-            let mut rest = first(len);
-            let mut rest2 = first(_mm512_subs_epu16(len, _mm512_set1_epi64(64)));
-            let mut found = 0;
-            for &c in rows {
-                let set = sets.as_ptr().add(c as usize * W);
-                let at = _mm512_and_si512(_mm512_loadu_si512(set.cast()), rest);
-                rest = cut(rest, at);
-                found = _mm512_test_epi64_mask(at, at);
-                if W > 1 {
-                    let at2 = _mm512_and_si512(_mm512_loadu_si512(set.add(1).cast()), rest2);
-                    rest2 = _mm512_mask_mov_epi64(cut(rest2, at2), found, rest2);
-                    found |= _mm512_test_epi64_mask(at2, at2);
-                }
+    unsafe fn subtract(set: &Tile, from: &Tile, borrow: &mut bool) -> Tile {
+        let mut out = Tile::ZERO;
+        for i in (0..64).step_by(8) {
+            unsafe {
+                let a = _mm512_load_si512(set.0.as_ptr().add(i).cast());
+                let b = _mm512_load_si512(from.0.as_ptr().add(i).cast());
+                let d = _mm512_sub_epi64(a, b);
+                // Where a word borrows from the next one, and where it does so
+                // only if the one before borrows from it. Adding carries the
+                // borrows through the latter.
+                let borrows = _mm512_cmplt_epu64_mask(a, b) as u32;
+                let zero = _mm512_testn_epi64_mask(d, d) as u32;
+                let sum = (borrows << 1 | *borrow as u32) + zero;
+                *borrow = sum >> 8 != 0;
+                let less = _mm512_mask_add_epi64(d, (sum ^ zero) as u8, d, _mm512_set1_epi64(-1));
+                _mm512_store_si512(out.0.as_mut_ptr().add(i).cast(), less);
             }
-            found as u32
         }
+        out
     }
     #[inline(always)]
-    unsafe fn extract(set: u64, mask: u64) -> u64 {
-        // SAFETY: the caller promises the CPU features.
-        unsafe { _pext_u64(set, mask) }
+    unsafe fn extract([a, b, c]: [u64; 3], mask: u64) -> [u64; 3] {
+        unsafe { [_pext_u64(a, mask), _pext_u64(b, mask), _pext_u64(c, mask)] }
     }
     #[inline(always)]
-    unsafe fn weigh(sets: &[u64; 5], weights: &[u16; 5], out: *mut u16) {
-        // SAFETY: the caller promises the CPU features and room.
+    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
         unsafe {
-            for half in 0..2 {
-                let mut sum = _mm512_setzero_si512();
-                for k in 0..5 {
-                    let set = (sets[k] >> (half * 32)) as u32;
-                    sum = _mm512_mask_add_epi16(sum, set, sum, _mm512_set1_epi16(weights[k] as i16));
-                }
-                _mm512_storeu_si512(out.add(half * 32).cast(), sum);
-            }
+            let n = _mm512_maskz_mov_epi8(sets[0], Self::splat(1));
+            let n = _mm512_mask_add_epi8(n, sets[1], n, Self::splat(2));
+            let n = _mm512_mask_add_epi8(n, sets[2], n, Self::splat(4));
+            Self::store(out, Self::look_up(table, n));
         }
     }
     #[inline(always)]
@@ -141,6 +120,16 @@ impl Simd for Avx512 {
             }
         }
         n
+    }
+
+    #[inline(always)]
+    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8) {
+        unsafe {
+            let v = Self::load(p);
+            let upper = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, Self::splat(b'A')), Self::splat(26));
+            let v = _mm512_mask_add_epi8(v, if fold { upper } else { 0 }, v, Self::splat(0x20));
+            Self::store(out, v);
+        }
     }
 
     const N: usize = 64;
@@ -207,6 +196,10 @@ impl Simd for Avx512 {
         unsafe { _mm512_maskz_mov_epi8(!m, v) }
     }
     #[inline(always)]
+    unsafe fn count(m: u64, v: __m512i) -> __m512i {
+        unsafe { _mm512_mask_add_epi8(v, m, v, Self::splat(1)) }
+    }
+    #[inline(always)]
     unsafe fn pick(m: u64, a: __m512i, b: __m512i) -> __m512i {
         unsafe { _mm512_mask_mov_epi8(b, m, a) }
     }
@@ -218,6 +211,11 @@ impl Simd for Avx512 {
     unsafe fn look_up(table: &Aligned<64>, i: __m512i) -> __m512i {
         unsafe { _mm512_shuffle_epi8(_mm512_load_si512(table.0.as_ptr().cast()), i) }
     }
+    #[inline(always)]
+    unsafe fn nth(table: &Aligned<64>, i: __m512i) -> __m512i {
+        unsafe { _mm512_permutexvar_epi8(i, _mm512_load_si512(table.0.as_ptr().cast())) }
+    }
+    const NTH: usize = 63;
     #[inline(always)]
     unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
         for part in 0..4 {
@@ -245,24 +243,24 @@ impl Simd for Avx512 {
         }
     }
     #[inline(always)]
-    unsafe fn members(t: &Tables, p: *const u8) -> u64 {
-        unsafe {
-            let v = _mm512_loadu_si512(p.cast());
-            let low = _mm512_shuffle_epi8(_mm512_load_si512(t.low.0.as_ptr().cast()), v);
-            let high = _mm512_shuffle_epi8(_mm512_load_si512(t.high.0.as_ptr().cast()), Self::high_nibble(v));
-            _mm512_test_epi8_mask(low, high)
-        }
+    unsafe fn keep(m: u64, out: *mut u8) {
+        unsafe { out.cast::<u64>().write_unaligned(m) }
+    }
+    const KEPT: usize = 8;
+    #[inline(always)]
+    unsafe fn kept(p: *const u8, l: usize) -> bool {
+        unsafe { *p.add(l / 8) >> (l % 8) & 1 == 1 }
     }
     #[inline(always)]
     unsafe fn gather(t: &Tables, p: *const u8, set: u64, starts: u64, at: u8, out: Out, n: usize) {
-        static IOTA: Splat = {
+        static IOTA: Aligned<64> = {
             let mut t = [0; 64];
             let mut i = 0;
             while i < 64 {
                 t[i] = i as u8;
                 i += 1;
             }
-            Splat(t)
+            Aligned(t)
         };
         unsafe {
             let byte = _mm512_loadu_si512(p.cast());
@@ -276,19 +274,30 @@ impl Simd for Avx512 {
     #[inline(always)]
     unsafe fn encode(t: &Tables, n: usize, out: Out) {
         unsafe {
-            let table = |t: &[u8], i: usize| _mm512_load_si512(t.as_ptr().add(i * 64).cast());
             for e in (0..n).step_by(64) {
                 let byte = Self::load(out.byte.add(e));
                 let before = Self::load(out.before.add(e));
-                let now = _mm512_permutex2var_epi8(table(&t.now.0, 0), byte, table(&t.now.0, 1));
-                let before = _mm512_permutex2var_epi8(table(&t.before.0, 0), before, table(&t.before.0, 1));
+                let now = Self::look_up128(&t.now, byte);
+                let before = Self::look_up128(&t.before, before);
                 // before | now & 7
                 let pair = _mm512_ternarylogic_epi32::<0xF8>(before, now, _mm512_set1_epi8(7));
-                let rank = _mm512_permutexvar_epi8(pair, table(&t.rank.0, 0));
+                let rank = Self::nth(&t.rank, pair);
                 // rank | now & 0xf0
                 let code = _mm512_ternarylogic_epi32::<0xF8>(rank, now, _mm512_set1_epi8(0xf0u8 as i8));
                 Self::store(out.code.add(e), code);
             }
+        }
+    }
+}
+
+impl Avx512 {
+    /// `table[i]` for `i` below 128.
+    #[inline(always)]
+    unsafe fn look_up128(table: &Aligned<128>, i: __m512i) -> __m512i {
+        unsafe {
+            let t = table.0.as_ptr();
+            let (a, b) = (_mm512_load_si512(t.cast()), _mm512_load_si512(t.add(64).cast()));
+            _mm512_permutex2var_epi8(a, i, b)
         }
     }
 }
@@ -311,69 +320,28 @@ unsafe fn halves(p: *const u8) -> Halves {
     unsafe { (_mm256_loadu_si256(p.cast()), _mm256_loadu_si256(p.add(32).cast())) }
 }
 
-#[inline(always)]
-unsafe fn fold((a, b): Halves) -> Halves {
-    unsafe {
-        let case = _mm256_set1_epi8(0x20);
-        (_mm256_or_si256(a, case), _mm256_or_si256(b, case))
-    }
-}
-
-/// Which bytes are at least `from` and less than `from + n`.
-#[inline(always)]
-unsafe fn within((a, b): Halves, from: u8, n: u8) -> u64 {
-    // Moves the range to the bottom of the signed ones.
-    unsafe {
-        let by = _mm256_set1_epi8(128u8.wrapping_sub(from) as i8);
-        let end = _mm256_set1_epi8(128u8.wrapping_add(n) as i8);
-        bits((_mm256_cmpgt_epi8(end, _mm256_add_epi8(a, by)), _mm256_cmpgt_epi8(end, _mm256_add_epi8(b, by))))
-    }
-}
-
-/// Which bytes have a bit in common in what the tables say for their low and
-/// high nibbles. Bytes from 128 on never do.
-#[inline(always)]
-unsafe fn members((a, b): Halves, low: &[u8; 64], high: &[u8; 64], mask: u8) -> u64 {
-    unsafe {
-        let low = _mm256_loadu_si256(low.as_ptr().cast());
-        let high = _mm256_and_si256(_mm256_loadu_si256(high.as_ptr().cast()), _mm256_set1_epi8(mask as i8));
-        let none = |v| {
-            let nibble = _mm256_and_si256(_mm256_srli_epi16::<4>(v), _mm256_set1_epi8(15));
-            let both = _mm256_and_si256(_mm256_shuffle_epi8(low, v), _mm256_shuffle_epi8(high, nibble));
-            _mm256_cmpeq_epi8(both, _mm256_setzero_si256())
-        };
-        !bits((none(a), none(b)))
-    }
-}
-
 // SAFETY (all blocks): as above.
 impl Simd for Avx2 {
     #[inline(always)]
-    unsafe fn find(p: *const u8, chars: &[Splat], letters: usize, out: *mut u64, stride: usize) {
-        // SAFETY: the caller promises the CPU features, 64 readable bytes at
-        // `p` and room at `out`; a `Splat` is an aligned vector.
+    unsafe fn find(p: *const u8, c: u8, letter: bool) -> u64 {
         unsafe {
-            let t = halves(p);
-            let folded = fold(t);
-            for (c, char) in chars.iter().enumerate() {
-                let t = if c < letters { folded } else { t };
-                let char = _mm256_load_si256(char.0.as_ptr().cast());
-                *out.add(c * stride) = bits((_mm256_cmpeq_epi8(t.0, char), _mm256_cmpeq_epi8(t.1, char)));
-            }
+            let (a, b) = halves(p);
+            let (case, c) = (Self::splat(if letter { 0x20 } else { 0 }), Self::splat(c));
+            bits((Self::eq(Self::or(a, case), c), Self::eq(Self::or(b, case), c)))
         }
     }
     #[inline(always)]
-    unsafe fn levels(p: *const u8, plan: &Plan, first: bool) -> Levels {
-        // SAFETY: the caller promises the CPU features and readable bytes.
+    unsafe fn within<const K: usize>(p: *const u8, sets: &Sets<K>) -> [u64; K] {
+        let mut out = [0; K];
         unsafe {
-            let t = halves(p);
-            let white = members(t, &plan.kind_low.0, &plan.kind_high.0, Plan::WHITE);
-            let delim = members(t, &plan.kind_low.0, &plan.kind_high.0, !Plan::WHITE);
-            let digit = within(t, b'0', 10);
-            let alnum = within(fold(t), b'a', 26) | digit;
-            let classes = Classes { alnum, lower: within(t, b'a', 26), digit, white, delim };
-            classes.levels(plan, if first { None } else { Some(*p.sub(1)) })
+            let (a, b) = halves(p);
+            let high = (Self::look_up(&HIGH, Self::high_nibble(a)), Self::look_up(&HIGH, Self::high_nibble(b)));
+            for (out, low) in out.iter_mut().zip(&sets.low) {
+                let not = |v, high| Self::eq(Self::and(Self::look_up(low, v), high), _mm256_setzero_si256());
+                *out = !bits((not(a, high.0), not(b, high.1)));
+            }
         }
+        out
     }
     #[inline(always)]
     fn prefetch(p: *const u8) {
@@ -399,54 +367,23 @@ impl Simd for Avx2 {
         set
     }
     #[inline(always)]
-    unsafe fn follow<const W: usize>(rows: &[u8], sets: &[[u64; BATCH]], lens: &[u64; BATCH]) -> u32 {
-        // SAFETY: the caller promises the CPU features and valid rows.
-        unsafe {
-            let ones = _mm256_set1_epi64x(-1);
-            let zero = _mm256_setzero_si256();
-            let first = |len| _mm256_andnot_si256(_mm256_sllv_epi64(ones, len), ones);
-            let cut = |rest, at| _mm256_andnot_si256(_mm256_xor_si256(at, _mm256_add_epi64(at, ones)), rest);
-            let mut found = 0;
-            for half in [0, 4] {
-                let len = _mm256_loadu_si256(lens.as_ptr().add(half).cast());
-                let mut rest = first(len);
-                let mut rest2 = first(_mm256_subs_epu16(len, _mm256_set1_epi64x(64)));
-                let mut none = zero;
-                for &c in rows {
-                    let set = sets.as_ptr().add(c as usize * W);
-                    let at = _mm256_and_si256(_mm256_loadu_si256(set.cast::<u64>().add(half).cast()), rest);
-                    rest = cut(rest, at);
-                    none = _mm256_cmpeq_epi64(at, zero);
-                    if W > 1 {
-                        let set2 = _mm256_loadu_si256(set.add(1).cast::<u64>().add(half).cast());
-                        let at2 = _mm256_and_si256(_mm256_and_si256(set2, rest2), none);
-                        rest2 = _mm256_blendv_epi8(rest2, cut(rest2, at2), none);
-                        none = _mm256_and_si256(none, _mm256_cmpeq_epi64(at2, zero));
-                    }
-                }
-                found |= (!_mm256_movemask_pd(_mm256_castsi256_pd(none)) as u32 & 15) << half;
-            }
-            found
-        }
+    unsafe fn extract([a, b, c]: [u64; 3], mask: u64) -> [u64; 3] {
+        unsafe { [_pext_u64(a, mask), _pext_u64(b, mask), _pext_u64(c, mask)] }
     }
     #[inline(always)]
-    unsafe fn extract(set: u64, mask: u64) -> u64 {
-        // SAFETY: the caller promises the CPU features.
-        unsafe { _pext_u64(set, mask) }
-    }
-    #[inline(always)]
-    unsafe fn weigh(sets: &[u64; 5], weights: &[u16; 5], out: *mut u16) {
-        // SAFETY: the caller promises the CPU features and room.
+    unsafe fn decode(sets: [u64; 3], table: &Aligned<64>, out: *mut u8) {
         unsafe {
-            let bit = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, -32768);
-            for part in 0..4 {
-                let mut sum = _mm256_setzero_si256();
-                for k in 0..5 {
-                    let set = _mm256_set1_epi16((sets[k] >> (part * 16)) as i16);
-                    let is = _mm256_cmpeq_epi16(_mm256_and_si256(set, bit), bit);
-                    sum = _mm256_add_epi16(sum, _mm256_and_si256(is, _mm256_set1_epi16(weights[k] as i16)));
+            // Spreads 32 bits over as many bytes, 8 of which look at the same.
+            let which = _mm256_setr_epi64x(0, 0x0101010101010101, 0x0202020202020202, 0x0303030303030303);
+            let bit = _mm256_set1_epi64x(0x8040201008040201u64 as i64);
+            for half in 0..2 {
+                let mut n = _mm256_setzero_si256();
+                for k in 0..3 {
+                    let set = _mm256_set1_epi32((sets[k] >> (half * 32)) as i32);
+                    let is = Self::has(_mm256_shuffle_epi8(set, which), bit);
+                    n = Self::or(n, Self::and(is, Self::splat(1 << k)));
                 }
-                _mm256_storeu_si256(out.add(part * 16).cast(), sum);
+                Self::store(out.add(half * 32), Self::look_up(table, n));
             }
         }
     }
@@ -461,6 +398,20 @@ impl Simd for Avx2 {
             let (a, b) = halves(from);
             let zero = _mm256_setzero_si256();
             !bits((_mm256_cmpeq_epi8(a, zero), _mm256_cmpeq_epi8(b, zero)))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn copy(p: *const u8, fold: bool, out: *mut u8) {
+        unsafe {
+            for half in 0..2 {
+                let v = Self::load(p.add(half * 32));
+                // Moves the letters to the bottom of the signed numbers.
+                let moved = _mm256_add_epi8(v, Self::splat(128 - b'A'));
+                let upper = _mm256_cmpgt_epi8(Self::splat(128 + 26), moved);
+                let case = Self::and(upper, Self::splat(if fold { 0x20 } else { 0 }));
+                Self::store(out.add(half * 32), Self::or(v, case));
+            }
         }
     }
 
@@ -529,6 +480,10 @@ impl Simd for Avx2 {
         unsafe { _mm256_andnot_si256(m, v) }
     }
     #[inline(always)]
+    unsafe fn count(m: __m256i, v: __m256i) -> __m256i {
+        unsafe { _mm256_sub_epi8(v, m) }
+    }
+    #[inline(always)]
     unsafe fn pick(m: __m256i, a: __m256i, b: __m256i) -> __m256i {
         unsafe { _mm256_blendv_epi8(b, a, m) }
     }
@@ -540,6 +495,18 @@ impl Simd for Avx2 {
     unsafe fn look_up(table: &Aligned<64>, i: __m256i) -> __m256i {
         unsafe { _mm256_shuffle_epi8(_mm256_load_si256(table.0.as_ptr().cast()), i) }
     }
+    #[inline(always)]
+    unsafe fn nth(table: &Aligned<64>, i: __m256i) -> __m256i {
+        unsafe {
+            let t = table.0.as_ptr();
+            let low = _mm256_broadcastsi128_si256(_mm_load_si128(t.cast()));
+            let high = _mm256_broadcastsi128_si256(_mm_load_si128(t.add(16).cast()));
+            let (low, high) = (_mm256_shuffle_epi8(low, i), _mm256_shuffle_epi8(high, i));
+            // Bit 4 of the index, moved to where it makes the choice.
+            _mm256_blendv_epi8(low, high, _mm256_slli_epi16::<3>(i))
+        }
+    }
+    const NTH: usize = 31;
     #[inline(always)]
     unsafe fn transpose(p: *const u8, from: &[usize; 64], out: &mut Aligned<4096>) {
         for part in 0..2 {
@@ -564,7 +531,12 @@ impl Simd for Avx2 {
         }
     }
     #[inline(always)]
-    unsafe fn members(t: &Tables, p: *const u8) -> u64 {
-        unsafe { members(halves(p), &t.low.0, &t.high.0, !0) }
+    unsafe fn keep(m: __m256i, out: *mut u8) {
+        unsafe { out.cast::<i32>().write_unaligned(_mm256_movemask_epi8(m)) }
+    }
+    const KEPT: usize = 4;
+    #[inline(always)]
+    unsafe fn kept(p: *const u8, l: usize) -> bool {
+        unsafe { *p.add(l / 8) >> (l % 8) & 1 == 1 }
     }
 }

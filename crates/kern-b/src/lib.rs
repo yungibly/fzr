@@ -1,6 +1,13 @@
-//! A [`FuzzyKernel`] that visits only the positions where pattern characters
-//! occur.
+//! A [`FuzzyKernel`] that does work only where pattern characters occur, and
+//! that side by side.
+//!
+//! - `single` handles patterns of one character.
+//! - `filter` finds out which items match, and `lanes` scores these; if most
+//!   of a chunk will match, `lanes` alone looks at all of it.
+//! - `long` is for the rare items and patterns too long for these.
+mod baseline;
 mod cell;
+mod filter;
 mod lanes;
 mod layout;
 mod long;
@@ -9,7 +16,6 @@ mod neon;
 mod plan;
 mod simd;
 mod single;
-mod sparse;
 #[cfg(test)]
 mod tests;
 #[cfg(target_arch = "x86_64")]
@@ -17,9 +23,11 @@ mod x86;
 
 use fzr_core::Chunk;
 use fzr_core::kernel::*;
+use baseline::Baseline;
 use layout::{Items, Layout};
 use plan::Plan;
 use simd::Simd;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// An instruction set the kernel is compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,9 +79,17 @@ impl Isa {
 /// The kernel, compiled for whatever instruction set the machine has.
 pub struct Kernel {
     plan: Plan,
-    /// For patterns short enough for `lanes`.
-    tables: Option<lanes::Tables>,
+    engine: Engine,
     isa: Isa,
+    /// Of 256 items in the last chunk, how many matched. Chunks of one input
+    /// tend to be alike.
+    rate: AtomicUsize,
+}
+
+enum Engine {
+    Single(single::Tables),
+    /// The latter for patterns that are not too long.
+    Multi(filter::Tables, Option<lanes::Tables>),
 }
 
 #[derive(Default)]
@@ -83,15 +99,12 @@ pub struct Scratch {
     /// Those that match, among others perhaps, and all items' scores.
     found: Vec<u64>,
     scores: Vec<u16>,
-    layout: Layout,
-    /// Items of up to 64 bytes, of up to 128, and longer ones.
-    short: Vec<u32>,
-    medium: Vec<u32>,
+    hits: Vec<u32>,
+    /// Items that `long` has to look at.
     long: Vec<u32>,
-    /// What `sparse` has found.
-    hits: Vec<(u32, u128)>,
+    layout: Layout,
     single: single::Buffers,
-    sparse: sparse::Buffers,
+    filter: filter::Buffers,
     lanes: lanes::Buffers,
     longs: long::Buffers,
 }
@@ -101,7 +114,20 @@ impl Kernel {
     pub fn with_isa(pattern: &FuzzyPattern, isa: Isa) -> Kernel {
         assert!(isa.available());
         let plan = Plan::new(pattern);
-        Kernel { tables: lanes::Tables::new(&plan), plan, isa }
+        let max = match isa {
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512 => x86::Avx512::NTH,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => x86::Avx2::NTH,
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => neon::Neon::NTH,
+            _ => Baseline::NTH,
+        };
+        let engine = match plan.rows.len() {
+            1 => Engine::Single(single::Tables::new(&plan)),
+            _ => Engine::Multi(filter::Tables::new(&plan, max), lanes::Tables::new(&plan)),
+        };
+        Kernel { engine, plan, isa, rate: AtomicUsize::new(0) }
     }
     pub fn isa(&self) -> Isa {
         self.isa
@@ -131,6 +157,14 @@ impl Kernel {
         count
     }
 
+    /// Whether so many items will match that it is best to score all at once,
+    /// if `count` of `all` might.
+    #[inline(always)]
+    fn expect_most(&self, count: usize, all: usize) -> bool {
+        let matching = self.rate.load(Relaxed) * all / 256;
+        self.plan.rows.len() <= lanes::MAX_ROWS_WHOLE && count + 3 * matching > 2 * all
+    }
+
     /// # Safety
     /// The CPU must support `S`.
     #[inline(always)]
@@ -152,57 +186,42 @@ impl Kernel {
             let (scores, found) = (&mut s.scores[..words * 64], &mut s.found[..]);
             s.long.clear();
             let longer_than = |max: usize, list: &mut Vec<u32>| {
-                let long = |i: &u32| items.spans[*i as usize].len as usize > max;
-                list.extend(each(&s.wanted).filter(long));
+                list.extend(each(&s.wanted).filter(|&i| items.spans[i as usize].len as usize > max));
             };
-            if plan.rows.len() == 1 {
-                s.layout.mark(items, V2_MAX_CELLS);
-                single::run::<S>(plan, items, &s.layout, &mut s.single, scores, found);
-                if s.layout.partial {
-                    longer_than(V2_MAX_CELLS, &mut s.long);
-                }
-            } else if let Some(t) = &self.tables && plan.rows.len() <= lanes::MAX_ROWS_WHOLE && count > items.spans.len() / 4 {
-                s.layout.mark(items, lanes::MAX_LEN);
-                lanes::whole::<S>(t, items, &s.layout, &mut s.lanes, scores, found);
-                if s.layout.partial {
-                    longer_than(lanes::MAX_LEN, &mut s.long);
-                }
-            } else {
-                // One more than there are is written to each list, but not kept.
-                for l in [&mut s.short, &mut s.medium, &mut s.long] {
-                    l.clear();
-                    l.reserve(count + 1);
-                }
-                let (mut n1, mut n2, mut n3) = (0, 0, 0);
-                for i in each(&s.wanted) {
-                    let len = items.spans.get_unchecked(i as usize).len;
-                    s.short.as_mut_ptr().add(n1).write(i);
-                    s.medium.as_mut_ptr().add(n2).write(i);
-                    s.long.as_mut_ptr().add(n3).write(i);
-                    n1 += (len.wrapping_sub(1) < 64) as usize;
-                    n2 += (len.wrapping_sub(65) < 64) as usize;
-                    n3 += (len > 128) as usize;
-                }
-                s.short.set_len(n1);
-                s.medium.set_len(n2);
-                s.long.set_len(n3);
-                s.hits.clear();
-                sparse::run::<S, 1>(plan, items, &s.short, &mut s.sparse, &mut s.hits);
-                sparse::run::<S, 2>(plan, items, &s.medium, &mut s.sparse, &mut s.hits);
-                if let Some(t) = &self.tables {
-                    for &(i, band) in &s.hits {
-                        let off = items.spans.get_unchecked(i as usize).off as usize;
-                        lanes::add::<S>(t, i, items.text.as_ptr().add(off), band, &mut s.lanes);
+            match &self.engine {
+                Engine::Single(t) => {
+                    s.layout.mark(items, V2_MAX_CELLS);
+                    single::run::<S>(t, items, &s.layout, &mut s.single, scores, found);
+                    if s.layout.partial {
+                        longer_than(V2_MAX_CELLS, &mut s.long);
                     }
-                    lanes::finish::<S>(t, &mut s.lanes, |i, score| match score {
-                        Some(score) => {
-                            scores[i as usize] = score;
-                            found[i as usize / 64] |= 1 << (i % 64);
+                }
+                Engine::Multi(_, Some(t)) if self.expect_most(count, items.spans.len()) => {
+                    s.layout.mark(items, lanes::MAX_LEN);
+                    lanes::whole::<S>(t, items, &s.layout, &mut s.lanes, scores, found);
+                    if s.layout.partial {
+                        longer_than(lanes::MAX_LEN, &mut s.long);
+                    }
+                }
+                Engine::Multi(f, tables) => {
+                    s.hits.clear();
+                    filter::run::<S>(f, items, each(&s.wanted), count, &mut s.filter, &mut s.hits, &mut s.long);
+                    if let Some(t) = tables {
+                        for &i in &s.hits {
+                            let span = items.spans.get_unchecked(i as usize);
+                            let p = items.text.as_ptr().add(span.off as usize);
+                            lanes::add::<S>(t, i, p, span.len as usize, &mut s.lanes);
                         }
-                        None => s.long.push(i),
-                    });
-                } else {
-                    s.long.extend(s.hits.iter().map(|h| h.0));
+                        lanes::finish::<S>(t, &mut s.lanes, |i, score| match score {
+                            Some(score) => {
+                                scores[i as usize] = score;
+                                found[i as usize / 64] |= 1 << (i % 64);
+                            }
+                            None => s.long.push(i),
+                        });
+                    } else {
+                        s.long.append(&mut s.hits);
+                    }
                 }
             }
             for &i in &s.long {
@@ -219,6 +238,7 @@ impl Kernel {
                 let set = found[w] & s.wanted[w];
                 n += S::emit(w as u32 * 64, set, scores.as_ptr().add(w * 64), out.as_mut_ptr().add(n));
             }
+            self.rate.store((n - out.len()) * 256 / items.spans.len(), Relaxed);
             out.set_len(n);
         }
     }
@@ -255,7 +275,7 @@ impl FuzzyKernel for Kernel {
                 Isa::Avx2 => run_avx2(self, chunk, candidates, s, out),
                 #[cfg(target_arch = "aarch64")]
                 Isa::Neon => self.run_on::<neon::Neon>(chunk, candidates, s, out),
-                _ => self.run_on::<simd::Baseline>(chunk, candidates, s, out),
+                _ => self.run_on::<Baseline>(chunk, candidates, s, out),
             }
         }
     }

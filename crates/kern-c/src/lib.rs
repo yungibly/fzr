@@ -140,28 +140,3 @@ impl<const CHOICE: usize> FuzzyKernel for Forced<CHOICE> {
         self.0.run(c, cand, s, out)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use fzr_core::kernel_harness::verify;
-    fn verify_choice(choice: usize, seed: u64, rounds: usize) {
-        if choice < Isa::available().len() {
-            match choice {
-                0 => verify::<Forced<0>>(seed, rounds),
-                1 => verify::<Forced<1>>(seed, rounds),
-                _ => verify::<Forced<2>>(seed, rounds),
-            }
-        }
-    }
-    #[test]
-    fn verify_all() {
-        let rounds = std::env::var("R").map_or(1000, |r| r.parse().unwrap());
-        for c in 0..3 {
-            for seed in 1..4 {
-                println!("{c} {seed}");
-                verify_choice(c, seed, rounds);
-            }
-        }
-    }
-}

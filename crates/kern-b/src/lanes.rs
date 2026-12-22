@@ -6,9 +6,10 @@
 //! the lanes of a vector walk as many stretches of the event list side by
 //! side, each through its own items, so that no item waits for another and no
 //! lane is idle.
+use crate::filter::Lots;
 use crate::layout::{Items, Layout};
 use crate::plan::Plan;
-use crate::simd::Simd;
+use crate::simd::{Aligned, Sets, Simd, repeat};
 use std::ops::Range;
 
 /// Longest pattern handled here, and most different characters in it.
@@ -24,25 +25,18 @@ pub const MAX_LEN: usize = 254;
 /// one, it also makes every score left from the item before fall to zero.
 const START: u8 = 255;
 /// Marks a byte that is no pattern character.
-pub const NO_CHAR: u8 = 255;
-
-/// Bytes to load as vectors.
-#[derive(Clone, Copy)]
-#[repr(C, align(64))]
-pub struct Aligned<const N: usize>(pub [u8; N]);
+const NO_CHAR: u8 = 255;
 
 /// Lookup tables for one pattern. An event's code is a character number (or
 /// the next free one for none) times 16, plus the rank of its bonus.
 pub struct Tables {
     m: usize,
-    /// The number of each character, or `NO_CHAR`.
-    pub number: [u8; 256],
     /// The code for none.
     none: u8,
-    /// For patterns of up to 8 characters: `low[b & 15] & high[b >> 4]` is not
-    /// 0 if `b` is one of them.
-    pub low: Aligned<64>,
-    pub high: Aligned<64>,
+    chars: Sets<1>,
+    /// The first and last character of the pattern, and whether they also
+    /// match their upper case forms.
+    edges: [(u8, bool); 2],
     /// `grid[row[a] + b]` is the code of `b` after `a`, and `initial_row` the
     /// row for the first byte of an item.
     pub row: [u16; 256],
@@ -68,10 +62,6 @@ pub struct Tables {
     base: [u16; MAX_ROWS],
 }
 
-fn repeat(f: impl Fn(usize) -> u8) -> Aligned<64> {
-    Aligned(std::array::from_fn(|i| f(i % 16)))
-}
-
 impl Tables {
     /// None if the pattern is too long.
     pub fn new(plan: &Plan) -> Option<Tables> {
@@ -80,17 +70,13 @@ impl Tables {
             return None;
         }
         let mut number = [NO_CHAR; 256];
-        for (c, s) in plan.chars.iter().enumerate() {
-            number[s.0[0] as usize] = c as u8;
-            if c < plan.letters {
-                number[s.0[0] as usize - 0x20] = c as u8;
+        for (c, &b) in plan.chars.iter().enumerate() {
+            number[b as usize] = c as u8;
+            if plan.folds(b) {
+                number[b.to_ascii_uppercase() as usize] = c as u8;
             }
         }
         let none = (plan.chars.len() as u8) << 4;
-        let nibbles = |key: fn(usize) -> usize| {
-            let bits = |b: usize| if number[b] < 8 { 1 << number[b] } else { 0 };
-            repeat(|n| (0..256).filter(|&b| key(b) == n).fold(0, |a, b| a | bits(b)))
-        };
         const BONUS: [u8; 5] = [0, 7, 8, 9, 10];
         let class = &plan.pattern.tables.class;
         let rank = |before: usize, now: u8| {
@@ -108,10 +94,9 @@ impl Tables {
         let rows = |r: Range<usize>| repeat(|c| r.clone().fold(0, |a, i| a | ((plan.rows.get(i) == Some(&(c as u8))) as u8) << (i % 8)));
         Some(Tables {
             m,
-            number,
             none,
-            low: nibbles(|b| b & 15),
-            high: nibbles(|b| b >> 4),
+            chars: Sets::new(|_, b| number[b as usize] != NO_CHAR),
+            edges: [0, m - 1].map(|i| (plan.pattern.bytes[i], plan.folds(plan.pattern.bytes[i]))),
             row: class.map(|c| c as u16 * 256),
             initial_row: initial as usize * 256,
             grid: grid.collect::<Box<[u8]>>().try_into().unwrap(),
@@ -175,7 +160,7 @@ pub struct Out {
 
 impl Buffers {
     /// Makes room for `n` events, plus what the functions here and `Simd`
-    /// write too many.
+    /// write too many. Keeps the ones there are.
     #[inline(always)]
     fn room(&mut self, n: usize) -> Out {
         if self.code.len() < n + 192 {
@@ -212,16 +197,18 @@ pub unsafe fn whole<S: Simd>(
     // items' positions are within the text.
     unsafe {
         let sets = buf.blocks.as_mut_ptr();
+        let starts = layout.starts.as_ptr().cast::<u64>();
+        let ends = layout.ends.as_ptr().cast::<u64>();
         let (mut n, mut borrow) = (0, false);
         for b in 0..blocks {
             let p = items.text.as_ptr().add(b * 64);
             S::prefetch(p.wrapping_add(1024));
-            let (start, end) = (*layout.starts.get_unchecked(b), *layout.ends.get_unchecked(b));
+            let (start, end) = (*starts.add(b), *ends.add(b));
             // The bits from each start to the next end.
             let (d, b1) = end.overflowing_sub(start);
             let (d, b2) = d.overflowing_sub(borrow as u64);
             borrow = b1 | b2;
-            let set = S::members(t, p) & (d | end) | start;
+            let set = S::within(p, &t.chars)[0] & (d | end) | start;
             sets.add(b).write((set, n as u32));
             // Nothing is before the first block, item or not.
             S::gather(t, p, set, start | (b == 0) as u64, (b * 64) as u8, out, n);
@@ -254,24 +241,39 @@ pub unsafe fn whole<S: Simd>(
     }
 }
 
-/// Puts an item, `id`, on the list of those to score. `set` has the positions
-/// in the text at `p` that are pattern characters, at least one.
+/// Puts an item that matches on the list of those to score. It starts at `p`
+/// and has up to `MAX_LEN` bytes.
 ///
 /// # Safety
-/// The CPU must support `S`, and 64 bytes from `p` on must be readable, or 128
-/// if any of the latter half are in the set; and the byte before `p` unless
-/// that is where the item starts.
+/// The CPU must support `S`, and 64 bytes must be readable from every byte of
+/// the item on.
 #[inline(always)]
-pub unsafe fn add<S: Simd>(t: &Tables, id: u32, p: *const u8, set: u128, buf: &mut Buffers) {
-    let out = buf.room(buf.n + 128);
+pub unsafe fn add<S: Simd>(t: &Tables, id: u32, p: *const u8, len: usize, buf: &mut Buffers) {
+    let out = buf.room(buf.n + 256);
     buf.added.push(id);
     buf.first.push(buf.n as u32);
-    for w in 0..2 {
-        let part = (set >> (w * 64)) as u64;
-        if w == 0 || part != 0 {
-            // SAFETY: there is room, and the caller promises the rest.
-            unsafe { S::gather(t, p.add(w * 64), part, (w == 0) as u64, w as u8 * 64, out, buf.n) };
-            buf.n += part.count_ones() as usize;
+    // SAFETY: there is room, and each block starts within the item.
+    unsafe {
+        let words = len.div_ceil(64);
+        let mut sets = [0; 4];
+        let mut open = 0;
+        let mut last = 0;
+        for w in 0..words {
+            let q = p.add(w * 64);
+            let there = if w + 1 == words { !0 >> (words * 64 - len) } else { !0 };
+            let first = S::find(q, t.edges[0].0, t.edges[0].1);
+            // Before the first row's first occurrence nothing counts,
+            open |= first | first.wrapping_neg();
+            sets[w] = S::within(q, &t.chars)[0] & open & there;
+            open = if open != 0 { !0 } else { 0 };
+            let ends = S::find(q, t.edges[1].0, t.edges[1].1) & there;
+            last = if ends != 0 { w * 64 + 63 - ends.leading_zeros() as usize } else { last };
+        }
+        // and nothing behind the last row's last one.
+        for w in 0..=last / 64 {
+            let set = sets[w] & if w == last / 64 { !0 >> (63 - last % 64) } else { !0 };
+            S::gather(t, p.add(w * 64), set, (w == 0) as u64, w as u8 * 64, out, buf.n);
+            buf.n += set.count_ones() as usize;
         }
     }
 }
@@ -355,24 +357,11 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
     // `first` and `result` an element per item.
     unsafe {
         let n = buf.n;
-        let first = &buf.first[..count + 1];
-        // Each lane takes the items that start in its share of the events.
-        let mut from = [0; 64];
-        let mut lots = [const { 0..0 }; 64];
-        let mut columns = 0;
-        let mut start = 0;
-        for l in 0..S::N {
-            let limit = ((l + 1) * n / S::N) as u32;
-            let end = if l + 1 == S::N { count } else { start + first[start..count].partition_point(|&f| f < limit) };
-            lots[l] = start..end;
-            from[l] = first[start] as usize;
-            columns = columns.max(first[end] as usize - from[l]);
-            start = end;
-        }
+        let lots = Lots::new::<S>(&buf.first[..count + 1]);
+        let columns = lots.columns;
         // Lanes that are done read on, through events of the next one.
         let size = n + 1 + columns + 64;
-        buf.code.resize(buf.code.len().max(size), 0);
-        buf.dist.resize(buf.dist.len().max(size), 0);
+        buf.room(size);
         buf.code[n..size].fill(t.none);
         buf.dist[n..size].fill(START);
         buf.best.resize(buf.best.len().max((columns + 1) * S::N), 0);
@@ -389,8 +378,8 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
         for column in 0..=columns {
             let c = column % S::N;
             if c == 0 {
-                S::transpose(code.add(column), &from, &mut codes);
-                S::transpose(dist.add(column), &from, &mut dists);
+                S::transpose(code.add(column), &lots.from, &mut codes);
+                S::transpose(dist.add(column), &lots.from, &mut dists);
             }
             let code = S::load(codes.0.as_ptr().add(c * S::N));
             let d = S::load(dists.0.as_ptr().add(c * S::N));
@@ -449,8 +438,8 @@ unsafe fn walk<S: Simd, const M: usize>(t: &Tables, count: usize, buf: &mut Buff
         let first = buf.first.as_ptr();
         let result = buf.result.as_mut_ptr();
         for l in 0..S::N {
-            for i in lots[l].clone() {
-                let end = *first.add(i + 1) as usize - from[l];
+            for i in lots.items(l) {
+                let end = *first.add(i + 1) as usize - lots.from[l];
                 *result.add(i) = *bests.add(end * S::N + l);
             }
         }

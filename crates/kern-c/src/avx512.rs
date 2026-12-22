@@ -26,8 +26,8 @@ impl Lanes for L64 {
         unsafe { _mm512_storeu_si512(p.cast(), v) }
     }
     #[inline(always)]
-    unsafe fn load_parts(p: *const u8, stride: usize) -> __m512i {
-        unsafe { load_4(p, 16 * stride) }
+    unsafe fn load_parts<const SCALE: usize>(base: *const u8, at: *const u32) -> __m512i {
+        unsafe { load_4::<SCALE>(base, at) }
     }
     #[inline(always)]
     unsafe fn add(a: __m512i, b: __m512i) -> __m512i {
@@ -135,24 +135,27 @@ impl Lanes for L64 {
     }
 }
 
-/// 16 bytes from each of 4 places, `stride` apart.
+/// See `Lanes::load_parts`.
 #[target_feature(enable = "avx512f")]
 #[inline]
-unsafe fn load_4(p: *const u8, stride: usize) -> __m512i {
+unsafe fn load_4<const SCALE: usize>(base: *const u8, at: *const u32) -> __m512i {
     let v: __m512i;
     // Not intrinsics, as the compiler turns those into insertions of
     // registers, which only one of the CPU's units can do.
     // SAFETY: reads only what the caller vouches for.
     unsafe {
+        let at = |i: usize| SCALE * *at.add(16 * i) as usize;
         std::arch::asm!(
-            "vbroadcasti32x4 {v}, [{p}]",
-            "vinserti32x4 {v}, {v}, [{p} + {s}], 1",
-            "vinserti32x4 {v}, {v}, [{p} + 2 * {s}], 2",
-            "vinserti32x4 {v}, {v}, [{q} + 2 * {s}], 3",
+            "vbroadcasti32x4 {v}, [{p} + {a}]",
+            "vinserti32x4 {v}, {v}, [{p} + {b}], 1",
+            "vinserti32x4 {v}, {v}, [{p} + {c}], 2",
+            "vinserti32x4 {v}, {v}, [{p} + {d}], 3",
             v = out(zmm_reg) v,
-            p = in(reg) p,
-            q = in(reg) p.wrapping_add(stride),
-            s = in(reg) stride,
+            p = in(reg) base,
+            a = in(reg) at(0),
+            b = in(reg) at(1),
+            c = in(reg) at(2),
+            d = in(reg) at(3),
             options(pure, readonly, nostack, preserves_flags),
         );
     }
@@ -350,7 +353,7 @@ impl Front for Codes {
     #[inline(always)]
     unsafe fn blocks(&self, text: *const u8, from: usize, count: usize, s: &mut Stream) {
         unsafe {
-            let mut n = 0;
+            let mut n = s.len;
             let mut last = _mm512_setzero_si512();
             let mut pos = _mm512_loadu_si512(COUNT.as_ptr().cast());
             for b in 0..count {
@@ -362,6 +365,7 @@ impl Front for Codes {
                 pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
             }
             s.blocks.as_mut_ptr().add(count).write(Block { hits: 0, rank: n as u64 });
+            s.len = n;
         }
     }
     #[inline(always)]
@@ -372,21 +376,18 @@ impl Front for Codes {
         len: usize,
         blocks: usize,
         s: &mut Stream,
-        n: usize,
-    ) -> usize {
+    ) {
         unsafe {
-            let mut added = 0;
             let mut last = _mm512_setzero_si512();
             let mut pos = _mm512_loadu_si512(COUNT.as_ptr().cast());
             let mut done = 0;
             while done < len || done < 64 * blocks {
                 let mask = mask(len.saturating_sub(done));
-                let hits = self.append(text.add(from + done), &mut last, pos, mask, s, n + added);
-                added += hits.count_ones() as usize;
+                let hits = self.append(text.add(from + done), &mut last, pos, mask, s, s.len);
+                s.len += hits.count_ones() as usize;
                 pos = _mm512_add_epi8(pos, _mm512_set1_epi8(64));
                 done += 64;
             }
-            added
         }
     }
 }

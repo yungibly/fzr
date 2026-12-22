@@ -45,20 +45,20 @@ macro_rules! engine {
                 unsafe { front::run(self, p, chunk, candidates, s, out) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn single(&self, b: &Batch, out: &mut [u8; 64]) {
-                unsafe { score_single::<$lanes, _>(&self.codes, b, out) }
+            unsafe fn single(&self, x: Text, b: &Batch, out: &mut [u8; 64]) {
+                unsafe { score_single::<$lanes, _>(&self.codes, x, b, out) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn short<const M: usize>(&self, b: &Batch, out: &mut [u8; 64]) {
-                unsafe { score_short::<$lanes, _, M>(&self.codes, b, out) }
+            unsafe fn short<const M: usize>(&self, x: Text, b: &Batch, out: &mut [u8; 64]) {
+                unsafe { score_short::<$lanes, _, M>(&self.codes, x, b, out) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn match_long(&self, b: &Batch, t: &mut Columns) -> u64 {
-                unsafe { match_long::<$lanes, _>(&self.codes, &self.order, b, t) }
+            unsafe fn match_long(&self, x: Text, b: &Batch, t: &mut Columns) -> u64 {
+                unsafe { match_long::<$lanes, _>(&self.codes, &self.order, x, b, t) }
             }
             #[target_feature(enable = $features)]
-            unsafe fn long(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
-                unsafe { score_long::<$lanes, _>(&self.codes, &self.order, b, t, out) }
+            unsafe fn long(&self, x: Text, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
+                unsafe { score_long::<$lanes, _>(&self.codes, &self.order, x, b, t, out) }
             }
         }
 
@@ -82,15 +82,13 @@ macro_rules! engine {
                 len: usize,
                 blocks: usize,
                 s: &mut Stream,
-                n: usize,
-            ) -> usize {
-                unsafe { self.codes.item(text, from, len, blocks, s, n) }
+            ) {
+                unsafe { self.codes.item(text, from, len, blocks, s) }
             }
         }
 
         impl Engine for $name {
             const N: usize = <$lanes>::N;
-            const PAIRS: bool = <$codes as Decode<$lanes>>::PAIRS;
             #[inline(always)]
             unsafe fn with_signature(&self, sigs: &[u64], sig: u64) -> u64 {
                 #[allow(unused_unsafe)]
@@ -101,22 +99,22 @@ macro_rules! engine {
                 unsafe { self.finish_batch(job, s, batch) }
             }
             #[inline(always)]
-            unsafe fn matching(&self, b: &Batch, t: &mut Columns) -> u64 {
-                unsafe { self.match_long(b, t) }
+            unsafe fn matching(&self, x: Text, b: &Batch, t: &mut Columns) -> u64 {
+                unsafe { self.match_long(x, b, t) }
             }
             #[inline(always)]
-            unsafe fn score(&self, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
+            unsafe fn score(&self, x: Text, b: &Batch, t: &mut Columns, out: &mut [u8; 64]) {
                 unsafe {
                     match self.rows {
-                        1 => self.single(b, out),
-                        2 => self.short::<2>(b, out),
-                        3 => self.short::<3>(b, out),
-                        4 => self.short::<4>(b, out),
-                        5 => self.short::<5>(b, out),
-                        6 => self.short::<6>(b, out),
-                        7 => self.short::<7>(b, out),
-                        8 => self.short::<8>(b, out),
-                        _ => self.long(b, t, out),
+                        1 => self.single(x, b, out),
+                        2 => self.short::<2>(x, b, out),
+                        3 => self.short::<3>(x, b, out),
+                        4 => self.short::<4>(x, b, out),
+                        5 => self.short::<5>(x, b, out),
+                        6 => self.short::<6>(x, b, out),
+                        7 => self.short::<7>(x, b, out),
+                        8 => self.short::<8>(x, b, out),
+                        _ => self.long(x, b, t, out),
                     }
                 }
             }
