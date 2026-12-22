@@ -11,14 +11,13 @@ mod packed;
 mod plan;
 mod portable;
 mod simd;
-#[cfg(test)]
-mod tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
 use engine::{Buffers, Engine, Row, SHORT};
 use fzr_core::kernel::*;
 use fzr_core::{Chunk, ItemSpan, chunk::signature_bit};
+pub use plan::Counts;
 use plan::Plan;
 use simd::{Simd, Task};
 use std::marker::PhantomData;
@@ -27,7 +26,7 @@ use std::ops::Range;
 /// An instruction set the engine is compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Isa {
-    /// AVX-512 with VBMI2 and VPOPCNTDQ.
+    /// AVX-512 with VBMI, VBMI2 and VPOPCNTDQ.
     Avx512Vbmi2,
     /// AVX-512 F, BW, DQ and VL.
     Avx512,
@@ -47,6 +46,7 @@ impl Isa {
         match self {
             Isa::Avx512Vbmi2 => {
                 Isa::Avx512.available()
+                    && is_x86_feature_detected!("avx512vbmi")
                     && is_x86_feature_detected!("avx512vbmi2")
                     && is_x86_feature_detected!("avx512vpopcntdq")
             }
@@ -100,8 +100,19 @@ pub struct Scratch {
 impl Kernel {
     /// Uses `isa` even if there is a faster one. Panics if the CPU lacks it.
     pub fn with_isa(pattern: &FuzzyPattern, isa: Isa) -> Kernel {
+        Kernel::build(pattern, Counts::First, isa)
+    }
+
+    /// For a single character of which another occurrence counts than in
+    /// [`FuzzyKernel`]. None if there is no vector code for it.
+    pub fn single(pattern: &FuzzyPattern, counts: Counts) -> Option<Kernel> {
+        Some(Kernel::build(pattern, counts, Isa::best())).filter(|k| k.plan.is_some())
+    }
+
+    /// Both of the above.
+    pub fn build(pattern: &FuzzyPattern, counts: Counts, isa: Isa) -> Kernel {
         assert!(isa.available(), "{isa:?} is not available");
-        let plan = Plan::new(pattern);
+        let plan = Plan::new(pattern, counts);
         Kernel {
             pattern: pattern.clone(),
             signature: pattern.bytes.iter().fold(0, |a, &b| a | signature_bit(b)),

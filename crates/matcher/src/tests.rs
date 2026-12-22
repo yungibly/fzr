@@ -4,7 +4,9 @@ use crate::algo::{Algo, Kind, Match, Needle, Scratch};
 use crate::ascii::AsciiTerm;
 use crate::chars;
 use crate::pattern::{Pattern, Term};
+use crate::query::Fast;
 use crate::{Case, Options, Scheme};
+use fzr_core::kernel::FuzzyKernel;
 use fzr_core::{ChunkBuilder, Store};
 
 /// A random number generator that is good enough for making up texts.
@@ -224,7 +226,8 @@ fn golden_scores() {
     assert!(count > 1000);
 }
 
-/// The scan over ASCII items against the scalar code, with every kind of term,
+/// The scan over ASCII items against the scalar code, with every kind of term
+/// that uses it,
 /// both dense and sparse candidates, and matches across item boundaries.
 #[test]
 fn ascii_scan_agrees() {
@@ -239,7 +242,7 @@ fn ascii_scan_agrees() {
         (0..n).for_each(|_| b.push(r.text(pieces, max).as_bytes()));
         let chunk = Store::new().push(b);
 
-        let kind = [Kind::Fuzzy, Kind::Exact, Kind::Exact, Kind::Boundary, Kind::Prefix, Kind::Suffix, Kind::Equal][r.below(7)];
+        let kind = [Kind::Exact, Kind::Exact, Kind::Boundary, Kind::Prefix, Kind::Suffix, Kind::Equal][r.below(6)];
         let case_sensitive = r.below(3) == 0;
         let max = [1, 3, 8][r.below(3)];
         let mut needle = r.text(pieces, max);
@@ -248,9 +251,6 @@ fn ascii_scan_agrees() {
             let text = String::from_utf8(chunk.text(r.below(n)).to_vec()).unwrap();
             let from = r.below(text.len() + 1);
             needle = text[from..text.len().min(from + 1 + r.below(12))].into();
-        }
-        if kind == Kind::Fuzzy {
-            needle.truncate(1);
         }
         if needle.is_empty() {
             continue;
@@ -284,6 +284,73 @@ fn ascii_scan_agrees() {
         }
     }
     assert!(found > 10_000, "{found}");
+}
+
+/// Terms of a single character are left to the kernel, which has to pick the
+/// occurrence that the scalar code picks.
+#[test]
+fn single_characters_agree() {
+    let mut r = Rng(2);
+    let mut scratch = Scratch::default();
+    for _ in 0..2000 {
+        let mut b = ChunkBuilder::new();
+        let max = [3, 12, 60, 400][r.below(4)];
+        (0..1 + r.below(150)).for_each(|_| b.push(r.text(ASCII, max).as_bytes()));
+        let chunk = Store::new().push(b);
+        let term = Term {
+            kind: r.pick(&[&Kind::Fuzzy, &Kind::Exact]).to_owned(),
+            inverse: false,
+            text: vec![r.pick(&["a", "b", "f", "A", "1", "_", "-", ".", "/", " ", ","]).as_bytes()[0] as u32],
+            alt: None,
+            case_sensitive: r.below(2) == 0,
+            normalize: true,
+        };
+        let term = Term { case_sensitive: term.case_sensitive || term.text[0] == 65, ..term };
+        let scheme = [Scheme::Default, Scheme::Path, Scheme::History][r.below(3)];
+        let algo = Algo::new(scheme, r.below(2) == 0, false);
+        let Fast::Kernel(kernel) = Fast::new(&algo, &term) else { panic!("{term:?}") };
+        let mut hits = Vec::new();
+        kernel.run(&chunk, None, &mut Default::default(), &mut hits);
+        let needle = term.needles().next().unwrap();
+        let find = |i| Some((i, algo.find(chunk.text(i), &needle, None, &mut scratch)?.score));
+        let want: Vec<(usize, i64)> = (0..chunk.len()).filter_map(find).collect();
+        let got: Vec<_> = hits.iter().map(|h| (h.item as usize, h.score as i64)).collect();
+        assert_eq!(got, want, "{term:?} forward {}", algo.forward);
+    }
+}
+
+/// The limit holds for all matches, wherever they begin, and is not so high
+/// that it would be of no use.
+#[test]
+fn limit_from_holds() {
+    let mut r = Rng(3);
+    let (mut s, mut within, mut reached, mut below) = (Scratch::default(), 0, 0, 0);
+    for round in 0..300_000 {
+        // Few different characters make for runs that compete with gaps.
+        let pieces = [&["a", "A", "b", "/"][..], &["a", "b", "c", "-", "1"], ASCII][round % 3];
+        let text = r.text(pieces, 16);
+        let needle = runes(&r.text(pieces, 6).to_lowercase());
+        if needle.is_empty() {
+            continue;
+        }
+        let needle = Needle { kind: Kind::Fuzzy, text: &needle, case_sensitive: false, normalize: true };
+        let scheme = [Scheme::Default, Scheme::Path, Scheme::History][r.below(3)];
+        let algo = Algo::new(scheme, r.below(2) == 0, false);
+        let mut pos = Vec::new();
+        let Some(m) = algo.find(text.as_bytes(), &needle, Some(&mut pos), &mut s) else { continue };
+        let start = *pos.iter().min().unwrap() as usize;
+        for from in 0..text.len() {
+            let limit = algo.limit_from(text.as_bytes(), from, &needle, &mut s).unwrap_or(0);
+            if from <= start {
+                assert!(limit >= m.score, "{needle:?} in {text} from {from}");
+                within += 1;
+                reached += (limit == m.score) as usize;
+            } else {
+                below += (limit < m.score) as usize;
+            }
+        }
+    }
+    assert!(within > 100_000 && reached > within / 3 && below > 100_000, "{within} {reached} {below}");
 }
 
 fn parse(query: &str) -> Vec<Vec<Term>> {

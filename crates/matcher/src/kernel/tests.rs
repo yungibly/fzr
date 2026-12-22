@@ -1,5 +1,5 @@
 //! Every instruction set this CPU has, against the scalar reference.
-use super::{Isa, Kernel, Scratch};
+use crate::kernel::{Counts, Isa, Kernel, Scratch};
 use fzr_core::kernel::*;
 use fzr_core::kernel_harness::verify;
 use fzr_core::{Chunk, ChunkBuilder, ItemSpan, Store};
@@ -52,6 +52,12 @@ macro_rules! isa_tests {
         fn mixed_lengths() {
             if $isa.available() {
                 (1..=300).for_each(|seed| mixed($isa, seed));
+            }
+        }
+        #[test]
+        fn single_characters() {
+            if $isa.available() {
+                (1..=60).for_each(|seed| check_counts($isa, seed));
             }
         }
         #[test]
@@ -170,11 +176,7 @@ fn check_matches(isa: Isa) {
 /// candidates from all to hardly any.
 fn mixed(isa: Isa, seed: u64) {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut random = |below: usize| {
-        state =
-            state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (state >> 33) as usize % below
-    };
+    let mut random = |below| random(&mut state, below);
     const TEXT: &[u8] = b"abABc/_ .xyzZ019-";
     let pattern: &[&[u8]] = &[
         b"a",
@@ -227,6 +229,56 @@ fn mixed(isa: Isa, seed: u64) {
     let pattern = String::from_utf8_lossy(&p.bytes);
     assert_eq!(wrong, None, "{isa:?} seed {seed} pattern {pattern:?}");
     assert_eq!(out.len(), want.len(), "{isa:?} seed {seed} pattern {pattern:?}");
+}
+
+fn random(state: &mut u64, below: usize) -> usize {
+    *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    (*state >> 33) as usize % below
+}
+
+/// Single characters under each rule for which occurrence counts.
+fn check_counts(isa: Isa, seed: u64) {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut random = |below| random(&mut state, below);
+    const TEXT: &[u8] = b"abAB/_ .x9";
+    let longest = [5, 40, 300, 1500][random(4)];
+    let items: Vec<Vec<u8>> = (0..300)
+        .map(|_| (0..random(longest)).map(|_| TEXT[random(TEXT.len())]).collect())
+        .collect();
+    let texts: Vec<&[u8]> = items.iter().map(|i| &i[..]).collect();
+    let chunk = chunk(&texts);
+    let p = FuzzyPattern {
+        bytes: vec![b"ab/_ .9"[random(7)]],
+        case_sensitive: random(2) == 0,
+        tables: Tables::new([Scheme::Default, Scheme::Path, Scheme::History][random(3)]),
+    };
+    for counts in [Counts::First, Counts::Last, Counts::Best] {
+        let score = |text: &[u8]| {
+            let mut prev = p.tables.initial;
+            let mut bonuses = Vec::new();
+            for &b in text {
+                let class = p.tables.class[b as usize];
+                let folded = if p.case_sensitive { b } else { b.to_ascii_lowercase() };
+                if folded == p.bytes[0] {
+                    bonuses.push(p.tables.bonus[prev as usize][class as usize]);
+                }
+                prev = class;
+            }
+            let mut at_boundary = bonuses.iter().filter(|b| **b >= BONUS_BOUNDARY);
+            let decided = match counts {
+                Counts::First => at_boundary.next(),
+                Counts::Last => at_boundary.next_back(),
+                Counts::Best => None,
+            };
+            let bonus = decided.or(bonuses.iter().max())?;
+            Some((SCORE_MATCH + bonus * FIRST_CHAR_MULTIPLIER) as u16)
+        };
+        let mut out = Vec::new();
+        Kernel::build(&p, counts, isa).run(&chunk, None, &mut Scratch::default(), &mut out);
+        let hit = |(i, text): (usize, &Vec<u8>)| Some(Hit { item: i as u32, score: score(text)? });
+        let want: Vec<Hit> = items.iter().enumerate().filter_map(hit).collect();
+        assert_eq!(out, want, "{isa:?} {counts:?} seed {seed} {:?}", char::from(p.bytes[0]));
+    }
 }
 
 /// Checks scores that fzf itself gave. FZR_GOLDEN names a file with more.

@@ -6,6 +6,7 @@ use kernel::{Isa, Kernel, Scratch};
 use std::sync::OnceLock;
 
 #[path = "../src/kernel/mod.rs"]
+#[allow(dead_code)]
 mod kernel;
 
 static ISA: OnceLock<Isa> = OnceLock::new();

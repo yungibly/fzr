@@ -1,7 +1,7 @@
 //! Orders matches: by score, then by the criteria of `--tiebreak`, then by
 //! position. Only as many are sorted as somebody asks for.
 use crate::algo::{Kind, Text};
-use crate::chunk::{Part, View};
+use crate::chunk::{Part, View, fits_v2, is_ascii};
 use crate::query::{ItemScratch, Query, Required};
 use crate::{Criterion, chars};
 use fzr_core::{Cancel, Chunk, Pool};
@@ -20,6 +20,7 @@ pub struct Matches<'a> {
 /// from high to low bits: 16, 48 and 32 bits.
 pub type Key = u128;
 const SCORE_SHIFT: u32 = 80;
+const CRITERIA: Key = 0xFFFF_FFFF_FFFF << 32;
 
 pub fn index(key: Key, tac: bool) -> u32 {
     if tac { !(key as u32) } else { key as u32 }
@@ -59,7 +60,14 @@ impl Query {
     /// The values of all criteria after the score, 16 bits each, most
     /// significant first. Lower is better. `outside` tells that the match is
     /// known not to lie within the file name.
-    fn tiebreak(&self, chunk: &Chunk, i: usize, outside: bool, s: &mut ItemScratch) -> u64 {
+    fn tiebreak(
+        &self,
+        chunk: &Chunk,
+        i: usize,
+        score: u16,
+        outside: bool,
+        s: &mut ItemScratch,
+    ) -> u64 {
         let ascii = is_ascii(chunk, i);
         let trim_len = chunk.meta().trim_len[i];
         let text = chunk.text(i);
@@ -69,7 +77,13 @@ impl Query {
                 Criterion::Length => trim_len,
                 Criterion::Pathname if outside => u16::MAX,
                 // Settles the matter for most items.
-                Criterion::Pathname if ascii && self.floor(criterion, text, 0) == u16::MAX => u16::MAX,
+                Criterion::Pathname
+                    if ascii
+                        && (self.floor(criterion, text, 0) == u16::MAX
+                            || self.is_better_outside(text, score, s)) =>
+                {
+                    u16::MAX
+                }
                 _ => {
                     let spans = spans.get_or_insert_with(|| self.extent(text, s));
                     if ascii {
@@ -82,6 +96,21 @@ impl Query {
             };
             key << 16 | value as u64
         })
+    }
+
+    /// Whether the match has a higher score than one within the file name can
+    /// have. Only knows about single fuzzy terms.
+    fn is_better_outside(&self, text: &[u8], score: u16, s: &mut ItemScratch) -> bool {
+        let algo = &self.config.algo;
+        if !self.is_direct() || algo.v1 {
+            return false;
+        }
+        let Some(needle) = self.pattern.sets[0][0].needles().next() else { return false };
+        fits_v2(text.len(), needle.text.len())
+            && memchr::memrchr2(b'/', b'\\', text).is_some_and(|slash| {
+                let inside = algo.limit_from(text, slash, &needle, &mut s.algo);
+                inside.is_none_or(|most| most < score as i64)
+            })
     }
 
     /// A lower bound for what [`tiebreak`](Self::tiebreak) returns, found
@@ -180,10 +209,6 @@ impl Required {
     }
 }
 
-fn is_ascii(chunk: &Chunk, i: usize) -> bool {
-    chunk.meta().non_ascii[i / 64] >> (i % 64) & 1 == 0
-}
-
 fn end_value(end: usize, trim_len: u16) -> u16 {
     let most = u16::MAX as i64;
     (most - most * end as i64 / (trim_len as i64 + 1)).clamp(0, most) as u16
@@ -242,29 +267,62 @@ impl Least {
 struct Best {
     keys: Vec<Key>,
     limit: usize,
+    /// How many more there may be before the highest are dropped.
+    spare: usize,
     /// Keys from here on are not among the lowest.
     bound: Key,
+    /// Matches whose keys are not known yet.
+    open: Vec<Open>,
+    scratch: ItemScratch,
+}
+
+struct Open {
+    /// The key is not lower than this.
+    floor: Key,
+    chunk: u32,
+    item: u32,
+    /// As in [`Query::tiebreak`].
+    outside: bool,
 }
 
 impl Best {
-    fn new(limit: usize) -> Best {
-        Best { keys: Vec::new(), limit, bound: Key::MAX }
+    fn new(limit: usize, spare: usize) -> Best {
+        let (keys, open, scratch) = Default::default();
+        Best { keys, limit, spare, bound: Key::MAX, open, scratch }
     }
     #[inline]
     fn push(&mut self, key: Key) {
         if key < self.bound {
             self.keys.push(key);
-            if self.keys.len() >= self.limit * 2 + 64 {
+            if self.keys.len() >= self.limit + self.spare {
                 self.trim();
             }
         }
     }
     fn trim(&mut self) {
-        if self.keys.len() > self.limit {
+        if self.keys.len() >= self.limit {
             self.keys.select_nth_unstable(self.limit - 1);
             self.keys.truncate(self.limit);
-            self.bound = self.keys[self.limit - 1];
+            self.bound = self.bound.min(self.keys[self.limit - 1]);
         }
+    }
+    /// Computes the keys of the open matches, the most promising ones first,
+    /// so that most of them turn out to be out of the question.
+    fn settle(&mut self, m: &Matches, cancel: &Cancel) {
+        let mut open = std::mem::take(&mut self.open);
+        open.sort_unstable_by_key(|o| o.floor);
+        for o in open.drain(..) {
+            if o.floor >= self.bound || cancel.is_cancelled() {
+                break;
+            }
+            let (chunk, item) = (&m.chunks[o.chunk as usize], o.item as usize);
+            let criteria = {
+                let score = u16::MAX - (o.floor >> SCORE_SHIFT) as u16;
+                m.query.tiebreak(chunk, item, score, o.outside, &mut self.scratch)
+            };
+            self.push(o.floor & !CRITERIA | (criteria as Key) << 32);
+        }
+        self.open = open;
     }
 }
 
@@ -331,25 +389,29 @@ pub fn best(
     let cutoff = scores.cutoff(limit);
     let todo: Vec<usize> =
         (0..m.parts.len()).filter(|&c| m.parts[c].count > 0 && m.parts[c].best >= cutoff && !done(c)).collect();
-    let workers: Vec<Mutex<(Best, ItemScratch)>> =
-        (0..pool.threads()).map(|_| Mutex::new((Best::new(limit), ItemScratch::default()))).collect();
-    let bound = if head.len() >= limit { head[limit - 1] } else { Key::MAX };
     let tac = m.query.config.opts.tac;
     // Whether it takes more than a look at the item to rank it.
     let aligns = m.query.criteria().any(|c| c != Criterion::Length);
     let by_name = m.query.sig != 0 && m.query.criteria().any(|c| c == Criterion::Pathname);
     let least = m.query.least();
+    let spare = if aligns { 32 } else { limit };
+    let workers: Vec<Mutex<Best>> =
+        (0..pool.threads()).map(|_| Mutex::new(Best::new(limit, spare))).collect();
+    // The lowest bound that any worker has found.
+    let bound = Mutex::new(if head.len() >= limit { head[limit - 1] } else { Key::MAX });
     const GROUP: usize = 4;
     pool.run(todo.len().div_ceil(GROUP), |w, g| {
-        let (best, scratch) = &mut *workers[w].lock().unwrap();
-        best.bound = best.bound.min(bound);
+        let best = &mut *workers[w].lock().unwrap();
+        best.bound = best.bound.min(*bound.lock().unwrap());
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
+            if cancel.is_cancelled() {
+                return;
+            }
             let chunk = &m.chunks[c];
             let view = m.views.get(c).filter(|_| by_name).and_then(|v| v.get());
             let names = view.map(|v| v.names());
-            let mut stopped = false;
             m.parts[c].for_each(|item, score| {
-                if score < cutoff || score_key(score) >= best.bound || stopped {
+                if score < cutoff || score_key(score) >= best.bound {
                     return;
                 }
                 let index = chunk.base() + item as u32;
@@ -363,23 +425,23 @@ pub fn best(
                     return;
                 }
                 let outside = names.is_some_and(|n| n.lacks(m.query.sig, chunk, item));
-                if key(m.query.tiebreak_floor(chunk, item, outside)) >= best.bound {
-                    return;
+                let floor = key(m.query.tiebreak_floor(chunk, item, outside));
+                if floor < best.bound {
+                    best.open.push(Open { floor, chunk: c as u32, item: item as u32, outside });
                 }
-                best.push(key(m.query.tiebreak(chunk, item, outside, scratch)));
-                stopped = cancel.is_cancelled();
             });
-            if cancel.is_cancelled() {
-                return;
-            }
+            best.settle(m, cancel);
         }
+        best.trim();
+        let mut bound = bound.lock().unwrap();
+        *bound = best.bound.min(*bound);
     });
     if cancel.is_cancelled() {
         return None;
     }
     let mut all = head.to_vec();
     for w in workers {
-        all.append(&mut w.into_inner().unwrap().0.keys);
+        all.append(&mut w.into_inner().unwrap().keys);
     }
     all.sort_unstable();
     all.truncate(limit);
@@ -505,7 +567,7 @@ fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
             let chunk = &m.chunks[c];
             m.parts[c].for_each(|i, score| {
                 let place = &mut next.0[score as usize];
-                let criteria = if has_criteria { m.query.tiebreak(chunk, i, false, &mut scratch) } else { 0 };
+                let criteria = if has_criteria { m.query.tiebreak(chunk, i, score, false, &mut scratch) } else { 0 };
                 *place -= tac as u32;
                 // SAFETY: the counts give every match a place of its own.
                 unsafe { shared.write(*place as usize, R::new(criteria, chunk.base() + i as u32)) };

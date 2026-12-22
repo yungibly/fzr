@@ -18,6 +18,7 @@ pub enum Fold {
 
 pub struct Plan {
     pub pattern: Vec<u8>,
+    pub counts: Counts,
     pub fold: Fold,
     /// The pattern's characters by index, 16 to a table, followed by a byte
     /// that is never in the text.
@@ -75,9 +76,30 @@ const CLASS_CODES: [ClassCode; 2] = [
     },
 ];
 
+/// Which occurrence of a pattern of one character gives an item its score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counts {
+    /// The first at a word boundary, or else the best one.
+    First,
+    /// The last at a word boundary, or else the best one.
+    Last,
+    Best,
+}
+
+impl Counts {
+    /// The bonus, plus SCORE_MATCH, from which on no later occurrence counts.
+    pub fn decided(self) -> u8 {
+        if self == Counts::First { (SCORE_MATCH + BONUS_BOUNDARY) as u8 } else { 127 }
+    }
+    /// The same from which on no earlier one does.
+    pub fn restart(self) -> u8 {
+        if self == Counts::Last { (SCORE_MATCH + BONUS_BOUNDARY) as u8 } else { 127 }
+    }
+}
+
 impl Plan {
     /// None if the vector code cannot handle the pattern.
-    pub fn new(p: &FuzzyPattern) -> Option<Plan> {
+    pub fn new(p: &FuzzyPattern, counts: Counts) -> Option<Plan> {
         let m = p.bytes.len();
         let supported =
             |&b: &u8| (2..128).contains(&b) && (p.case_sensitive || !b.is_ascii_uppercase());
@@ -110,6 +132,7 @@ impl Plan {
             before_class: BEFORE,
             before_item: Line([BEFORE[p.tables.initial as usize]; 64]),
             pattern: p.bytes.clone(),
+            counts,
         })
     }
 }
@@ -156,6 +179,10 @@ fn bonus_table(t: &Tables) -> Option<[u8; 16]> {
 mod tests {
     use super::*;
 
+    fn plan(p: &FuzzyPattern) -> Option<Plan> {
+        Plan::new(p, Counts::First)
+    }
+
     #[test]
     fn every_scheme_has_a_plan() {
         for scheme in [Scheme::Default, Scheme::Path, Scheme::History] {
@@ -164,11 +191,11 @@ mod tests {
                 case_sensitive: false,
                 tables: Tables::new(scheme),
             };
-            assert!(Plan::new(&p(b"abc")).is_some(), "{scheme:?}");
-            assert!(Plan::new(&p(&[b'a'; MAX_PATTERN])).is_some());
-            assert!(Plan::new(&p(&[b'a'; MAX_PATTERN + 1])).is_none());
-            assert!(Plan::new(&p(b"a\x01")).is_none());
-            assert!(Plan::new(&p(b"aB")).is_none());
+            assert!(plan(&p(b"abc")).is_some(), "{scheme:?}");
+            assert!(plan(&p(&[b'a'; MAX_PATTERN])).is_some());
+            assert!(plan(&p(&[b'a'; MAX_PATTERN + 1])).is_none());
+            assert!(plan(&p(b"a\x01")).is_none());
+            assert!(plan(&p(b"aB")).is_none());
         }
     }
 
@@ -177,10 +204,10 @@ mod tests {
         let mut tables = Tables::new(Scheme::Default);
         tables.class[b'#' as usize] = DELIMITER;
         let p = FuzzyPattern { bytes: b"a".into(), case_sensitive: false, tables };
-        assert!(Plan::new(&p).is_none());
+        assert!(plan(&p).is_none());
         let mut tables = Tables::new(Scheme::Default);
         tables.bonus[LOWER as usize][UPPER as usize] = 6;
         let p = FuzzyPattern { bytes: b"a".into(), case_sensitive: false, tables };
-        assert!(Plan::new(&p).is_none());
+        assert!(plan(&p).is_none());
     }
 }

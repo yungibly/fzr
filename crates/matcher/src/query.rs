@@ -4,7 +4,7 @@ use crate::algo::{Algo, Kind, Needle, Scratch};
 use crate::ascii::AsciiTerm;
 use crate::chunk::cost;
 use crate::fields::Delimiter;
-use crate::kernel::Kernel;
+use crate::kernel::{Counts, Kernel};
 use crate::pattern::{Pattern, Term, TermSet};
 use crate::{Criterion, Options, chars};
 use fzr_core::chunk::signature_bit;
@@ -47,11 +47,8 @@ impl Config {
 pub enum Fast {
     /// Not at all: the needle has characters outside ASCII.
     Never,
-    Kernel(Kernel),
+    Kernel(Box<Kernel>),
     Scan(AsciiTerm),
-    /// With the kernel, then once more where it may have stopped too early.
-    /// For a single character searched for backwards.
-    Twice(Kernel, AsciiTerm),
     /// One by one.
     Single,
 }
@@ -301,40 +298,30 @@ pub struct ItemScratch {
 }
 
 impl Fast {
-    fn new(algo: &Algo, term: &Term) -> Fast {
+    pub fn new(algo: &Algo, term: &Term) -> Fast {
         if term.text.iter().any(|&c| c >= 128) {
             return Fast::Never;
         }
-        let bytes: Vec<u8> = term.text.iter().map(|&c| c as u8).collect();
-        let scan = AsciiTerm::new(term.kind, &bytes, term.case_sensitive);
-        let kernel = |bytes| {
-            Kernel::new(&FuzzyPattern {
-                bytes,
-                case_sensitive: term.case_sensitive,
-                tables: algo.tables.clone(),
-            })
+        let p = FuzzyPattern {
+            bytes: term.text.iter().map(|&c| c as u8).collect(),
+            case_sensitive: term.case_sensitive,
+            tables: algo.tables.clone(),
         };
+        let single = p.bytes.len() == 1 && !term.inverse;
+        let kernel = |k| Fast::Kernel(Box::new(k));
         match term.kind {
             Kind::Fuzzy if algo.v1 => Fast::Single,
-            // Searching backwards, a later occurrence can win over one that is
-            // good enough to stop at when searching forwards. That is rare for
-            // letters and digits in paths if none are better than those that
-            // follow a delimiter.
-            Kind::Fuzzy if !algo.forward && bytes.len() == 1 => {
-                let class = algo.tables.class[bytes[0] as usize];
-                if class > DELIMITER && scan.top_bonus(algo) == algo.bonus(DELIMITER, class) {
-                    Fast::Twice(kernel(bytes), scan)
-                } else {
-                    Fast::Scan(scan)
-                }
+            // Searching backwards, fzf does not stop at an occurrence that is
+            // good enough.
+            Kind::Fuzzy if single && !algo.forward => {
+                Kernel::single(&p, Counts::Best).map_or(Fast::Single, kernel)
             }
-            Kind::Fuzzy => Fast::Kernel(kernel(bytes)),
-            // Forwards, the same rules decide which occurrence of a single
-            // character counts, and what it scores.
-            Kind::Exact if algo.forward && bytes.len() == 1 && !term.inverse => {
-                Fast::Kernel(kernel(bytes))
-            }
-            _ => Fast::Scan(scan),
+            Kind::Fuzzy => kernel(Kernel::new(&p)),
+            // Exact terms stop in both directions. Forwards, that is the same
+            // as for fuzzy ones.
+            Kind::Exact if single && algo.forward => kernel(Kernel::new(&p)),
+            Kind::Exact if single && let Some(k) = Kernel::single(&p, Counts::Last) => kernel(k),
+            _ => Fast::Scan(AsciiTerm::new(term.kind, &p.bytes, term.case_sensitive)),
         }
     }
 }

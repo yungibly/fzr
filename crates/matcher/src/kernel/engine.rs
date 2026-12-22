@@ -6,7 +6,7 @@
 //! many do not, those that do are gathered into groups again. The scoring
 //! recurrence then runs down the columns, several pattern characters at a
 //! time so that most intermediate results never leave the registers.
-use super::plan::{Fold, MAX_PATTERN, Plan};
+use super::plan::{Counts, Fold, MAX_PATTERN, Plan};
 use super::simd::*;
 use fzr_core::kernel::Hit;
 use std::marker::PhantomData;
@@ -896,20 +896,23 @@ unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
 
 /// Scores a pattern of one character, 0 for no match.
 #[inline(always)]
-unsafe fn single<S: Simd>(i: &Input) -> [u16; MAX_LANES] {
+unsafe fn single<S: Simd, const LAST: bool>(i: &Input) -> [u16; MAX_LANES] {
     // SAFETY: the caller vouches for S.
     unsafe {
         let p = i.plan;
         let k = Lookups::<S>::new(p);
         let chr = S::splat(p.pattern[0]);
-        // A bonus of 8 or more decides the score, even if a greater follows.
-        let decided = S::splat(16 + 8);
+        let (decided, restart) = (S::splat(p.counts.decided()), S::splat(p.counts.restart()));
         let mut before = S::load(i.before.0.as_ptr());
         let mut best = S::splat(0);
         for at in (0..i.group.longest).step_by(BLOCK) {
             for raw in i.block::<S>(at, 0) {
                 let own = S::lut(k.bonus, k.index(&mut before, raw));
                 let eq = S::eq_and_gt(folded::<S>(p, raw), chr, decided, best);
+                if LAST {
+                    let eq = S::eq_in(eq, S::max(own, restart), own);
+                    best = S::select(eq, S::splat(0), best);
+                }
                 best = S::max(best, S::keep(eq, own));
             }
             if S::bits(S::gt(decided, best)) & i.lanes() == 0 {
@@ -971,7 +974,11 @@ impl<S: Simd, const FRESH: bool> Task for Process<'_, S, FRESH> {
             let Shared { work, out, unsure } = self.shared;
             let m = i.plan.pattern.len();
             if m == 1 {
-                out.put::<S>(i, &single::<S>(i));
+                let scores = match i.plan.counts {
+                    Counts::Last => single::<S, true>(i),
+                    _ => single::<S, false>(i),
+                };
+                out.put::<S>(i, &scores);
                 return 0;
             }
             if m <= SMALL {

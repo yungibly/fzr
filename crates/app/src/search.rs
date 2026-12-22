@@ -224,6 +224,10 @@ fn run(gate: &Gate, pool: Arc<Pool>, deliver: Box<dyn Fn(Found) + Send>) {
             deliver(found);
         }
         next_start = start + PAUSE.max(4 * start.elapsed());
+        if worker.load.as_ref().is_some_and(|l| l.paced) {
+            // The others would wait for this thread.
+            next_start = start + PAUSE;
+        }
     }
 }
 
@@ -336,11 +340,13 @@ impl Worker {
                 self.revive(covered, r, load.id);
             }
         }
+        let lead = load.lead();
         load.store.refresh(&mut self.raw);
         if r.tail > 0 && self.header.len() >= self.header_lines.min(MAX_HEADER) as usize {
             self.trim(&load.store, self.raw.total.saturating_sub(r.tail));
         }
         self.follow();
+        load.taken(lead);
         self.kill(r, load.id);
 
         let query = if load.id == r.load.id { &r.query } else { &r.query_before };
@@ -505,7 +511,7 @@ impl Worker {
 pub mod tests {
     use super::*;
     use crate::exec::Shell;
-    use crate::source::{Input, Job, Reading};
+    use crate::source::{Input, Job, MAX_LEAD, Reading};
     use fzr_matcher::fields::{Delimiter, Template};
     use std::sync::mpsc::{Receiver, channel};
 
@@ -520,7 +526,7 @@ pub mod tests {
             let pool = Pool::new(2);
             let (send, found) = channel();
             let search = Search::start(pool.clone(), Box::new(move |f| send.send(f).unwrap()));
-            Bench { search, found, reading: Reading { delimiter: b'\n', ansi: false, shell: Shell::new("sh -c"), pool } }
+            Bench { search, found, reading: Reading { delimiter: b'\n', ansi: false, paced: false, shell: Shell::new("sh -c"), pool } }
         }
         fn load(&self, command: &str, sync: bool) -> Load {
             let job = Input::Command(Job::new(command.into()));
@@ -654,6 +660,35 @@ pub mod tests {
             let f = b.ask(&r);
             assert_eq!((texts(&f).len(), f.header.is_empty()), (left, lines == 0));
         }
+    }
+
+    /// Colours can go on in the next line, so one thread has to look at all
+    /// lines. Reading must wait for it, but not for good.
+    #[test]
+    fn reading_does_not_run_away() {
+        let mut b = Bench::new();
+        b.reading.paced = true;
+        // Three times what may be waiting.
+        let lines = 3 * MAX_LEAD as u32 / 100;
+        let job = format!("yes {} | head -n {lines}", "x".repeat(99));
+        let mut r = b.request(&job);
+        r.tail = 3;
+        let template = Some(Template::parse("{1}{n}").unwrap());
+        r.view = Some(Arc::new(View { template, delimiter: Delimiter::Awk, ansi: true }));
+        let end = Instant::now() + Duration::from_secs(20);
+        while r.load.lead() <= MAX_LEAD {
+            assert!(Instant::now() < end, "it does not get ahead");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let waiting = r.load.store.total();
+        assert!(waiting < lines / 2, "{waiting} lines were read without anybody to take them");
+        let f = b.ask(&r);
+        assert_eq!((texts(&f).len(), f.items.shown.total), (3, lines));
+
+        // Nobody takes these before they are complete.
+        r.load = b.load(&job, true);
+        assert_eq!(b.ask(&r).items.shown.total, lines);
     }
 
     #[test]
