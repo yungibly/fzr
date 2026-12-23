@@ -56,25 +56,33 @@ impl Batch {
         let end =
             if line.end > start && text[line.end - 1] == b'\r' { line.end - 1 } else { line.end };
 
-        self.text.extend_from_slice(path);
-        self.span(0..path.len(), PATH);
-        self.text.push(b':');
-        let number = self.text.len() - base;
-        self.number(line.hit.number as usize);
-        self.span(number..self.text.len() - base, NUMBER);
-        self.text.push(b':');
-        self.number(line.at.start - start + 1);
-        self.text.push(b':');
-
         let mut printed = None;
         let shown = if end - start <= MAX_SHOWN {
             start..end
         } else {
-            if end - start <= MAX_PRINTED {
-                printed = Some([&self.text[base..], &text[start..end]].concat().into());
-            }
             window(text, start..end, line.at.start)
         };
+        self.text.reserve(path.len() + 32 + (shown.end - shown.start));
+
+        self.text.extend_from_slice(path);
+        if !path.is_empty() {
+            self.spans.push(Span { start: 0, end: path.len() as u32, style: PATH });
+        }
+        self.text.push(b':');
+        let number = self.text.len() - base;
+        self.number(line.hit.number as usize);
+        self.spans.push(Span {
+            start: number as u32,
+            end: (self.text.len() - base) as u32,
+            style: NUMBER,
+        });
+        self.text.push(b':');
+        self.number(line.at.start - start + 1);
+        self.text.push(b':');
+
+        if end - start > MAX_SHOWN && end - start <= MAX_PRINTED {
+            printed = Some([&self.text[base..], &text[start..end]].concat().into());
+        }
         if shown.start > start {
             self.text.extend_from_slice("…".as_bytes());
         }
@@ -84,14 +92,23 @@ impl Batch {
             self.text.extend_from_slice("…".as_bytes());
         }
 
-        let mut at = Some(line.at);
-        while let Some(m) = at {
-            // An empty match shows nothing, but the next may.
-            let next = if m.is_empty() { m.end + 1 } else { m.end };
-            let m = m.start.min(shown.end)..m.end.min(shown.end);
-            self.span(offset + m.start - shown.start..offset + m.end - shown.start, MATCH);
-            at = if next < shown.end { scan.first(line.part, next..shown.end) } else { None };
-        }
+        let first_span = self.items.last().map_or(0, |i| i.spans);
+        scan.for_each_in_line(line.part, shown.end, line.at, |m| {
+            let s = m.start.min(shown.end);
+            let e = m.end.min(shown.end);
+            if s < e {
+                let start = (offset + s - shown.start) as u32;
+                let end = (offset + e - shown.start) as u32;
+                if let Some(last) = self.spans[first_span..].last_mut()
+                    && last.end == start
+                    && last.style == MATCH
+                {
+                    last.end = end;
+                } else {
+                    self.spans.push(Span { start, end, style: MATCH });
+                }
+            }
+        });
         self.items.push(Item { text: self.text.len(), spans: self.spans.len(), printed });
     }
 
@@ -107,23 +124,6 @@ impl Batch {
             }
         }
         self.text.extend_from_slice(&digits[i..]);
-    }
-
-    /// Styles bytes of the item being built.
-    fn span(&mut self, range: Range<usize>, style: Style) {
-        if range.is_empty() {
-            return;
-        }
-        let (start, end) = (range.start as u32, range.end as u32);
-        let first = self.items.last().map_or(0, |i| i.spans);
-        if let Some(last) = self.spans[first..].last_mut()
-            && last.end == start
-            && last.style == style
-        {
-            last.end = end;
-        } else {
-            self.spans.push(Span { start, end, style });
-        }
     }
 
     pub fn truncate(&mut self, items: usize) {

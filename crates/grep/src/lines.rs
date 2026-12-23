@@ -110,7 +110,7 @@ impl Scan<'_> {
                 Some(found..found + needle.len())
             };
             if let Some(at) = at {
-                let hit = Hit { start: line as u32, number: count.number(text, line) };
+                let hit = Hit { start: line as u32, number: count.number_and_skip(text, line, line_end) };
                 f(self, Line { hit, part, end: line_end, at });
             } else {
                 failed += 1;
@@ -135,8 +135,60 @@ impl Scan<'_> {
             let line = memchr::memrchr(b'\n', &text[pos..at.start]).map_or(pos, |p| pos + p + 1);
             let line_end = self.line_end(at.start);
             pos = line_end + 1;
-            let hit = Hit { start: line as u32, number: count.number(text, line) };
+            let hit = Hit { start: line as u32, number: count.number_and_skip(text, line, line_end) };
             f(self, Line { hit, part, end: line_end, at });
+        }
+    }
+
+    /// Calls `f` with every match inside `first.start..end` on `part`,
+    /// starting with the already-found `first` match.
+    pub fn for_each_in_line(
+        &mut self,
+        part: usize,
+        end: usize,
+        first: Range<usize>,
+        mut f: impl FnMut(Range<usize>),
+    ) {
+        let plan = self.plan;
+        let literal = plan.literal.as_ref().filter(|_| Self::literal_holds(plan, self.unit));
+        if let Some(l) = literal
+            && !plan.verify
+        {
+            let len = l.len();
+            let mut m = first;
+            loop {
+                let next = m.end;
+                f(m);
+                if next + len > end {
+                    break;
+                }
+                let Some(at) = l.find(self.text, next, end) else { break };
+                m = at..at + len;
+            }
+            return;
+        }
+        let p = &self.unit.parts[part];
+        let base = p.start as usize;
+        let file_text = &self.text[base..p.end()];
+        let regex = plan.regex();
+        let cache = self.cache.get_or_insert_with(|| regex.create_cache());
+        let mut input = regex_automata::Input::new(file_text);
+        let mut m = first;
+        loop {
+            let next = if m.is_empty() { m.end + 1 } else { m.end };
+            f(m);
+            if next >= end {
+                break;
+            }
+            if let Some(l) = literal
+                && l.find(self.text, next, end).is_none()
+            {
+                break;
+            }
+            input.set_span(next - base..end - base);
+            let Some(found) = regex.search_with(cache, &input) else { break };
+            let r = found.range();
+            m = r.start + base..r.end + base;
         }
     }
 
@@ -185,9 +237,13 @@ impl LineCount {
     fn new(part: &Part) -> LineCount {
         LineCount { upto: part.start as usize, line: part.first_line }
     }
-    fn number(&mut self, text: &[u8], start: usize) -> u32 {
-        self.line += memchr::memchr_iter(b'\n', &text[self.upto..start]).count() as u32;
-        self.upto = start;
-        self.line
+    fn number_and_skip(&mut self, text: &[u8], start: usize, line_end: usize) -> u32 {
+        if start > self.upto {
+            self.line += memchr::memchr_iter(b'\n', &text[self.upto..start]).count() as u32;
+        }
+        let num = self.line;
+        self.line += 1;
+        self.upto = line_end + 1;
+        num
     }
 }

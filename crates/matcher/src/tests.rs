@@ -262,7 +262,7 @@ fn ascii_scan_agrees() {
         let algo = Algo::new(scheme, r.below(2) == 0, false);
         let text = runes(&needle);
         let wide = Needle { kind, text: &text, case_sensitive, normalize: true };
-        let term = AsciiTerm::new(kind, needle.as_bytes(), case_sensitive);
+        let term = AsciiTerm::new(&algo, kind, needle.as_bytes(), case_sensitive);
 
         let mut candidates = vec![0u64; n.div_ceil(64)];
         let sparse = r.below(3) == 0;

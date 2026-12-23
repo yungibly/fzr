@@ -8,6 +8,10 @@ use fzr_core::kernel::*;
 pub trait Text: Copy {
     fn len(&self) -> usize;
     fn at(&self, i: usize) -> u32;
+    #[inline(always)]
+    fn as_ascii_bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 impl Text for &[u8] {
     #[inline(always)]
@@ -17,6 +21,10 @@ impl Text for &[u8] {
     #[inline(always)]
     fn at(&self, i: usize) -> u32 {
         self[i] as u32
+    }
+    #[inline(always)]
+    fn as_ascii_bytes(&self) -> Option<&[u8]> {
+        Some(self)
     }
 }
 impl Text for &[u32] {
@@ -84,6 +92,7 @@ pub struct Match {
 #[derive(Default)]
 pub struct Scratch {
     folded: Vec<u32>,
+    folded_u8: Vec<u8>,
     bonus: Vec<i16>,
     /// First occurrence of each character of the needle, in order.
     first: Vec<usize>,
@@ -171,6 +180,12 @@ impl Algo {
         if m == 1 {
             return self.single(text, needle, pos);
         }
+        if let Some(bytes) = text.as_ascii_bytes()
+            && m <= 64
+            && pat.iter().all(|&c| c < 128)
+        {
+            return self.fuzzy_v2_ascii(bytes, needle, pos, s);
+        }
         s.folded.clear();
         s.bonus.clear();
         s.first.clear();
@@ -197,6 +212,148 @@ impl Algo {
         Some(self.align(pat, last, pos, s))
     }
 
+    /// Fast ASCII specialisation of `fuzzy_v2`: locates the `[f0, last]` window
+    /// with `memchr`, uses compact `u8` folding without `c < 128` checks, and
+    /// avoids zero-filling the DP matrix.
+    fn fuzzy_v2_ascii(
+        &self,
+        text: &[u8],
+        needle: &Needle,
+        pos: Option<&mut Vec<u32>>,
+        s: &mut Scratch,
+    ) -> Option<Match> {
+        let m = needle.text.len();
+        let mut pat = [0u8; 64];
+        for (dst, &c) in pat[..m].iter_mut().zip(needle.text) {
+            *dst = c as u8;
+        }
+        let pat = &pat[..m];
+        let cs = needle.case_sensitive;
+        let find_first = |c: u8, hay: &[u8]| {
+            if !cs && c.is_ascii_lowercase() {
+                memchr::memchr2(c, c - 32, hay)
+            } else {
+                memchr::memchr(c, hay)
+            }
+        };
+        let find_last = |c: u8, hay: &[u8]| {
+            if !cs && c.is_ascii_lowercase() {
+                memchr::memrchr2(c, c - 32, hay)
+            } else {
+                memchr::memrchr(c, hay)
+            }
+        };
+        let f0 = find_first(pat[0], text)?;
+        let last = f0 + find_last(pat[m - 1], &text[f0..])?;
+        if last + 1 - f0 < m {
+            return None;
+        }
+
+        let width = last + 1 - f0;
+        s.folded_u8.clear();
+        s.folded_u8.reserve(width);
+        s.bonus.clear();
+        s.bonus.reserve(width);
+        s.first.clear();
+        s.first.push(f0);
+
+        let class_tbl = &self.tables.class;
+        let bonus_tbl = &self.tables.bonus;
+        let mut prev = if f0 == 0 { self.tables.initial } else { class_tbl[text[f0 - 1] as usize] };
+        let mut next_pat = 1usize;
+        let mut want = pat[1];
+        for (off, &b) in text[f0..=last].iter().enumerate() {
+            let class = class_tbl[b as usize];
+            let folded = if cs { b } else { b.to_ascii_lowercase() };
+            s.folded_u8.push(folded);
+            s.bonus.push(bonus_tbl[prev as usize][class as usize]);
+            prev = class;
+            if off > 0 && folded == want && next_pat < m {
+                s.first.push(f0 + off);
+                next_pat += 1;
+                if next_pat < m {
+                    want = pat[next_pat];
+                }
+            }
+        }
+        if next_pat < m {
+            return None;
+        }
+
+        let need = width * m;
+        if s.score.len() < need {
+            s.score.resize(need, 0);
+        }
+        if s.run.len() < need {
+            s.run.resize(need, 0);
+        }
+        let (mut left, mut in_gap) = (0i16, false);
+        let p0 = pat[0];
+        for k in 0..width {
+            let hit = s.folded_u8[k] == p0;
+            left = if hit {
+                SCORE_MATCH + s.bonus[k] * FIRST_CHAR_MULTIPLIER
+            } else {
+                (left + if in_gap { GAP_EXTENSION } else { GAP_START }).max(0)
+            };
+            in_gap = !hit;
+            s.score[k] = left;
+            s.run[k] = hit as i16;
+        }
+        let (mut best, mut best_at) = (0i16, 0);
+        let forward = self.forward;
+        for i in 1..m {
+            let f = s.first[i] - f0;
+            let len = width - f;
+            let pi = pat[i];
+            let (above, row) = s.score.split_at_mut(i * width);
+            let diag = &above[(i - 1) * width + f - 1..][..len];
+            let row = &mut row[f..][..len];
+            let (above_r, runs) = s.run.split_at_mut(i * width);
+            let diag_run = &above_r[(i - 1) * width + f - 1..][..len];
+            let runs = &mut runs[f..][..len];
+            let folded = &s.folded_u8[f..][..len];
+            let bonus = &s.bonus[f..][..len];
+            let (mut left, mut in_gap) = (0i16, false);
+            let is_last = i == m - 1;
+            for k in 0..len {
+                let gap = left + if in_gap { GAP_EXTENSION } else { GAP_START };
+                let (mut hit, mut run) = (0, 0);
+                if folded[k] == pi {
+                    hit = diag[k] + SCORE_MATCH;
+                    let mut b = bonus[k];
+                    run = diag_run[k] + 1;
+                    if run > 1 {
+                        let start = s.bonus[f + k + 1 - run as usize];
+                        if b >= BONUS_BOUNDARY && b > start {
+                            run = 1;
+                        } else {
+                            b = b.max(BONUS_CONSECUTIVE).max(start);
+                        }
+                    }
+                    if hit + b < gap {
+                        hit += bonus[k];
+                        run = 0;
+                    } else {
+                        hit += b;
+                    }
+                }
+                runs[k] = run;
+                in_gap = hit < gap;
+                left = hit.max(gap).max(0);
+                row[k] = left;
+                if is_last && (left > best || !forward && left >= best) {
+                    (best, best_at) = (left, f0 + f + k);
+                }
+            }
+        }
+        let start = match pos {
+            None => f0,
+            Some(pos) => trace(s, width, m, last, best_at, |j| pos.push(j as u32)),
+        };
+        Some(Match { start, end: best_at + 1, score: best as i64 })
+    }
+
     /// The most that a match which begins at `from` or later can score with
     /// `fuzzy_v2`, or `None` if there is none.
     ///
@@ -214,6 +371,59 @@ impl Algo {
     ) -> Option<i64> {
         const NONE: i32 = i32::MIN / 2;
         let m = needle.text.len();
+        if let Some(bytes) = text.as_ascii_bytes()
+            && m <= 64
+            && needle.text.iter().all(|&c| c < 128)
+        {
+            let mut pat = [0u8; 64];
+            let mut in_pat = [false; 128];
+            for (dst, &c) in pat[..m].iter_mut().zip(needle.text) {
+                *dst = c as u8;
+                in_pat[c as usize] = true;
+            }
+            let pat = &pat[..m];
+            let cs = needle.case_sensitive;
+            let class_tbl = &self.tables.class;
+            let bonus_tbl = &self.tables.bonus;
+            let mut limit = [(NONE, 0i32); 64];
+            let mut prev =
+                if from == 0 { self.tables.initial } else { class_tbl[bytes[from - 1] as usize] };
+            let mut any_run = false;
+            for &b in &bytes[from..] {
+                let class = class_tbl[b as usize];
+                let folded = if cs { b } else { b.to_ascii_lowercase() };
+                if !in_pat[folded as usize] {
+                    prev = class;
+                    if any_run {
+                        for l in &mut limit[..m] {
+                            l.1 = 0;
+                        }
+                        any_run = false;
+                    }
+                    continue;
+                }
+                let own = bonus_tbl[prev as usize][class as usize] as i32;
+                prev = class;
+                let mut now_run = false;
+                for row in (0..m).rev() {
+                    if folded != pat[row] {
+                        limit[row].1 = 0;
+                        continue;
+                    }
+                    let (score, run) = if row == 0 {
+                        (own * FIRST_CHAR_MULTIPLIER as i32, own)
+                    } else {
+                        let (before, run) = limit[row - 1];
+                        let bonus = own.max(run);
+                        (before + bonus.max(BONUS_CONSECUTIVE as i32), bonus)
+                    };
+                    limit[row] = (limit[row].0.max(score + SCORE_MATCH as i32), run);
+                    now_run |= run != 0;
+                }
+                any_run = now_run;
+            }
+            return Some(limit[m - 1].0 as i64).filter(|&lim| lim > 0);
+        }
         // By row: the highest score so far, and the best bonus of a run that
         // ends at the current column.
         s.limit.clear();

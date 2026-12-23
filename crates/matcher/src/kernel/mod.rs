@@ -8,6 +8,8 @@ mod engine;
 mod neon;
 #[cfg(target_arch = "x86_64")]
 mod packed;
+#[cfg(target_arch = "x86_64")]
+mod packed_avx2;
 mod plan;
 mod portable;
 mod simd;
@@ -57,12 +59,14 @@ impl Isa {
                     && is_x86_feature_detected!("avx512vl")
                     && is_x86_feature_detected!("bmi1")
                     && is_x86_feature_detected!("bmi2")
+                    && is_x86_feature_detected!("lzcnt")
                     && is_x86_feature_detected!("popcnt")
             }
             Isa::Avx2 => {
                 is_x86_feature_detected!("avx2")
                     && is_x86_feature_detected!("bmi1")
                     && is_x86_feature_detected!("bmi2")
+                    && is_x86_feature_detected!("lzcnt")
                     && is_x86_feature_detected!("popcnt")
             }
             Isa::Sse41 => is_x86_feature_detected!("sse4.1"),
@@ -86,6 +90,8 @@ pub struct Kernel {
     plan: Option<Plan>,
     #[cfg(target_arch = "x86_64")]
     recipe: Option<packed::Recipe>,
+    #[cfg(target_arch = "x86_64")]
+    single: Option<packed_avx2::SinglePlan>,
     isa: Isa,
 }
 
@@ -121,6 +127,12 @@ impl Kernel {
                 Some(plan) if isa == Isa::Avx512Vbmi2 => packed::Recipe::new(plan),
                 _ => None,
             },
+            #[cfg(target_arch = "x86_64")]
+            single: if matches!(isa, Isa::Avx512Vbmi2 | Isa::Avx512 | Isa::Avx2 | Isa::Sse41) {
+                plan.as_ref().and_then(|_| packed_avx2::SinglePlan::new(pattern, counts))
+            } else {
+                None
+            },
             plan,
             isa,
         }
@@ -145,9 +157,20 @@ impl FuzzyKernel for Kernel {
             return run_scalar(self, chunk, candidates, out);
         };
         let any_dead = chunk.dead_count() > 0;
-        let items = Survivors { kernel: self, chunk, candidates, any_dead };
+        let meta = chunk.meta();
+        let items = Survivors { kernel: self, chunk, meta, candidates, any_dead };
         // SAFETY: `with_isa` made sure that the CPU has the instruction set.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(sp) = &self.single {
+                return match self.isa {
+                    Isa::Avx512Vbmi2 | Isa::Avx512 | Isa::Avx2 => {
+                        packed_avx2::run_single_avx2(&items, sp, out)
+                    }
+                    Isa::Sse41 => packed_avx2::run_single_sse41(&items, sp, out),
+                    _ => unreachable!(),
+                };
+            }
             #[cfg(target_arch = "x86_64")]
             if let Some(recipe) = &self.recipe
                 && chunk.raw().len() <= packed::MAX_TEXT
@@ -173,6 +196,7 @@ impl FuzzyKernel for Kernel {
 struct Survivors<'a> {
     kernel: &'a Kernel,
     chunk: &'a Chunk,
+    meta: &'a fzr_core::chunk::Meta,
     candidates: Option<&'a [u64]>,
     any_dead: bool,
 }
@@ -182,7 +206,7 @@ impl Survivors<'_> {
     /// candidate, not ASCII, or lacks a character of the pattern.
     #[inline(always)]
     unsafe fn word<S: Simd>(&self, w: usize) -> u64 {
-        let meta = self.chunk.meta();
+        let meta = self.meta;
         let sigs = &meta.sig[w * 64..meta.sig.len().min(w * 64 + 64)];
         let want = self.kernel.signature;
         let mut bits = match sigs.try_into() {

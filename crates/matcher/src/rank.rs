@@ -4,7 +4,9 @@ use crate::algo::{Kind, Text};
 use crate::chunk::{Part, View, fits_v2, is_ascii};
 use crate::query::{ItemScratch, Query, Required};
 use crate::{Criterion, chars};
+use fzr_core::kernel::{BONUS_BOUNDARY, FIRST_CHAR_MULTIPLIER, SCORE_MATCH};
 use fzr_core::{Cancel, Chunk, Pool};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The matches of a query, chunk by chunk.
@@ -59,8 +61,16 @@ impl Query {
 
     /// The values of all criteria after the score, 16 bits each, most
     /// significant first. Lower is better. `outside` tells that the match is
-    /// known not to lie within the file name.
-    fn tiebreak(&self, chunk: &Chunk, i: usize, outside: bool, s: &mut ItemScratch) -> u64 {
+    /// known not to lie within the file name. `score` is the exact match score
+    /// when known (not saturated).
+    fn tiebreak(
+        &self,
+        chunk: &Chunk,
+        i: usize,
+        score: Option<u16>,
+        outside: bool,
+        s: &mut ItemScratch,
+    ) -> u64 {
         let ascii = is_ascii(chunk, i);
         let trim_len = chunk.meta().trim_len[i];
         let text = chunk.text(i);
@@ -69,8 +79,18 @@ impl Query {
             let value = match criterion {
                 Criterion::Length => trim_len,
                 Criterion::Pathname if outside => u16::MAX,
-                // Settles the matter for most items.
-                Criterion::Pathname if ascii && self.floor(criterion, text, 0) == u16::MAX => u16::MAX,
+                Criterion::Pathname if ascii => {
+                    if let Some(v) = self.fast_pathname(text, score) {
+                        v
+                    } else if self.floor(criterion, text, 0) == u16::MAX
+                        || score.is_some_and(|sc| self.is_better_outside_ascii(text, sc, s))
+                    {
+                        u16::MAX
+                    } else {
+                        let spans = spans.get_or_insert_with(|| self.extent(text, s));
+                        value(criterion, text, trim_len, spans)
+                    }
+                }
                 _ => {
                     let spans = spans.get_or_insert_with(|| self.extent(text, s));
                     if ascii {
@@ -85,11 +105,103 @@ impl Query {
         })
     }
 
+    /// Fast exact `Criterion::Pathname` for single-term ASCII fuzzy-single or
+    /// exact queries when scanning backwards (the `Path` scheme default),
+    /// scanning only the file name after the last slash.
+    fn fast_pathname(&self, text: &[u8], score: Option<u16>) -> Option<u16> {
+        let algo = &self.config.algo;
+        if algo.forward || algo.v1 || !self.config.opts.nth.is_empty() {
+            return None;
+        }
+        let [set] = &self.pattern.sets[..] else { return None };
+        let [term] = &set[..] else { return None };
+        if term.inverse || term.alt.is_some() || !self.all_required {
+            return None;
+        }
+        let req = self.required.first()?;
+        let slash = memchr::memrchr2(b'/', b'\\', text);
+        let from = slash.unwrap_or(0);
+        let to_val = |begin: usize| -> u16 {
+            match slash {
+                None => (begin + 1).min(u16::MAX as usize) as u16,
+                Some(sl) => (begin - sl).min(u16::MAX as usize) as u16,
+            }
+        };
+        match term.kind {
+            Kind::Fuzzy if req.text.len() == 1 && fits_v2(text.len(), 1) => {
+                let target_score = score? as i64;
+                let want = req.text[0];
+                let cs = req.case_sensitive;
+                let class_tbl = &algo.tables.class;
+                let bonus_tbl = &algo.tables.bonus;
+                let mut pos = text.len();
+                while pos > from {
+                    pos -= 1;
+                    let b = text[pos];
+                    let eq = if cs { b == want } else { b.to_ascii_lowercase() == want };
+                    if !eq {
+                        continue;
+                    }
+                    let prev =
+                        if pos == 0 { algo.tables.initial } else { class_tbl[text[pos - 1] as usize] };
+                    let bonus = bonus_tbl[prev as usize][class_tbl[b as usize] as usize];
+                    if (SCORE_MATCH + bonus * FIRST_CHAR_MULTIPLIER) as i64 == target_score {
+                        return Some(to_val(pos));
+                    }
+                }
+                slash.map(|_| u16::MAX)
+            }
+            Kind::Exact => {
+                let m = req.text.len();
+                let n = text.len();
+                if n < m {
+                    return None;
+                }
+                let last_start = n - m;
+                if last_start < from {
+                    return slash.map(|_| u16::MAX);
+                }
+                let cs = req.case_sensitive;
+                let needle = &req.text;
+                let class_tbl = &algo.tables.class;
+                let bonus_tbl = &algo.tables.bonus;
+                let mut any = false;
+                let mut at = last_start + 1;
+                while at > from {
+                    at -= 1;
+                    let matched = if cs {
+                        &text[at..at + m] == needle
+                    } else {
+                        text[at..at + m]
+                            .iter()
+                            .zip(needle)
+                            .all(|(&b, &c)| b.to_ascii_lowercase() == c)
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    any = true;
+                    let bonus = if at == 0 {
+                        algo.white
+                    } else {
+                        bonus_tbl[class_tbl[text[at - 1] as usize] as usize]
+                            [class_tbl[text[at] as usize] as usize]
+                    };
+                    if bonus >= BONUS_BOUNDARY {
+                        return Some(to_val(at));
+                    }
+                }
+                if !any { slash.map(|_| u16::MAX) } else { None }
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the match has a higher score than one within the file name can
     /// have, so does not lie there. Only knows about single fuzzy terms.
-    fn is_better_outside(&self, chunk: &Chunk, i: usize, score: u16, s: &mut ItemScratch) -> bool {
-        let (algo, text) = (&self.config.algo, chunk.text(i));
-        if !self.is_direct() || algo.v1 || !is_ascii(chunk, i) {
+    fn is_better_outside_ascii(&self, text: &[u8], score: u16, s: &mut ItemScratch) -> bool {
+        let algo = &self.config.algo;
+        if !self.is_direct() || algo.v1 {
             return false;
         }
         let Some(needle) = self.pattern.sets[0][0].needles().next() else { return false };
@@ -310,8 +422,8 @@ impl Best {
             }
             let (chunk, item) = (&m.chunks[o.chunk as usize], o.item as usize);
             let score = u16::MAX - (o.floor >> SCORE_SHIFT) as u16;
-            let outside = o.outside || m.query.is_better_outside(chunk, item, score, &mut self.scratch);
-            let criteria = m.query.tiebreak(chunk, item, outside, &mut self.scratch);
+            let exact_score = (!m.parts[o.chunk as usize].inexact).then_some(score);
+            let criteria = m.query.tiebreak(chunk, item, exact_score, o.outside, &mut self.scratch);
             self.push(o.floor & !CRITERIA | (criteria as Key) << 32);
         }
         self.open = open;
@@ -389,21 +501,30 @@ pub fn best(
     let spare = if aligns { 32 } else { limit };
     let workers: Vec<Mutex<Best>> =
         (0..pool.threads()).map(|_| Mutex::new(Best::new(limit, spare))).collect();
-    // The lowest bound that any worker has found.
-    let bound = Mutex::new(if head.len() >= limit { head[limit - 1] } else { Key::MAX });
+    // Upper 64 bits `(inv_score, criteria)` of the lowest bound found so far.
+    let init_hi = if head.len() >= limit { (head[limit - 1] >> 32) as u64 } else { u64::MAX };
+    let bound_hi = AtomicU64::new(init_hi);
     const GROUP: usize = 4;
     pool.run(todo.len().div_ceil(GROUP), |w, g| {
         let best = &mut *workers[w].lock().unwrap();
-        best.bound = best.bound.min(*bound.lock().unwrap());
         for &c in &todo[g * GROUP..todo.len().min((g + 1) * GROUP)] {
             if cancel.is_cancelled() {
                 return;
             }
+            let ghi = bound_hi.load(Ordering::Relaxed);
+            if ghi < u64::MAX {
+                best.bound = best.bound.min(((ghi as Key) + 1) << 32);
+            }
+            let bound_score = u16::MAX - (best.bound >> SCORE_SHIFT) as u16;
+            let min_score = cutoff.max(bound_score);
+            if m.parts[c].best < min_score {
+                continue;
+            }
             let chunk = &m.chunks[c];
             let view = m.views.get(c).filter(|_| by_name).and_then(|v| v.get());
             let names = view.map(|v| v.names());
-            m.parts[c].for_each(|item, score| {
-                if score < cutoff || score_key(score) >= best.bound {
+            m.parts[c].for_each_at_least(min_score, |item, score| {
+                if score_key(score) >= best.bound {
                     return;
                 }
                 let index = chunk.base() + item as u32;
@@ -423,10 +544,14 @@ pub fn best(
                 }
             });
             best.settle(m, cancel);
+            if best.bound < Key::MAX {
+                bound_hi.fetch_min((best.bound >> 32) as u64, Ordering::Relaxed);
+            }
         }
         best.trim();
-        let mut bound = bound.lock().unwrap();
-        *bound = best.bound.min(*bound);
+        if best.bound < Key::MAX {
+            bound_hi.fetch_min((best.bound >> 32) as u64, Ordering::Relaxed);
+        }
     });
     if cancel.is_cancelled() {
         return None;
@@ -486,21 +611,30 @@ struct Shared<T>(*mut T, usize);
 // two threads.
 unsafe impl<T: Send> Sync for Shared<T> {}
 impl<T: Copy> Shared<T> {
-    fn new(s: &mut [T]) -> Shared<T> {
-        Shared(s.as_mut_ptr(), s.len())
+    fn from_spare(v: &mut Vec<T>, len: usize) -> Shared<T> {
+        assert!(v.capacity() >= len);
+        Shared(v.as_mut_ptr(), len)
     }
     /// SAFETY: no other thread may use place `i`.
     unsafe fn write(&self, i: usize, value: T) {
-        assert!(i < self.1);
+        debug_assert!(i < self.1);
         // SAFETY: in bounds, and exclusive by the caller's promise.
         unsafe { self.0.add(i).write(value) }
     }
-    /// SAFETY: no other thread may use these places while the slice lives.
+    /// SAFETY: no other thread may use these places while the slice lives, and
+    /// all elements in `r` must be initialized.
     #[allow(clippy::mut_from_ref)]
     unsafe fn slice(&self, r: std::ops::Range<usize>) -> &mut [T] {
         assert!(r.start <= r.end && r.end <= self.1);
-        // SAFETY: in bounds, and exclusive by the caller's promise.
+        // SAFETY: in bounds, initialized, and exclusive by the caller's promise.
         unsafe { std::slice::from_raw_parts_mut(self.0.add(r.start), r.len()) }
+    }
+    /// SAFETY: no other thread may use these places while the slice lives.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn spare_slice(&self, r: std::ops::Range<usize>) -> &mut [std::mem::MaybeUninit<T>] {
+        assert!(r.start <= r.end && r.end <= self.1);
+        // SAFETY: in bounds, and exclusive by the caller's promise.
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(r.start).cast(), r.len()) }
     }
 }
 
@@ -508,6 +642,9 @@ impl<T: Copy> Shared<T> {
 /// the buckets, also in parallel.
 fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
     let total: usize = m.parts.iter().map(|p| p.count as usize).sum();
+    if total == 0 {
+        return Vec::new();
+    }
     let tac = m.query.config.opts.tac;
     // Groups of chunks with about the same number of matches.
     let goal = (total / (pool.threads() * 4)).max(1024);
@@ -549,66 +686,159 @@ fn all_as<R: Record>(m: &Matches, pool: &Pool) -> Vec<u32> {
             buckets.push(start..at);
         }
     }
-    let mut records = vec![R::default(); total];
-    let shared = Shared::new(&mut records);
-    let has_criteria = m.query.criteria().next().is_some();
+    let mut records = Vec::<R>::with_capacity(total);
+    let shared = Shared::from_spare(&mut records, total);
+    let criteria_list: Vec<Criterion> = m.query.criteria().collect();
+    let has_criteria = !criteria_list.is_empty();
+    let only_length = criteria_list.as_slice() == [Criterion::Length];
+    let by_name = m.query.sig != 0 && criteria_list.contains(&Criterion::Pathname);
     pool.run(groups.len(), |_, g| {
         let mut next = counts[g].lock().unwrap();
         let mut scratch = ItemScratch::default();
         for c in groups[g].clone() {
             let chunk = &m.chunks[c];
-            m.parts[c].for_each(|i, score| {
-                let place = &mut next.0[score as usize];
-                let criteria = if has_criteria { m.query.tiebreak(chunk, i, false, &mut scratch) } else { 0 };
-                *place -= tac as u32;
-                // SAFETY: the counts give every match a place of its own.
-                unsafe { shared.write(*place as usize, R::new(criteria, chunk.base() + i as u32)) };
-                *place += !tac as u32;
-            });
+            let base = chunk.base();
+            if !has_criteria {
+                m.parts[c].for_each(|i, score| {
+                    let place = &mut next.0[score as usize];
+                    *place -= tac as u32;
+                    // SAFETY: the counts give every match a place of its own.
+                    unsafe { shared.write(*place as usize, R::new(0, base + i as u32)) };
+                    *place += !tac as u32;
+                });
+            } else if only_length {
+                let trim_len = &chunk.meta().trim_len;
+                m.parts[c].for_each(|i, score| {
+                    let place = &mut next.0[score as usize];
+                    let criteria = trim_len[i] as u64;
+                    *place -= tac as u32;
+                    // SAFETY: the counts give every match a place of its own.
+                    unsafe { shared.write(*place as usize, R::new(criteria, base + i as u32)) };
+                    *place += !tac as u32;
+                });
+            } else {
+                let inexact = m.parts[c].inexact;
+                let names =
+                    m.views.get(c).filter(|_| by_name).and_then(|v| v.get()).map(|v| v.names());
+                m.parts[c].for_each(|i, score| {
+                    let place = &mut next.0[score as usize];
+                    let outside = names.is_some_and(|n| n.lacks(m.query.sig, chunk, i));
+                    let exact = (!inexact).then_some(score);
+                    let criteria = m.query.tiebreak(chunk, i, exact, outside, &mut scratch);
+                    *place -= tac as u32;
+                    // SAFETY: the counts give every match a place of its own.
+                    unsafe { shared.write(*place as usize, R::new(criteria, base + i as u32)) };
+                    *place += !tac as u32;
+                });
+            }
         }
     });
-    let mut out = vec![0; total];
-    let shared_out = Shared::new(&mut out);
+    // SAFETY: every slot in `0..total` was written exactly once above.
+    unsafe { records.set_len(total) };
+
+    let mut out = Vec::<u32>::with_capacity(total);
+    let shared_out = Shared::from_spare(&mut out, total);
     buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
-    pool.run(buckets.len(), |_, b| {
+    let buffers: Vec<Mutex<Vec<R>>> = (0..pool.threads()).map(|_| Mutex::default()).collect();
+    pool.run(buckets.len(), |w, b| {
         // SAFETY: buckets do not overlap, and each is a task of its own.
-        let (records, out) =
-            unsafe { (shared.slice(buckets[b].clone()), shared_out.slice(buckets[b].clone())) };
+        let (records, out) = unsafe {
+            (shared.slice(buckets[b].clone()), shared_out.spare_slice(buckets[b].clone()))
+        };
         if has_criteria {
-            sort_by_criteria(records);
+            let mut buf = buffers[w].lock().unwrap();
+            sort_into_out(records, out, &mut buf);
+        } else {
+            for (o, r) in out.iter_mut().zip(records.iter()) {
+                o.write(r.index());
+            }
         }
-        out.iter_mut().zip(records).for_each(|(o, r)| *o = r.index());
     });
+    // SAFETY: every bucket partition of `0..total` wrote every slot in `out`.
+    unsafe { out.set_len(total) };
     out
 }
 
-/// Sorts by criteria and leaves equal records in their order.
-fn sort_by_criteria<R: Record>(records: &mut [R]) {
-    if records.len() < 200 {
-        return records.sort_by_key(|r| r.criteria());
+/// Sorts `records` stably by criteria and writes the resulting item indexes
+/// directly into `out`, avoiding temporary copy-back.
+fn sort_into_out<R: Record>(
+    records: &mut [R],
+    out: &mut [std::mem::MaybeUninit<u32>],
+    buf: &mut Vec<R>,
+) {
+    let n = records.len();
+    if n < 200 {
+        records.sort_by_key(|r| r.criteria());
+        for (o, r) in out.iter_mut().zip(records.iter()) {
+            o.write(r.index());
+        }
+        return;
     }
-    let mut buffer = vec![R::default(); records.len()];
-    let (mut from, mut to) = (&mut *records, &mut buffer[..]);
-    let mut in_buffer = false;
-    let differing = {
-        let first = from[0].criteria();
-        from.iter().fold(0, |d, r| d | (r.criteria() ^ first))
-    };
-    for shift in (0..64).step_by(8).filter(|s| differing >> s & 0xFF != 0) {
-        let digit = |r: &R| (r.criteria() >> shift & 0xFF) as usize;
+    let first = records[0].criteria();
+    let differing = records.iter().fold(0u64, |d, r| d | (r.criteria() ^ first));
+    let mut shifts = [0u32; 8];
+    let mut passes = 0usize;
+    for shift in (0..64).step_by(8) {
+        if (differing >> shift) & 0xFF != 0 {
+            shifts[passes] = shift;
+            passes += 1;
+        }
+    }
+    if passes == 0 {
+        for (o, r) in out.iter_mut().zip(records.iter()) {
+            o.write(r.index());
+        }
+        return;
+    }
+    if passes == 1 {
+        let shift = shifts[0];
         let mut next = [0usize; 256];
-        from.iter().for_each(|r| next[digit(r)] += 1);
+        for r in records.iter() {
+            next[(r.criteria() >> shift & 0xFF) as usize] += 1;
+        }
         let mut at = 0;
-        next.iter_mut().for_each(|n| at += std::mem::replace(n, at));
+        for c in &mut next {
+            at += std::mem::replace(c, at);
+        }
+        for r in records.iter() {
+            let slot = &mut next[(r.criteria() >> shift & 0xFF) as usize];
+            out[*slot].write(r.index());
+            *slot += 1;
+        }
+        return;
+    }
+    if buf.len() < n {
+        buf.resize(n, R::default());
+    }
+    let (mut from, mut to) = (&mut *records, &mut buf[..n]);
+    for &shift in &shifts[..passes - 1] {
+        let mut next = [0usize; 256];
         for r in from.iter() {
-            let n = &mut next[digit(r)];
-            to[*n] = *r;
-            *n += 1;
+            next[(r.criteria() >> shift & 0xFF) as usize] += 1;
+        }
+        let mut at = 0;
+        for c in &mut next {
+            at += std::mem::replace(c, at);
+        }
+        for r in from.iter() {
+            let slot = &mut next[(r.criteria() >> shift & 0xFF) as usize];
+            to[*slot] = *r;
+            *slot += 1;
         }
         std::mem::swap(&mut from, &mut to);
-        in_buffer = !in_buffer;
     }
-    if in_buffer {
-        records.copy_from_slice(&buffer);
+    let shift = shifts[passes - 1];
+    let mut next = [0usize; 256];
+    for r in from.iter() {
+        next[(r.criteria() >> shift & 0xFF) as usize] += 1;
+    }
+    let mut at = 0;
+    for c in &mut next {
+        at += std::mem::replace(c, at);
+    }
+    for r in from.iter() {
+        let slot = &mut next[(r.criteria() >> shift & 0xFF) as usize];
+        out[*slot].write(r.index());
+        *slot += 1;
     }
 }

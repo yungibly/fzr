@@ -123,14 +123,6 @@ impl FastSet {
         FastSet { terms, cost, tested, matched }
     }
 
-    /// The kernel, if all there is is one fuzzy term.
-    pub fn alone(&self) -> Option<&Kernel> {
-        match &self.terms[..] {
-            [FastTerm { term, fast: Fast::Kernel(k), .. }] if !term.inverse => Some(k),
-            _ => None,
-        }
-    }
-
     /// The only term, if an item has to match it.
     fn required(&self) -> Option<&Term> {
         match &self.terms[..] {
@@ -312,7 +304,7 @@ impl Fast {
         };
         let single = p.bytes.len() == 1 && !term.inverse;
         let kernel = |k| Fast::Kernel(Box::new(k));
-        let scan = || Fast::Scan(AsciiTerm::new(term.kind, &p.bytes, term.case_sensitive));
+        let scan = || Fast::Scan(AsciiTerm::new(algo, term.kind, &p.bytes, term.case_sensitive));
         match term.kind {
             Kind::Fuzzy if algo.v1 => Fast::Single,
             // Searching backwards, fzf does not stop at an occurrence that is
