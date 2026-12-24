@@ -45,7 +45,9 @@ impl Summary<'_> {
     #[inline(always)]
     fn set(&mut self, i: usize, item: &[u8], sig: u64, non_ascii: bool) {
         self.sig[i] = sig;
-        self.non_ascii[i / 64] |= (non_ascii as u64) << (i % 64);
+        if non_ascii {
+            self.non_ascii[i / 64] |= 1u64 << (i % 64);
+        }
         self.trim_len[i] = match item {
             _ if non_ascii => trimmed_chars(item),
             [a, .., b] if is_ascii_space(*a) || is_ascii_space(*b) => trimmed_ascii(item),
@@ -227,20 +229,49 @@ mod x86 {
         _mm256_min_epu8(i, _mm256_set1_epi8(63))
     }
 
+    #[repr(C, align(32))]
+    struct Align32([u8; 32]);
+
+    const fn byte_shuf(k: u8) -> Align32 {
+        let mut a = [0x80u8; 32];
+        a[0] = k;
+        a[8] = k + 8;
+        a[16] = k;
+        a[24] = k + 8;
+        Align32(a)
+    }
+
+    static SHUF1: Align32 = byte_shuf(1);
+    static SHUF2: Align32 = byte_shuf(2);
+    static SHUF3: Align32 = byte_shuf(3);
+    static SHUF4: Align32 = byte_shuf(4);
+    static SHUF5: Align32 = byte_shuf(5);
+    static SHUF6: Align32 = byte_shuf(6);
+
     /// Ors `1 << i` into the lanes of `acc` for each byte `i < 64` of `idx`.
+    /// Extracts bytes 1..=6 with `vpshufb` (Port 5) and byte 7 with `vpsrlq`
+    /// (Port 0) so Port 0 (`vpsllvq`) and Port 5 (`vpshufb`) stay balanced with
+    /// zero cross-lane shuffles or memory roundtrips.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn add_bits_avx2(mut acc: __m256i, idx: __m256i) -> __m256i {
-        // Going through memory lets the widening loads bypass the one port
-        // that all cross-lane shuffles share.
-        let mut words = [0u32; 8];
-        // SAFETY: `words` has room for 32 bytes.
-        unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), idx) };
-        for w in words {
-            let i = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(w as i32));
-            acc = _mm256_or_si256(acc, _mm256_sllv_epi64(_mm256_set1_epi64x(1), i));
-        }
-        acc
+    fn add_bits_avx2(acc: __m256i, idx: __m256i) -> __m256i {
+        let one = _mm256_set1_epi64x(1);
+        let b0 = _mm256_sllv_epi64(one, _mm256_and_si256(idx, _mm256_set1_epi64x(0xff)));
+        let lane = |s: &Align32| {
+            // SAFETY: `Align32` is 32-byte aligned and holds 32 bytes.
+            let mask = unsafe { _mm256_load_si256(s.0.as_ptr().cast()) };
+            _mm256_sllv_epi64(one, _mm256_shuffle_epi8(idx, mask))
+        };
+        let b1 = lane(&SHUF1);
+        let b2 = lane(&SHUF2);
+        let b3 = lane(&SHUF3);
+        let b4 = lane(&SHUF4);
+        let b5 = lane(&SHUF5);
+        let b6 = lane(&SHUF6);
+        let b7 = _mm256_sllv_epi64(one, _mm256_srli_epi64::<56>(idx));
+        let lo = _mm256_or_si256(_mm256_or_si256(b0, b1), _mm256_or_si256(b2, b3));
+        let hi = _mm256_or_si256(_mm256_or_si256(b4, b5), _mm256_or_si256(b6, b7));
+        _mm256_or_si256(acc, _mm256_or_si256(lo, hi))
     }
 
     /// # Safety

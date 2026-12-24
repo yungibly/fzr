@@ -146,30 +146,90 @@ impl Needle {
     /// bytes are readable from `hay`.
     #[inline(always)]
     unsafe fn search<V: Vector>(&self, hay: *const u8, start: usize, last: usize) -> usize {
-        const { assert!(V::BYTES <= PAD && HEAD <= PAD) };
+        const { assert!(V::BYTES * 2 <= PAD && HEAD <= PAD) };
         let [i, j] = self.rare;
+        let len = self.bytes.len();
         // SAFETY: loads start at most `last + bytes.len() - 1` bytes into
-        // `hay` and are at most PAD long; `head` is HEAD long, a multiple of
-        // `V::BYTES`.
+        // `hay` and read at most `2 * V::BYTES <= PAD` bytes; `head` is HEAD
+        // long, a multiple of `V::BYTES`.
         unsafe {
+            if len == 1 {
+                let b0 = V::splat(self.bytes[0]);
+                let m0 = self.mask[0];
+                let mut p = start;
+                if m0 == 0 {
+                    loop {
+                        let lo = V::load(hay.add(p)).eq(b0).bits();
+                        let hi = V::load(hay.add(p + V::BYTES)).eq(b0).bits();
+                        if lo != 0 {
+                            let at = p + lo.trailing_zeros() as usize / V::BITS_PER_LANE;
+                            return if at > last { NONE } else { at };
+                        }
+                        if hi != 0 {
+                            let at = p + V::BYTES + hi.trailing_zeros() as usize / V::BITS_PER_LANE;
+                            return if at > last { NONE } else { at };
+                        }
+                        p += V::BYTES * 2;
+                        if p > last {
+                            return NONE;
+                        }
+                    }
+                } else {
+                    let mv = V::splat(m0);
+                    loop {
+                        let lo = V::load(hay.add(p)).or(mv).eq(b0).bits();
+                        let hi = V::load(hay.add(p + V::BYTES)).or(mv).eq(b0).bits();
+                        if lo != 0 {
+                            let at = p + lo.trailing_zeros() as usize / V::BITS_PER_LANE;
+                            return if at > last { NONE } else { at };
+                        }
+                        if hi != 0 {
+                            let at = p + V::BYTES + hi.trailing_zeros() as usize / V::BITS_PER_LANE;
+                            return if at > last { NONE } else { at };
+                        }
+                        p += V::BYTES * 2;
+                        if p > last {
+                            return NONE;
+                        }
+                    }
+                }
+            }
             let (bi, mi) = (V::splat(self.bytes[i]), V::splat(self.mask[i]));
             let (bj, mj) = (V::splat(self.bytes[j]), V::splat(self.mask[j]));
+            let need_verify = len > 2;
             let mut p = start;
             loop {
-                let a = V::load(hay.add(p + i)).or(mi).eq(bi);
-                let b = V::load(hay.add(p + j)).or(mj).eq(bj);
-                let mut found = a.and(b).bits();
-                while found != 0 {
-                    let at = p + found.trailing_zeros() as usize / V::BITS_PER_LANE;
+                let a0 = V::load(hay.add(p + i)).or(mi).eq(bi);
+                let b0 = V::load(hay.add(p + j)).or(mj).eq(bj);
+                let mut found0 = a0.and(b0).bits();
+                while found0 != 0 {
+                    let at = p + found0.trailing_zeros() as usize / V::BITS_PER_LANE;
                     if at > last {
                         return NONE;
                     }
-                    if self.verify::<V>(hay.add(at)) {
+                    if !need_verify || self.verify::<V>(hay.add(at)) {
                         return at;
                     }
-                    found &= found - 1;
+                    found0 &= found0 - 1;
                 }
-                p += V::BYTES;
+                let p1 = p + V::BYTES;
+                if p1 > last {
+                    return NONE;
+                }
+                let a1 = V::load(hay.add(p1 + i)).or(mi).eq(bi);
+                let b1 = V::load(hay.add(p1 + j)).or(mj).eq(bj);
+                let mut found1 = a1.and(b1).bits();
+                while found1 != 0 {
+                    let at = p1 + found1.trailing_zeros() as usize / V::BITS_PER_LANE;
+                    if at > last {
+                        return NONE;
+                    }
+                    if !need_verify || self.verify::<V>(hay.add(at)) {
+                        return at;
+                    }
+                    found1 &= found1 - 1;
+                }
+                p += V::BYTES * 2;
                 if p > last {
                     return NONE;
                 }

@@ -258,19 +258,20 @@ unsafe fn largest_128(v: __m128i) -> u8 {
 }
 
 macro_rules! no_mask_registers {
-    ($name:ident, $features:literal, $lanes:expr, $v:ty, $set1:ident, $set1w:ident, $load:ident, $store:ident,
+    ($name:ident, $features:literal, $lanes:expr, $ways:expr, $v:ty, $set1:ident, $set1w:ident, $load:ident, $store:ident,
      $table:expr, $shuffle:ident, $srli:ident, $and:ident, $or:ident, $zero:ident, $add:ident,
      $sub:ident, $subs:ident, $max:ident, $cmpeq:ident, $cmpgt:ident, $blendv:ident,
      $movemask:ident, $lo:ident, $hi:ident, $addw:ident, $subsw:ident, $maxw:ident,
-     $cmpeqw:ident, $packs:ident, $packus:ident, $largest:expr, $row:expr) => {
+     $cmpeqw:ident, $packs:ident, $packus:ident, $largest:expr, $row:expr, $nonzero:expr, $supersets:expr, $transpose:expr) => {
         #[derive(Clone, Copy)]
         pub struct $name;
 
         // SAFETY (all blocks): the trait's contract, as for `Avx512`.
         impl Simd for $name {
             const LANES: usize = $lanes;
-            const WAYS: usize = 1;
+            const WAYS: usize = $ways;
             const ROWS: usize = 2;
+            const COMPACT_SMALL: bool = true;
             type V = $v;
             type M = $v;
             /// The bonus, 0 for none.
@@ -394,8 +395,11 @@ macro_rules! no_mask_registers {
                 unsafe {
                     let s = $and(s, eq);
                     let h = $max(s, gap);
-                    let won = $and($cmpeq(h, s), eq);
-                    let next = $subs($subs(h, $set1(1)), $and(won, $set1(2)));
+                    let ge = $cmpeq(h, s);
+                    let won = $and(ge, eq);
+                    // When `eq == 0`, either `gap > 0` (`ge == 0`) or `gap == 0`
+                    // (`subs(h, 1) == 0`), so `ge` suffices without waiting for `won`.
+                    let next = $subs($subs(h, $set1(1)), $and(ge, $set1(2)));
                     (h, won, next)
                 }
             }
@@ -405,10 +409,12 @@ macro_rules! no_mask_registers {
                     let eq = [$lo(eq, eq), $hi(eq, eq)];
                     let s = [$and(s[0], eq[0]), $and(s[1], eq[1])];
                     let h = Self::max_wide(s, gap);
-                    let won = [$and($cmpeqw(h[0], s[0]), eq[0]), $and($cmpeqw(h[1], s[1]), eq[1])];
+                    let ge0 = $cmpeqw(h[0], s[0]);
+                    let ge1 = $cmpeqw(h[1], s[1]);
+                    let won = [$and(ge0, eq[0]), $and(ge1, eq[1])];
                     let next = [
-                        $subsw($subsw(h[0], $set1w(1)), $and(won[0], $set1w(2))),
-                        $subsw($subsw(h[1], $set1w(1)), $and(won[1], $set1w(2))),
+                        $subsw($subsw(h[0], $set1w(1)), $and(ge0, $set1w(2))),
+                        $subsw($subsw(h[1], $set1w(1)), $and(ge1, $set1w(2))),
                     ];
                     (h, $packs(won[0], won[1]), next)
                 }
@@ -461,18 +467,15 @@ macro_rules! no_mask_registers {
             }
             #[inline(always)]
             unsafe fn nonzero(v: &[u16; 64]) -> u64 {
-                unsafe {
-                    let mut r = 0;
-                    for (i, v) in v.chunks_exact(16).enumerate() {
-                        let a = _mm_loadu_si128(v.as_ptr().cast());
-                        let b = _mm_loadu_si128(v.as_ptr().add(8).cast());
-                        let zero = _mm_setzero_si128();
-                        // A mask of zeros keeps its sign bits when packed.
-                        let z = _mm_packs_epi16(_mm_cmpeq_epi16(a, zero), _mm_cmpeq_epi16(b, zero));
-                        r |= u64::from(!_mm_movemask_epi8(z) as u16) << (16 * i);
-                    }
-                    r
-                }
+                unsafe { $nonzero(v) }
+            }
+            #[inline(always)]
+            unsafe fn supersets(sigs: &[u64; 64], want: u64) -> u64 {
+                unsafe { $supersets(sigs, want) }
+            }
+            #[inline(always)]
+            unsafe fn transpose(text: *const u8, rows: &[u32]) -> [$v; BLOCK] {
+                unsafe { $transpose(text, rows) }
             }
             #[inline(always)]
             unsafe fn row(text: *const u8, rows: &[u32], i: usize) -> $v {
@@ -509,10 +512,171 @@ fn same(v: __m128i) -> __m128i {
     v
 }
 
+#[inline(always)]
+unsafe fn nonzero_256(v: &[u16; 64]) -> u64 {
+    // SAFETY: called from AVX2 code; `v` has 64 elements.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let mut r = 0u64;
+        for i in 0..2 {
+            let a = _mm256_loadu_si256(v.as_ptr().add(32 * i).cast());
+            let b = _mm256_loadu_si256(v.as_ptr().add(32 * i + 16).cast());
+            let p = _mm256_packs_epi16(_mm256_cmpeq_epi16(a, zero), _mm256_cmpeq_epi16(b, zero));
+            let ordered = _mm256_permute4x64_epi64::<0xD8>(p);
+            r |= u64::from(!_mm256_movemask_epi8(ordered) as u32) << (32 * i);
+        }
+        r
+    }
+}
+#[inline(always)]
+unsafe fn nonzero_128(v: &[u16; 64]) -> u64 {
+    // SAFETY: called from SSE4.1 code; `v` has 64 elements.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mut r = 0u64;
+        for (i, v) in v.chunks_exact(16).enumerate() {
+            let a = _mm_loadu_si128(v.as_ptr().cast());
+            let b = _mm_loadu_si128(v.as_ptr().add(8).cast());
+            let z = _mm_packs_epi16(_mm_cmpeq_epi16(a, zero), _mm_cmpeq_epi16(b, zero));
+            r |= u64::from(!_mm_movemask_epi8(z) as u16) << (16 * i);
+        }
+        r
+    }
+}
+#[inline(always)]
+unsafe fn supersets_256(sigs: &[u64; 64], want: u64) -> u64 {
+    // SAFETY: called from AVX2 code; `sigs` has 64 elements.
+    unsafe {
+        let w = _mm256_set1_epi64x(want as i64);
+        let z = _mm256_setzero_si256();
+        let mut r = 0u64;
+        for i in 0..16 {
+            let s = _mm256_loadu_si256(sigs.as_ptr().add(4 * i).cast());
+            let eq = _mm256_cmpeq_epi64(_mm256_andnot_si256(s, w), z);
+            let m = _mm256_movemask_pd(_mm256_castsi256_pd(eq)) as u32 as u64;
+            r |= m << (4 * i);
+        }
+        r
+    }
+}
+#[inline(always)]
+unsafe fn supersets_128(sigs: &[u64; 64], want: u64) -> u64 {
+    // SAFETY: called from SSE4.1 code; `sigs` has 64 elements.
+    unsafe {
+        let w = _mm_set1_epi64x(want as i64);
+        let z = _mm_setzero_si128();
+        let mut r = 0u64;
+        for i in 0..32 {
+            let s = _mm_loadu_si128(sigs.as_ptr().add(2 * i).cast());
+            let eq = _mm_cmpeq_epi64(_mm_andnot_si128(s, w), z);
+            let m = _mm_movemask_pd(_mm_castsi128_pd(eq)) as u32 as u64;
+            r |= m << (2 * i);
+        }
+        r
+    }
+}
+#[inline(always)]
+unsafe fn transpose_256(text: *const u8, rows: &[u32]) -> [__m256i; BLOCK] {
+    // SAFETY: called from AVX2 code; `rows` has 32 elements and 16 bytes are
+    // readable at `text + rows[l]`.
+    unsafe {
+        macro_rules! quad {
+            ($base:expr) => {{
+                let r0 = row_256(text, rows, $base);
+                let r1 = row_256(text, rows, $base + 1);
+                let r2 = row_256(text, rows, $base + 2);
+                let r3 = row_256(text, rows, $base + 3);
+                let a0 = _mm256_unpacklo_epi8(r0, r1);
+                let a1 = _mm256_unpackhi_epi8(r0, r1);
+                let a2 = _mm256_unpacklo_epi8(r2, r3);
+                let a3 = _mm256_unpackhi_epi8(r2, r3);
+                [
+                    _mm256_unpacklo_epi16(a0, a2),
+                    _mm256_unpackhi_epi16(a0, a2),
+                    _mm256_unpacklo_epi16(a1, a3),
+                    _mm256_unpackhi_epi16(a1, a3),
+                ]
+            }};
+        }
+        let q0 = quad!(0);
+        let q1 = quad!(4);
+        let q2 = quad!(8);
+        let q3 = quad!(12);
+        macro_rules! finish {
+            ($g:expr) => {{
+                let p0 = _mm256_unpacklo_epi32(q0[$g], q1[$g]);
+                let p1 = _mm256_unpackhi_epi32(q0[$g], q1[$g]);
+                let p2 = _mm256_unpacklo_epi32(q2[$g], q3[$g]);
+                let p3 = _mm256_unpackhi_epi32(q2[$g], q3[$g]);
+                (
+                    _mm256_unpacklo_epi64(p0, p2),
+                    _mm256_unpackhi_epi64(p0, p2),
+                    _mm256_unpacklo_epi64(p1, p3),
+                    _mm256_unpackhi_epi64(p1, p3),
+                )
+            }};
+        }
+        let (c0, c1, c2, c3) = finish!(0);
+        let (c4, c5, c6, c7) = finish!(1);
+        let (c8, c9, c10, c11) = finish!(2);
+        let (c12, c13, c14, c15) = finish!(3);
+        [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15]
+    }
+}
+#[inline(always)]
+unsafe fn transpose_128(text: *const u8, rows: &[u32]) -> [__m128i; BLOCK] {
+    // SAFETY: called from SSE4.1 code; `rows` has 16 elements and 16 bytes are
+    // readable at `text + rows[l]`.
+    unsafe {
+        macro_rules! quad {
+            ($base:expr) => {{
+                let r0 = row_128(text, rows, $base);
+                let r1 = row_128(text, rows, $base + 1);
+                let r2 = row_128(text, rows, $base + 2);
+                let r3 = row_128(text, rows, $base + 3);
+                let a0 = _mm_unpacklo_epi8(r0, r1);
+                let a1 = _mm_unpackhi_epi8(r0, r1);
+                let a2 = _mm_unpacklo_epi8(r2, r3);
+                let a3 = _mm_unpackhi_epi8(r2, r3);
+                [
+                    _mm_unpacklo_epi16(a0, a2),
+                    _mm_unpackhi_epi16(a0, a2),
+                    _mm_unpacklo_epi16(a1, a3),
+                    _mm_unpackhi_epi16(a1, a3),
+                ]
+            }};
+        }
+        let q0 = quad!(0);
+        let q1 = quad!(4);
+        let q2 = quad!(8);
+        let q3 = quad!(12);
+        macro_rules! finish {
+            ($g:expr) => {{
+                let p0 = _mm_unpacklo_epi32(q0[$g], q1[$g]);
+                let p1 = _mm_unpackhi_epi32(q0[$g], q1[$g]);
+                let p2 = _mm_unpacklo_epi32(q2[$g], q3[$g]);
+                let p3 = _mm_unpackhi_epi32(q2[$g], q3[$g]);
+                (
+                    _mm_unpacklo_epi64(p0, p2),
+                    _mm_unpackhi_epi64(p0, p2),
+                    _mm_unpacklo_epi64(p1, p3),
+                    _mm_unpackhi_epi64(p1, p3),
+                )
+            }};
+        }
+        let (c0, c1, c2, c3) = finish!(0);
+        let (c4, c5, c6, c7) = finish!(1);
+        let (c8, c9, c10, c11) = finish!(2);
+        let (c12, c13, c14, c15) = finish!(3);
+        [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15]
+    }
+}
+
 no_mask_registers!(
     Avx2,
     "avx2,bmi1,bmi2,lzcnt,popcnt",
     32,
+    2,
     __m256i,
     _mm256_set1_epi8,
     _mm256_set1_epi16,
@@ -541,12 +705,16 @@ no_mask_registers!(
     _mm256_packs_epi16,
     _mm256_packus_epi16,
     fold_256,
-    row_256
+    row_256,
+    nonzero_256,
+    supersets_256,
+    transpose_256
 );
 no_mask_registers!(
     Sse41,
     "sse4.1",
     16,
+    1,
     __m128i,
     _mm_set1_epi8,
     _mm_set1_epi16,
@@ -575,5 +743,8 @@ no_mask_registers!(
     _mm_packs_epi16,
     _mm_packus_epi16,
     same,
-    row_128
+    row_128,
+    nonzero_128,
+    supersets_128,
+    transpose_128
 );

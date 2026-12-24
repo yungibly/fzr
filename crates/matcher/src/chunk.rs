@@ -54,6 +54,43 @@ impl Part {
         for_each_bit(&self.bits, |i| f(i, scores.next().copied().unwrap_or(0)));
     }
 
+    /// Calls `f` with each match whose score is at least `min_score`.
+    pub fn for_each_at_least(&self, min_score: u16, mut f: impl FnMut(usize, u16)) {
+        if self.count == 0 {
+            return;
+        }
+        if self.scores.is_empty() {
+            if min_score == 0 {
+                for_each_bit(&self.bits, |i| f(i, 0));
+            }
+            return;
+        }
+        if min_score > self.best {
+            return;
+        }
+        if min_score == 0 {
+            return self.for_each(f);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("popcnt")
+        {
+            // SAFETY: CPU features checked above.
+            return unsafe {
+                for_each_at_least_avx2(&self.bits, &self.scores, min_score, f);
+            };
+        }
+        let mut scores = self.scores.iter();
+        for_each_bit(&self.bits, |i| {
+            let s = *scores.next().unwrap();
+            if s >= min_score {
+                f(i, s);
+            }
+        });
+    }
+
     /// The same matches without items that have been killed since.
     pub fn without_dead(&self, chunk: &Chunk) -> Part {
         let dead = chunk.dead_count();
@@ -100,6 +137,59 @@ pub fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,popcnt")]
+unsafe fn for_each_at_least_avx2(
+    bits: &[u64],
+    scores: &[u16],
+    min_score: u16,
+    mut f: impl FnMut(usize, u16),
+) {
+    use std::arch::x86_64::*;
+    let min_v = _mm256_set1_epi16(min_score as i16);
+    let mut offset = 0usize;
+    let total = scores.len();
+    let ptr = scores.as_ptr();
+    for (w, &word) in bits.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let ones = word.count_ones() as usize;
+        let mut q: u64 = 0;
+        let mut j = 0usize;
+        // SAFETY: `offset + j + 32 <= total` ensures 64 readable bytes in `scores`.
+        while j < ones && offset + j + 32 <= total {
+            unsafe {
+                let a = _mm256_loadu_si256(ptr.add(offset + j).cast());
+                let b = _mm256_loadu_si256(ptr.add(offset + j + 16).cast());
+                let ge_a = _mm256_cmpeq_epi16(_mm256_max_epu16(a, min_v), a);
+                let ge_b = _mm256_cmpeq_epi16(_mm256_max_epu16(b, min_v), b);
+                let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(ge_a, ge_b));
+                let m = _bzhi_u32(_mm256_movemask_epi8(p) as u32, (ones - j).min(32) as u32);
+                q |= u64::from(m) << j;
+            }
+            j += 32;
+        }
+        while j < ones {
+            // SAFETY: total set bits across `bits` equals `scores.len()`.
+            let s = unsafe { *ptr.add(offset + j) };
+            q |= u64::from(s >= min_score) << j;
+            j += 1;
+        }
+        while q != 0 {
+            let r = q.trailing_zeros() as usize;
+            q &= q - 1;
+            // SAFETY: BMI2 guaranteed by `target_feature`; `r < ones` so `_pdep_u64`
+            // sets the bit of the r-th match in `word`, and `offset + r < total`.
+            let (bit, s) = unsafe {
+                (_pdep_u64(1u64 << r, word).trailing_zeros() as usize, *ptr.add(offset + r))
+            };
+            f(w * 64 + bit, s);
+        }
+        offset += ones;
+    }
+}
+
 fn count_ones(bits: &[u64]) -> usize {
     bits.iter().map(|w| w.count_ones() as usize).sum()
 }
@@ -109,6 +199,8 @@ fn count_ones(bits: &[u64]) -> usize {
 pub struct View {
     /// Length of the longest item.
     longest: usize,
+    /// Whether any item in the chunk contains non-ASCII bytes.
+    any_non_ascii: bool,
     /// Items with characters outside ASCII that can match ASCII ones.
     folds: Vec<u64>,
     /// With `--nth`, one chunk per range, with the same items reduced to what
@@ -121,12 +213,15 @@ impl View {
     /// Returns `None` if cancelled.
     pub fn new(chunk: &Chunk, query: &Query, cancel: &Cancel) -> Option<View> {
         let longest = chunk.items().iter().map(|s| s.len).max().unwrap_or(0) as usize;
-        let non_ascii = &chunk.meta().non_ascii;
+        let non_ascii = &chunk.meta().non_ascii[..];
+        let any_non_ascii = non_ascii.iter().any(|&w| w != 0);
         let mut folds = vec![0; non_ascii.len()];
-        for_each_bit(non_ascii, |i| {
-            let folds_any = !cancel.is_cancelled() && chars::any_becomes_ascii(chunk.text(i));
-            folds[i / 64] |= (folds_any as u64) << (i % 64);
-        });
+        if any_non_ascii {
+            for_each_bit(non_ascii, |i| {
+                let folds_any = !cancel.is_cancelled() && chars::any_becomes_ascii(chunk.text(i));
+                folds[i / 64] |= (folds_any as u64) << (i % 64);
+            });
+        }
 
         let opts = &query.config.opts;
         let mut parts: Vec<ChunkBuilder> = opts.nth.iter().map(|_| ChunkBuilder::new()).collect();
@@ -145,7 +240,7 @@ impl View {
         }
         let build = |b| Store::new().push(b);
         let fields = parts.into_iter().map(build).collect();
-        let view = View { longest, folds, fields, names: OnceLock::new() };
+        let view = View { longest, any_non_ascii, folds, fields, names: OnceLock::new() };
         (!cancel.is_cancelled()).then_some(view)
     }
 
@@ -160,11 +255,9 @@ impl View {
         self.names.get_or_init(|| Names((0..items).map(|_| AtomicU64::new(0)).collect()))
     }
 
-    /// Whether a kernel can deal with every item of the chunk.
-    fn is_simple(&self, chunk: &Chunk, needle: usize) -> bool {
-        self.fields.is_empty()
-            && fits_v2(self.longest, needle)
-            && chunk.meta().non_ascii.iter().all(|&w| w == 0)
+    /// Whether a kernel can deal with every ASCII item of the chunk.
+    fn is_simple(&self, needle: usize) -> bool {
+        self.fields.is_empty() && fits_v2(self.longest, needle)
     }
 }
 
@@ -201,6 +294,7 @@ impl Names {
 pub struct Worker {
     kernel: <Kernel as FuzzyKernel>::Scratch,
     hits: Vec<Hit>,
+    extra: Vec<(u32, i64)>,
     pub item: ItemScratch,
     /// Items that match all sets so far, and those that match the current one.
     candidates: Vec<u64>,
@@ -234,52 +328,248 @@ pub fn search(
         return Some(Part { dead, ..Part::default() });
     }
     let words = chunk.len().div_ceil(64);
-    w.candidates.clear();
-    match base {
-        Some(base) => w.candidates.extend_from_slice(&base.bits),
-        None => {
-            w.candidates.resize(words, !0);
-            if !chunk.len().is_multiple_of(64) {
-                w.candidates[words - 1] = (1 << (chunk.len() % 64)) - 1;
+    let all = base.is_none() && dead == 0;
+    let init_candidates = |w: &mut Worker| {
+        w.candidates.clear();
+        match base {
+            Some(base) => w.candidates.extend_from_slice(&base.bits),
+            None => {
+                w.candidates.resize(words, !0);
+                if !chunk.len().is_multiple_of(64) {
+                    w.candidates[words - 1] = (1 << (chunk.len() % 64)) - 1;
+                }
             }
         }
-    }
-    if dead > 0 {
-        for i in 0..chunk.len() {
-            w.candidates[i / 64] &= !((chunk.is_dead(i) as u64) << (i % 64));
+        if dead > 0 {
+            for i in 0..chunk.len() {
+                w.candidates[i / 64] &= !((chunk.is_dead(i) as u64) << (i % 64));
+            }
         }
-    }
-    let alone = match &query.sets[..] {
-        [set] => set.alone().filter(|_| view.is_simple(chunk, set.terms[0].term.text.len())),
-        _ => None,
     };
-    let part = if let Some(kernel) = alone {
-        // The common case: all of it can be left to the kernel.
-        w.hits.clear();
-        let all = base.is_none() && dead == 0;
-        kernel.run(chunk, (!all).then_some(&w.candidates), &mut w.kernel, &mut w.hits);
-        w.matched.clear();
-        w.matched.resize(words, 0);
-        let (mut at, mut word) = (0, 0);
-        for h in &w.hits {
-            let next = h.item as usize / 64;
-            if next != at {
-                w.matched[at] = word;
-                (at, word) = (next, 0);
+
+    let part = if let [set] = &query.sets[..]
+        && let [t] = &set.terms[..]
+        && t.term.alt.is_none()
+        && view.fields.is_empty()
+    {
+        match &t.fast {
+            Fast::Kernel(kernel) if !t.term.inverse && view.is_simple(t.term.text.len()) => {
+                if !all {
+                    init_candidates(w);
+                }
+                w.hits.clear();
+                kernel.run(chunk, (!all).then_some(&w.candidates), &mut w.kernel, &mut w.hits);
+                w.extra.clear();
+                if view.any_non_ascii {
+                    scan_non_ascii(
+                        query,
+                        t,
+                        chunk,
+                        view,
+                        (!all).then_some(&w.candidates),
+                        &mut w.item,
+                        &mut w.extra,
+                        cancel,
+                    )?;
+                }
+                build_part(words, query.is_ranked(), &w.hits, &w.extra, false, &mut w.matched)
             }
-            word |= 1 << (h.item % 64);
+            Fast::Scan(scan) if !t.term.inverse => {
+                init_candidates(w);
+                let ranked = query.is_ranked();
+                w.hits.clear();
+                let mut inexact = false;
+                let mut push = |i: usize, score: i64| {
+                    let s = score.clamp(0, u16::MAX as i64) as u16;
+                    inexact |= s as i64 != score;
+                    w.hits.push(Hit { item: i as u32, score: s });
+                };
+                if !view.any_non_ascii {
+                    scan.scan(&query.config.algo, chunk, &mut w.candidates, ranked, &mut push);
+                } else {
+                    let non_ascii = &chunk.meta().non_ascii[..];
+                    w.mask.clear();
+                    w.mask.extend(w.candidates.iter().zip(non_ascii).map(|(c, n)| c & !n));
+                    scan.scan(&query.config.algo, chunk, &mut w.mask, ranked, &mut push);
+                }
+                w.extra.clear();
+                if view.any_non_ascii {
+                    scan_non_ascii(
+                        query,
+                        t,
+                        chunk,
+                        view,
+                        Some(&w.candidates),
+                        &mut w.item,
+                        &mut w.extra,
+                        cancel,
+                    )?;
+                }
+                build_part(words, ranked, &w.hits, &w.extra, inexact, &mut w.matched)
+            }
+            Fast::Scan(scan) if t.term.inverse => {
+                init_candidates(w);
+                let non_ascii = &chunk.meta().non_ascii[..];
+                w.mask.clear();
+                if view.any_non_ascii {
+                    w.mask.extend(w.candidates.iter().zip(non_ascii).map(|(c, n)| c & !n));
+                } else {
+                    w.mask.extend_from_slice(&w.candidates);
+                }
+                let candidates = &mut w.candidates;
+                scan.scan(&query.config.algo, chunk, &mut w.mask, false, &mut |i, _| {
+                    candidates[i / 64] &= !(1 << (i % 64));
+                });
+                if view.any_non_ascii {
+                    let algo = &query.config.algo;
+                    let sigs = &chunk.meta().sig;
+                    let sieve = &t.sieves[0];
+                    let needle = t.term.needles().next().unwrap();
+                    for (w_idx, &na) in non_ascii.iter().enumerate() {
+                        let wide = w.candidates[w_idx] & na;
+                        for_each_bit(&[wide], |bit| {
+                            let item = w_idx * 64 + bit;
+                            let folds = view.folds[w_idx] >> bit & 1 == 1;
+                            if cancel.is_cancelled()
+                                || !sieve.passes(chunk.text(item), sigs[item], folds)
+                            {
+                                return;
+                            }
+                            chars::decode(chunk.text(item), &mut w.item.runes);
+                            if algo
+                                .find(&w.item.runes[..], &needle, None, &mut w.item.algo)
+                                .is_some()
+                            {
+                                w.candidates[w_idx] &= !(1 << bit);
+                            }
+                        });
+                    }
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                }
+                Part::new(&w.candidates, Vec::new())
+            }
+            _ => {
+                init_candidates(w);
+                search_sets(query, chunk, view, known, w, cancel)?
+            }
         }
-        w.matched[at] = word;
-        let ranked = query.is_ranked();
-        let scores = if ranked { w.hits.iter().map(|h| h.score).collect() } else { Vec::new() };
-        Part::new(&w.matched, scores)
     } else {
+        init_candidates(w);
         search_sets(query, chunk, view, known, w, cancel)?
     };
     if cancel.is_cancelled() {
         return None;
     }
     Some(Part { dead, ..part })
+}
+
+/// Evaluates the few non-ASCII candidates of a single-term query.
+#[allow(clippy::too_many_arguments)]
+fn scan_non_ascii(
+    query: &Query,
+    t: &FastTerm,
+    chunk: &Chunk,
+    view: &View,
+    candidates: Option<&[u64]>,
+    item_scratch: &mut ItemScratch,
+    out: &mut Vec<(u32, i64)>,
+    cancel: &Cancel,
+) -> Option<()> {
+    let algo = &query.config.algo;
+    let meta = chunk.meta();
+    let non_ascii = &meta.non_ascii;
+    let sigs = &meta.sig;
+    let sieve = &t.sieves[0];
+    let needle = t.term.needles().next()?;
+    for w_idx in 0..non_ascii.len() {
+        let wide = non_ascii[w_idx] & candidates.map_or(!0, |c| c[w_idx]);
+        if wide == 0 {
+            continue;
+        }
+        for_each_bit(&[wide], |bit| {
+            let item = w_idx * 64 + bit;
+            let folds = view.folds[w_idx] >> bit & 1 == 1;
+            if cancel.is_cancelled() || !sieve.passes(chunk.text(item), sigs[item], folds) {
+                return;
+            }
+            chars::decode(chunk.text(item), &mut item_scratch.runes);
+            if let Some(m) = algo.find(&item_scratch.runes[..], &needle, None, &mut item_scratch.algo) {
+                out.push((item as u32, m.score));
+            }
+        });
+    }
+    (!cancel.is_cancelled()).then_some(())
+}
+
+/// Builds a [`Part`] from sorted ASCII `hits` and sorted non-ASCII `extra`
+/// hits in a single pass.
+fn build_part(
+    words: usize,
+    ranked: bool,
+    hits: &[Hit],
+    extra: &[(u32, i64)],
+    mut inexact: bool,
+    matched: &mut Vec<u64>,
+) -> Part {
+    let total = hits.len() + extra.len();
+    if total == 0 {
+        return Part::default();
+    }
+    matched.clear();
+    matched.resize(words, 0);
+    let mut scores = if ranked { Vec::with_capacity(total) } else { Vec::new() };
+    let mut best = 0u16;
+    let (mut at, mut word) = (0usize, 0u64);
+    let mut record = |item: u32, score: u16| {
+        let next = item as usize / 64;
+        if next != at {
+            matched[at] = word;
+            (at, word) = (next, 0);
+        }
+        word |= 1 << (item % 64);
+        if ranked {
+            best = best.max(score);
+            scores.push(score);
+        }
+    };
+    if extra.is_empty() {
+        for h in hits {
+            record(h.item, h.score);
+        }
+    } else {
+        let (mut a, mut b) = (0, 0);
+        while a < hits.len() && b < extra.len() {
+            if hits[a].item < extra[b].0 {
+                record(hits[a].item, hits[a].score);
+                a += 1;
+            } else {
+                let raw = extra[b].1;
+                let s = raw.clamp(0, u16::MAX as i64) as u16;
+                inexact |= s as i64 != raw;
+                record(extra[b].0, s);
+                b += 1;
+            }
+        }
+        for h in &hits[a..] {
+            record(h.item, h.score);
+        }
+        for &(item, raw) in &extra[b..] {
+            let s = raw.clamp(0, u16::MAX as i64) as u16;
+            inexact |= s as i64 != raw;
+            record(item, s);
+        }
+    }
+    matched[at] = word;
+    Part {
+        bits: matched.as_slice().into(),
+        scores: scores.into(),
+        count: total as u32,
+        best,
+        inexact,
+        dead: 0,
+    }
 }
 
 /// Whether fzf uses the dynamic programming algorithm. Longer items go to the
@@ -300,18 +590,32 @@ fn search_sets(
 ) -> Option<Part> {
     let ranked = query.is_ranked();
     let meta = chunk.meta();
-    keep_containing(query.sig, &meta.sig, &meta.non_ascii, &mut w.candidates);
-    w.total.clear();
-    w.total.resize(chunk.len(), 0);
-    if w.set_score.len() < chunk.len() {
-        w.set_score.resize(chunk.len(), 0);
+    if query.sig != 0 {
+        keep_containing(query.sig, &meta.sig, &meta.non_ascii, &mut w.candidates);
+    }
+    if ranked {
+        w.total.clear();
+        w.total.resize(chunk.len(), 0);
+        if w.set_score.len() < chunk.len() {
+            w.set_score.resize(chunk.len(), 0);
+        }
     }
 
     let known = |s: usize| known.get(s).copied().flatten();
-    let mut order: Vec<usize> = (0..query.sets.len()).collect();
     let urgency = |s: usize| if known(s).is_some() { -1.0 } else { query.sets[s].urgency() };
+    let mut stack_order = [0usize; 16];
+    let mut heap_order;
+    let order: &mut [usize] = if query.sets.len() <= stack_order.len() {
+        for (i, slot) in stack_order[..query.sets.len()].iter_mut().enumerate() {
+            *slot = i;
+        }
+        &mut stack_order[..query.sets.len()]
+    } else {
+        heap_order = (0..query.sets.len()).collect::<Vec<_>>();
+        &mut heap_order
+    };
     order.sort_by(|&a, &b| urgency(a).total_cmp(&urgency(b)));
-    for (nth, s) in order.into_iter().enumerate() {
+    for (nth, &s) in order.iter().enumerate() {
         let before = count_ones(&w.candidates);
         if before == 0 {
             break;
@@ -320,14 +624,15 @@ fn search_sets(
         if let Some(known) = known(s) {
             w.matched.extend(w.candidates.iter().zip(&known.bits).map(|(a, b)| a & b));
             w.matched.resize(w.candidates.len(), 0);
-            let mut rank = 0;
-            for (i, (&all, &wanted)) in known.bits.iter().zip(&w.matched).enumerate() {
-                for_each_bit(&[wanted], |bit| {
-                    let rank = rank + (all & ((1 << bit) - 1)).count_ones() as usize;
-                    // There are no scores if the terms are inverse.
-                    w.total[i * 64 + bit] += known.scores.get(rank).map_or(0, |&s| s as i32);
-                });
-                rank += all.count_ones() as usize;
+            if ranked && !known.scores.is_empty() {
+                let mut rank = 0;
+                for (i, (&all, &wanted)) in known.bits.iter().zip(&w.matched).enumerate() {
+                    for_each_bit(&[wanted], |bit| {
+                        let rank = rank + (all & ((1 << bit) - 1)).count_ones() as usize;
+                        w.total[i * 64 + bit] += known.scores[rank] as i32;
+                    });
+                    rank += all.count_ones() as usize;
+                }
             }
             std::mem::swap(&mut w.candidates, &mut w.matched);
             continue;
@@ -391,7 +696,9 @@ fn search_set(
             if t.term.inverse {
                 let selected = left[i] & !w.matched[i];
                 w.matched[i] |= left[i];
-                for_each_bit(&[selected], |bit| w.set_score[i * 64 + bit] = 0);
+                if ranked {
+                    for_each_bit(&[selected], |bit| w.set_score[i * 64 + bit] = 0);
+                }
             } else {
                 w.matched[i] |= undecided[i] & !left[i];
                 undecided[i] = left[i];
@@ -421,7 +728,7 @@ fn search_term(
     }
     let algo = &query.config.algo;
     let non_ascii = &text.meta().non_ascii[..];
-    let set_score = &mut w.set_score[..text.len()];
+    let set_score = if scored { &mut w.set_score[..text.len()] } else { &mut [] };
     let mut hit = |i: usize, score: i64, left: &mut [u64]| {
         left[i / 64] &= !(1 << (i % 64));
         if scored {

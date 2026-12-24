@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fzr-core",
  "fzr-grep",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "rustix",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-grep"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fzr-core",
  "fzr-walk",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-matcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fzr-core",
  "memchr",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-preview"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fzr-core",
  "libc",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fzr-core",
  "libc",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "fzr-walk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fzr-core",
  "libc",

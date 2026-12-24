@@ -110,6 +110,9 @@ struct Output {
     scores: Vec<u16>,
     /// Matches whose score may be 0.
     zeros: Vec<u64>,
+    /// Number of items in the current chunk; initialized lazily on first write.
+    items: usize,
+    started: bool,
 }
 
 #[derive(Default)]
@@ -141,13 +144,22 @@ struct Columns {
 impl Output {
     #[inline(always)]
     fn start(&mut self, items: usize) {
-        self.scores.clear();
-        self.scores.resize(items.next_multiple_of(64), 0);
-        self.zeros.clear();
-        self.zeros.resize(items.div_ceil(64), 0);
+        self.items = items;
+        self.started = false;
+    }
+    #[inline(always)]
+    fn ensure(&mut self) {
+        if !self.started {
+            self.scores.clear();
+            self.scores.resize(self.items.next_multiple_of(64), 0);
+            self.zeros.clear();
+            self.zeros.resize(self.items.div_ceil(64), 0);
+            self.started = true;
+        }
     }
     #[inline(always)]
     fn put<S: Simd>(&mut self, i: &Input, scores: &[u16; MAX_LANES]) {
+        self.ensure();
         let items = &i.group.item[i.first..i.group.n];
         for (&i, &s) in items.iter().zip(&scores[..S::LANES]) {
             self.scores[i as usize] = s;
@@ -155,11 +167,17 @@ impl Output {
     }
     #[inline(always)]
     unsafe fn hits<S: Simd>(&self, out: &mut Vec<Hit>) {
+        if !self.started {
+            return;
+        }
         out.reserve(self.scores.len());
         for (w, scores) in self.scores.chunks_exact(64).enumerate() {
             let scores: &[u16; 64] = scores.try_into().unwrap();
             // SAFETY: the caller vouches for S.
             let mut bits = unsafe { S::nonzero(scores) } | self.zeros[w];
+            if bits == 0 {
+                continue;
+            }
             let hit = |i: usize| Hit { item: (w * 64 + i) as u32, score: scores[i] };
             let n = bits.count_ones() as usize;
             let free = &mut out.spare_capacity_mut()[..64];
@@ -414,15 +432,28 @@ macro_rules! by_tables {
 
 /// Finds the lanes that match. With `KEEP`, fills `raw`, `text` and `state`.
 #[inline(always)]
-unsafe fn scan<S: Simd, const T: usize, const KEEP: bool>(i: &Input, c: Option<&Columns>) -> u64 {
+unsafe fn scan_fold<S: Simd, const T: usize, const KEEP: bool, const FOLD: u8>(
+    i: &Input,
+    c: Option<&Columns>,
+) -> u64 {
     // SAFETY: the caller vouches for S and made `c` for this group.
     unsafe {
         let p = i.plan;
+        let hide_nul = p.hide_nul;
         let (walk, mut state) = Walk::<S, T>::new(p, &p.forward);
         for at in (0..i.group.longest).step_by(BLOCK) {
             let raw = i.block::<S>(at, 0);
             for (k, &raw) in raw.iter().enumerate() {
-                let t = folded::<S>(p, raw);
+                let t = match FOLD {
+                    0 => S::or(raw, S::splat(32)),
+                    1 => {
+                        if hide_nul { S::max(raw, S::splat(1)) } else { raw }
+                    }
+                    _ => {
+                        let t = S::lowercase(raw);
+                        if hide_nul { S::max(t, S::splat(1)) } else { t }
+                    }
+                };
                 state = walk.next(state, t);
                 if let (true, Some(c)) = (KEEP, c) {
                     let j = (at + k) * S::LANES;
@@ -437,6 +468,18 @@ unsafe fn scan<S: Simd, const T: usize, const KEEP: bool>(i: &Input, c: Option<&
 }
 
 #[inline(always)]
+unsafe fn scan<S: Simd, const T: usize, const KEEP: bool>(i: &Input, c: Option<&Columns>) -> u64 {
+    // SAFETY: as in `scan_fold`.
+    unsafe {
+        match i.plan.fold {
+            Fold::Letters => scan_fold::<S, T, KEEP, 0>(i, c),
+            Fold::No => scan_fold::<S, T, KEEP, 1>(i, c),
+            Fold::Yes => scan_fold::<S, T, KEEP, 2>(i, c),
+        }
+    }
+}
+
+#[inline(always)]
 unsafe fn fill<S: Simd, const T: usize>(i: &Input, c: &Columns) -> u64 {
     // SAFETY: as in `scan`.
     unsafe { scan::<S, T, true>(i, Some(c)) }
@@ -444,15 +487,40 @@ unsafe fn fill<S: Simd, const T: usize>(i: &Input, c: &Columns) -> u64 {
 
 /// Finds the lanes that match among those of `Simd::WAYS` vectors.
 #[inline(always)]
-unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
-    const { assert!(S::WAYS == 1 || S::WAYS == 4) };
+unsafe fn sift_fold<S: Simd, const T: usize, const FOLD: u8>(i: &Input) -> u64 {
+    const { assert!(S::WAYS == 1 || S::WAYS == 2 || S::WAYS == 4) };
     // SAFETY: the caller vouches for S.
     unsafe {
         if S::WAYS == 1 {
-            return scan::<S, T, false>(i, None);
+            return scan_fold::<S, T, false, FOLD>(i, None);
         }
         let p = i.plan;
+        let hide_nul = p.hide_nul;
+        let fold_v = |raw: S::V| match FOLD {
+            0 => S::or(raw, S::splat(32)),
+            1 => {
+                if hide_nul { S::max(raw, S::splat(1)) } else { raw }
+            }
+            _ => {
+                let t = S::lowercase(raw);
+                if hide_nul { S::max(t, S::splat(1)) } else { t }
+            }
+        };
         let (walk, start) = Walk::<S, T>::new(p, &p.forward);
+        if S::WAYS == 2 {
+            let (mut s0, mut s1) = (start, start);
+            for at in (0..i.group.longest).step_by(BLOCK) {
+                let r0 = i.block::<S>(at, 0);
+                let r1 = i.block::<S>(at, 1);
+                for c in 0..BLOCK {
+                    s0 = walk.next(s0, fold_v(r0[c]));
+                    s1 = walk.next(s1, fold_v(r1[c]));
+                }
+            }
+            let f0 = S::bits(S::eq(s0, walk.end));
+            let f1 = S::bits(S::eq(s1, walk.end));
+            return (f0 | (f1 << S::LANES)) & i.lanes();
+        }
         let mut state = [start; 4];
         for at in (0..i.group.longest).step_by(BLOCK) {
             let raw = [
@@ -463,7 +531,7 @@ unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
             ];
             for c in 0..BLOCK {
                 for (state, raw) in state.iter_mut().zip(&raw) {
-                    *state = walk.next(*state, folded::<S>(p, raw[c]));
+                    *state = walk.next(*state, fold_v(raw[c]));
                 }
             }
         }
@@ -472,6 +540,18 @@ unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
             found |= S::bits(S::eq(state, walk.end)) << (way * S::LANES);
         }
         found & i.lanes()
+    }
+}
+
+#[inline(always)]
+unsafe fn sift<S: Simd, const T: usize>(i: &Input) -> u64 {
+    // SAFETY: as in `sift_fold`.
+    unsafe {
+        match i.plan.fold {
+            Fold::Letters => sift_fold::<S, T, 0>(i),
+            Fold::No => sift_fold::<S, T, 1>(i),
+            Fold::Yes => sift_fold::<S, T, 2>(i),
+        }
     }
 }
 
@@ -537,7 +617,7 @@ trait Score<S: Simd> {
     unsafe fn zero() -> Self::H;
     unsafe fn load(p: *const u8, j: usize) -> Self::H;
     unsafe fn store(p: *mut u8, j: usize, h: Self::H);
-    unsafe fn max(a: Self::H, b: Self::H) -> Self::H;
+    unsafe fn max_if(eq: S::M, best: Self::H, s: Self::H) -> Self::H;
     unsafe fn lower(h: Self::H, by: S::V) -> Self::H;
     unsafe fn add(h: Self::H, bonus: S::V) -> Self::H;
     unsafe fn settle(eq: S::M, s: Self::H, gap: Self::H) -> (Self::H, S::M, Self::H);
@@ -564,8 +644,8 @@ impl<S: Simd> Score<S> for Narrow {
         unsafe { S::store(p.add(j * S::LANES), h) }
     }
     #[inline(always)]
-    unsafe fn max(a: S::V, b: S::V) -> S::V {
-        unsafe { S::max(a, b) }
+    unsafe fn max_if(eq: S::M, best: S::V, s: S::V) -> S::V {
+        unsafe { S::max(best, S::keep(eq, s)) }
     }
     #[inline(always)]
     unsafe fn lower(h: S::V, by: S::V) -> S::V {
@@ -623,8 +703,8 @@ impl<S: Simd> Score<S> for Wide {
         }
     }
     #[inline(always)]
-    unsafe fn max(a: [S::V; 2], b: [S::V; 2]) -> [S::V; 2] {
-        unsafe { S::max_wide(a, b) }
+    unsafe fn max_if(eq: S::M, best: [S::V; 2], s: [S::V; 2]) -> [S::V; 2] {
+        unsafe { S::settle_wide(eq, s, best).0 }
     }
     #[inline(always)]
     unsafe fn lower(h: [S::V; 2], _: S::V) -> [S::V; 2] {
@@ -783,20 +863,40 @@ unsafe fn pass<
                 S::load(c.bonus.add(at))
             };
             let b = k.bonus(index);
-            for r in (1..R).rev() {
-                let eq = S::eq_and_gt(t, chars[r], state, numbers[r]);
-                rows.step(r, eq, b, (rows.score[r - 1], rows.run[r - 1]), lower[r]);
-            }
-            if FIRST {
-                rows.step_first(S::eq(t, chars[0]), b);
-            } else {
-                let eq = S::eq_and_gt(t, chars[0], state, numbers[0]);
-                rows.step(0, eq, b, above, lower[0]);
-                above = (H::load(c.score, j), S::run_load(c.run.add(at), c.won.add(j)));
-            }
             if LAST {
-                best = H::max(best, rows.score[R - 1]);
+                let eq = S::eq_and_gt(t, chars[R - 1], state, numbers[R - 1]);
+                let (src_score, src_run) =
+                    if R == 1 { above } else { (rows.score[R - 2], rows.run[R - 2]) };
+                let from = if let Some(by) = lower[R - 1] { H::lower(src_score, by) } else { src_score };
+                let s = H::add(from, S::run_bonus(src_run, b));
+                best = H::max_if(eq, best, s);
+                for r in (1..R - 1).rev() {
+                    let eq = S::eq_and_gt(t, chars[r], state, numbers[r]);
+                    rows.step(r, eq, b, (rows.score[r - 1], rows.run[r - 1]), lower[r]);
+                }
+                if R > 1 {
+                    if FIRST {
+                        rows.step_first(S::eq(t, chars[0]), b);
+                    } else {
+                        let eq = S::eq_and_gt(t, chars[0], state, numbers[0]);
+                        rows.step(0, eq, b, above, lower[0]);
+                    }
+                }
+                if !FIRST {
+                    above = (H::load(c.score, j), S::run_load(c.run.add(at), c.won.add(j)));
+                }
             } else {
+                for r in (1..R).rev() {
+                    let eq = S::eq_and_gt(t, chars[r], state, numbers[r]);
+                    rows.step(r, eq, b, (rows.score[r - 1], rows.run[r - 1]), lower[r]);
+                }
+                if FIRST {
+                    rows.step_first(S::eq(t, chars[0]), b);
+                } else {
+                    let eq = S::eq_and_gt(t, chars[0], state, numbers[0]);
+                    rows.step(0, eq, b, above, lower[0]);
+                    above = (H::load(c.score, j), S::run_load(c.run.add(at), c.won.add(j)));
+                }
                 H::store(c.score, j, rows.score[R - 1]);
                 S::run_store(c.run.add(at), c.won.add(j), rows.run[R - 1]);
             }
@@ -857,9 +957,113 @@ unsafe fn recurrence<S: Simd, H: Score<S>>(
     }
 }
 
+/// Compact low-register DP for `M = 3..=4` on 16-register x86-64 ISAs:
+/// eliminates `score[r]` (encoding `H[r] - 2` in `gap[r]` when `run[r] > 0`)
+/// and replaces `begun[0..M-1]` with a single `state` vector, cutting live
+/// state from 14–18 YMMs down to 7–9 YMMs.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn small_compact<S: Simd, const M: usize, const FOLD: u8>(i: &Input) -> [u16; MAX_LANES] {
+    // `PACKED_EXTEND[max(prev_run, key) & 15]` gives the extended run bonus (+2).
+    const PACKED_EXTEND: [u8; 16] = [0, 22, 25, 0, 0, 0, 22, 0, 0, 25, 26, 27, 28, 0, 0, 0];
+    // SAFETY: the caller vouches for S (x86-64 `vpshufb` masks indices to low 4 bits).
+    unsafe {
+        let p = i.plan;
+        let cls_lo = S::table(&p.classes.0);
+        let cls_hi = S::table(&p.classes.1);
+        let before_tbl = S::table(&p.before);
+        let after_tbl = S::table(&p.after);
+        let own_tbl = S::table(&p.bonus);
+        let twice_arr = p.bonus.map(|b| 2 * b - 18);
+        let start_arr = p.bonus.map(|b| b.max(20) + 2);
+        let key_arr = p.bonus.map(|b| match b {
+            16 => 17,
+            23 => 18,
+            _ => b + 2,
+        });
+        let twice_tbl = S::table(&twice_arr);
+        let start_tbl = S::table(&start_arr);
+        let key_tbl = S::table(&key_arr);
+        let extend_tbl = S::table(&PACKED_EXTEND);
+        let mut letters_arr = [0x80u8; 16];
+        letters_arr[..M].copy_from_slice(&p.pattern[..M]);
+        let letters_lut = S::table(&letters_arr);
+
+        let mut chars = [S::splat(0); M];
+        for (v, &c) in chars.iter_mut().zip(&p.pattern) {
+            *v = S::splat(c);
+        }
+        let zero = S::splat(0);
+        let one = S::splat(1);
+        let two = S::splat(2);
+
+        let mut gap = [zero; M];
+        let mut run = [zero; M];
+        let mut state = zero;
+        let mut best = zero;
+        let mut before = S::load(i.before.0.as_ptr());
+
+        for at in (0..i.group.longest).step_by(BLOCK) {
+            let cols = i.block::<S>(at, 0);
+            for raw in cols {
+                let t = match FOLD {
+                    0 => S::or(raw, S::splat(32)),
+                    1 => raw,
+                    _ => S::lowercase(raw),
+                };
+                let class = S::and(S::lut_low(cls_lo, raw), S::lut_high(cls_hi, raw));
+                let idx = S::and(before, S::lut(after_tbl, class));
+                before = S::lut(before_tbl, class);
+                let own = S::lut(own_tbl, idx);
+                let key = S::lut(key_tbl, idx);
+
+                // Last row `M - 1`: no `gap`, `run`, or `score` stored.
+                {
+                    let eq = S::eq_and_gt(t, chars[M - 1], state, S::splat((M - 2) as u8));
+                    let in_run = S::keep(S::gt(run[M - 2], zero), two);
+                    let gain = S::max(S::add(own, in_run), run[M - 2]);
+                    let s = S::keep(eq, S::add(gap[M - 2], gain));
+                    best = S::max(best, s);
+                }
+
+                // Interior rows `M - 2` down to `1`.
+                for r in (1..M - 1).rev() {
+                    let eq = S::eq_and_gt(t, chars[r], state, S::splat((r - 1) as u8));
+                    let in_run = S::keep(S::gt(run[r - 1], zero), two);
+                    let gain = S::max(S::add(own, in_run), run[r - 1]);
+                    let s = S::keep(eq, S::add(gap[r - 1], gain));
+                    let other = S::subs(gap[r], one);
+                    let h = S::max(s, other);
+                    let ge = S::eq(h, s);
+                    let won = S::eq_in(eq, h, s);
+                    gap[r] = S::subs(h, S::keep(ge, two));
+                    run[r] = S::keep(won, S::lut(extend_tbl, S::max(run[r - 1], key)));
+                }
+
+                // Row 0.
+                let eq0 = S::eq(t, chars[0]);
+                let other0 = S::subs(gap[0], one);
+                gap[0] = S::select(eq0, S::lut(twice_tbl, idx), other0);
+                run[0] = S::keep(eq0, S::lut(start_tbl, idx));
+
+                let want = S::lut(letters_lut, state);
+                state = S::inc_equal(state, t, want, one);
+            }
+        }
+        let mut out = [0; MAX_LANES];
+        <Narrow as Score<S>>::read(best, &mut out);
+        out
+    }
+}
+
 /// Scores a pattern of M characters, 0 for no match.
 #[inline(always)]
-unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
+unsafe fn small_fold<S: Simd, const M: usize, const FOLD: u8>(i: &Input) -> [u16; MAX_LANES] {
+    #[cfg(target_arch = "x86_64")]
+    if S::COMPACT_SMALL && M >= 3 {
+        // SAFETY: the caller vouches for S.
+        return unsafe { small_compact::<S, M, FOLD>(i) };
+    }
     // SAFETY: the caller vouches for S.
     unsafe {
         let p = i.plan;
@@ -874,10 +1078,20 @@ unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
         let mut best = S::splat(0);
         let mut before = S::load(i.before.0.as_ptr());
         for at in (0..i.group.longest).step_by(BLOCK) {
-            for raw in i.block::<S>(at, 0) {
-                let t = folded::<S>(p, raw);
+            let cols = i.block::<S>(at, 0);
+            for raw in cols {
+                let t = match FOLD {
+                    0 => S::or(raw, S::splat(32)),
+                    1 => raw,
+                    _ => S::lowercase(raw),
+                };
                 let b = k.bonus(k.index(&mut before, raw));
-                for r in (1..M).rev() {
+                // The last row never needs `gap`, `run`, `score` or `begun`:
+                // a gap on the last row can never beat an earlier match.
+                let eq_last = S::eq_in(begun[M - 2], t, chars[M - 1]);
+                let s_last = S::add(rows.score[M - 2], S::run_bonus(rows.run[M - 2], b));
+                best = S::max(best, S::keep(eq_last, s_last));
+                for r in (1..M - 1).rev() {
                     let eq = S::eq_in(begun[r - 1], t, chars[r]);
                     begun[r] = S::either(begun[r], eq);
                     rows.step(r, eq, b, (rows.score[r - 1], rows.run[r - 1]), None);
@@ -885,12 +1099,24 @@ unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
                 let eq = S::eq(t, chars[0]);
                 begun[0] = S::either(begun[0], eq);
                 rows.step_first(eq, b);
-                best = S::max(best, rows.score[M - 1]);
             }
         }
         let mut out = [0; MAX_LANES];
         <Narrow as Score<S>>::read(best, &mut out);
         out
+    }
+}
+
+/// Scores a pattern of M characters, 0 for no match.
+#[inline(always)]
+unsafe fn small<S: Simd, const M: usize>(i: &Input) -> [u16; MAX_LANES] {
+    // SAFETY: the caller vouches for S.
+    unsafe {
+        match i.plan.fold {
+            Fold::Letters => small_fold::<S, M, 0>(i),
+            Fold::No => small_fold::<S, M, 1>(i),
+            Fold::Yes => small_fold::<S, M, 2>(i),
+        }
     }
 }
 
@@ -1124,6 +1350,7 @@ impl<'a, S: Simd> Engine<'a, S> {
     /// Takes the score of an item that was dealt with elsewhere.
     pub fn put(&mut self, item: usize, score: u16) {
         let out = &mut self.b.shared.out;
+        out.ensure();
         out.scores[item] = score;
         out.zeros[item / 64] |= 1 << (item % 64);
     }

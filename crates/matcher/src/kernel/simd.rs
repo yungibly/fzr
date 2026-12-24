@@ -38,6 +38,10 @@ pub trait Simd: Copy + 'static {
     const WAYS: usize;
     /// How many rows of the recurrence fit in registers at once.
     const ROWS: usize;
+    /// Whether `M == 3..=4` benefits from the compact `gap`-only state (fewer
+    /// live vectors on 16-register x86-64 ISAs).
+    #[cfg(target_arch = "x86_64")]
+    const COMPACT_SMALL: bool = false;
     /// One byte per lane.
     type V: Copy;
     /// One truth value per lane.
